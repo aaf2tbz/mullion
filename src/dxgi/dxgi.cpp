@@ -10,7 +10,9 @@
 #include <utility>
 
 namespace mullion {
+#ifndef MULLION_NATIVE
 Logger Logger::s_instance("dxgi.log");
+#endif
 
 VendorExtension g_extension_enabled = VendorExtension::None;
 

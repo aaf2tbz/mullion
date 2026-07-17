@@ -25,32 +25,45 @@ d3d12_src = [
 d3d12_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
 d3d12_link_depends = []
 
-d3d12core_dll = shared_library('d3d12core', d3d12_src,
-  name_prefix         : '',
-  dependencies        : [ dxgi_dep, mullion_dep, airconv_forward_dep, util_dep, winemetal_dep, dxbc_parser_dep ],
-  include_directories : [ mullion_include_path ],
-  install             : true,
-  install_dir         : windows_native_install_dir,
-  vs_module_defs      : 'd3d12core.def',
-  link_args           : d3d12_ld_args,
-  link_depends        : [ d3d12_link_depends ],
-)
+if mullion_crossbuild
+  d3d12core_dll = shared_library('d3d12core', d3d12_src,
+    name_prefix         : '',
+    dependencies        : [ dxgi_dep, mullion_dep, airconv_forward_dep, util_dep, winemetal_dep, dxbc_parser_dep ],
+    include_directories : [ mullion_include_path ],
+    install             : true,
+    install_dir         : windows_native_install_dir,
+    vs_module_defs      : 'd3d12core.def',
+    link_args           : d3d12_ld_args,
+    link_depends        : [ d3d12_link_depends ],
+  )
 
-# the loader applications link to
-d3d12_dll = shared_library('d3d12', 'd3d12_loader.cpp',
-  name_prefix         : '',
-  link_with           : [ d3d12core_dll ],
-  install             : true,
-  install_dir         : windows_native_install_dir,
-  vs_module_defs      : 'd3d12.def',
-)
+  # the loader applications link to
+  d3d12_dll = shared_library('d3d12', 'd3d12_loader.cpp',
+    name_prefix         : '',
+    link_with           : [ d3d12core_dll ],
+    install             : true,
+    install_dir         : windows_native_install_dir,
+    vs_module_defs      : 'd3d12.def',
+  )
 
-d3d12_dep = declare_dependency(
-  link_with           : [ d3d12_dll ],
-  include_directories : [ mullion_include_path, include_directories('.') ],
-)
+  d3d12_dep = declare_dependency(
+    link_with           : [ d3d12_dll ],
+    include_directories : [ mullion_include_path, include_directories('.') ],
+  )
+else
+  # Native: the core is linked into the single dylib (see src/mullion-native), which exports its entry points; the
+  # loader is only for Windows programs
+  d3d12_lib = static_library('d3d12', d3d12_src,
+    dependencies        : [ dxgi_dep, mullion_dep, airconv_forward_dep, util_dep, winemetal_dep, dxbc_parser_dep ],
+    include_directories : [ mullion_include_path ],
+  )
+  d3d12_dep = declare_dependency(
+    link_with           : [ d3d12_lib ],
+    include_directories : [ mullion_include_path, include_directories('.') ],
+  )
+endif
 
-if wine_builtin_dll
+if wine_builtin_dll and mullion_crossbuild
 foreach dll : [ d3d12_dll, d3d12core_dll ]
 custom_target('postprocess_lib' + dll.name(),
   input : dll,
