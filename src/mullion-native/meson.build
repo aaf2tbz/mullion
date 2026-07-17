@@ -41,6 +41,8 @@ mullion_native_umbrella = shared_library('mullion-native',
   install             : true,
 )
 
+install_headers('mullion_native.h', subdir : 'mullion-native')
+
 pkgconf_data = configuration_data()
 pkgconf_data.set('prefix', get_option('prefix'))
 pkgconf_data.set('libdir', get_option('libdir'))
