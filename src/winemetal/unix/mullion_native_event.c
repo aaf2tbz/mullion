@@ -306,3 +306,17 @@ mullion_evt_core_signal_release(struct mullion_evt_core *core) {
   event_signal_core(core);
   core_unref(core);
 }
+
+void *
+mullion_evt_duplicate(void *handle) {
+  struct mullion_evt *e = as_event(handle);
+  if (!e)
+    return NULL;
+  struct mullion_evt *copy = malloc(sizeof(*copy));
+  if (!copy)
+    return NULL;
+  atomic_fetch_add_explicit(&e->core->refs, 1, memory_order_relaxed);
+  copy->magic = EVT_MAGIC;
+  copy->core = e->core;
+  return copy;
+}

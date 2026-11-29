@@ -18,6 +18,14 @@
 #pragma GCC diagnostic ignored "-Wclass-conversion"
 #endif // __GNUC__ && __cplusplus
 
+// methods returning a structure take where it goes and return it, in C++ as in the headers' C vtables, as
+// mingw-w64's _mingw_mac.h has it: what Mullion's D3D12 implements and what an embedder calling through C expects
+#ifndef WIDL_EXPLICIT_AGGREGATE_RETURNS
+#if defined(__GNUC__) && defined(__cplusplus)
+#define WIDL_EXPLICIT_AGGREGATE_RETURNS
+#endif
+#endif
+
 typedef int32_t INT;
 typedef uint32_t UINT;
 
@@ -252,6 +260,12 @@ typedef struct RGNDATA {
 #define E_NOTIMPL     ((HRESULT)0x80004001)
 #define E_OUTOFMEMORY ((HRESULT)0x8007000E)
 #define E_POINTER     ((HRESULT)0x80004003)
+#define E_UNEXPECTED  ((HRESULT)0x8000FFFF)
+#define E_ACCESSDENIED ((HRESULT)0x80070005)
+#define E_HANDLE      ((HRESULT)0x80070006)
+
+#define HRESULT_FROM_WIN32(x) \
+  ((HRESULT)(x) <= 0 ? (HRESULT)(x) : (HRESULT)(((x) & 0x0000FFFF) | (7 << 16) | 0x80000000))
 
 #define DXGI_STATUS_OCCLUDED                     ((HRESULT)0x087a0001)
 #define DXGI_STATUS_CLIPPED                      ((HRESULT)0x087a0002)
@@ -288,6 +302,14 @@ typedef struct RGNDATA {
 #define DXGI_ERROR_NAME_ALREADY_EXISTS           ((HRESULT)0x887A002C)
 #define DXGI_ERROR_SDK_COMPONENT_MISSING         ((HRESULT)0x887A002D)
 #define DXGI_ERROR_ALREADY_EXISTS                ((HRESULT)0x887A0036)
+
+#define D3D11_ERROR_FILE_NOT_FOUND                                ((HRESULT)0x887C0002)
+#define D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS                 ((HRESULT)0x887C0001)
+#define D3D11_ERROR_TOO_MANY_UNIQUE_VIEW_OBJECTS                  ((HRESULT)0x887C0003)
+#define D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD  ((HRESULT)0x887C0004)
+#define D3D12_ERROR_ADAPTER_NOT_FOUND                             ((HRESULT)0x887E0001)
+#define D3D12_ERROR_DRIVER_VERSION_MISMATCH                       ((HRESULT)0x887E0002)
+#define D3D12_ERROR_INVALID_REDIST                                ((HRESULT)0x887E0003)
 
 #define WINAPI
 #define WINUSERAPI
@@ -385,16 +407,17 @@ typedef struct RGNDATA {
 #ifndef DEFINE_ENUM_FLAG_OPERATORS
 
 #ifdef __cplusplus
+// constexpr, as mingw-w64's winnt.h has them: Mullion's D3D12 folds flags into constants
 # define DEFINE_ENUM_FLAG_OPERATORS(type) \
 extern "C++" \
 { \
-    inline type operator &(type x, type y) { return (type)((int)x & (int)y); } \
-    inline type operator &=(type &x, type y) { return (type &)((int &)x &= (int)y); } \
-    inline type operator ~(type x) { return (type)~(int)x; } \
-    inline type operator |(type x, type y) { return (type)((int)x | (int)y); } \
-    inline type operator |=(type &x, type y) { return (type &)((int &)x |= (int)y); } \
-    inline type operator ^(type x, type y) { return (type)((int)x ^ (int)y); } \
-    inline type operator ^=(type &x, type y) { return (type &)((int &)x ^= (int)y); } \
+    constexpr inline type operator ~(type a) { return type(~((int)a)); } \
+    constexpr inline type operator |(type a, type b) { return type(((int)a) | ((int)b)); } \
+    constexpr inline type operator &(type a, type b) { return type(((int)a) & ((int)b)); } \
+    constexpr inline type operator ^(type a, type b) { return type(((int)a) ^ ((int)b)); } \
+    constexpr inline type &operator |=(type &a, type b) { return a = a | b; } \
+    constexpr inline type &operator &=(type &a, type b) { return a = a & b; } \
+    constexpr inline type &operator ^=(type &a, type b) { return a = a ^ b; } \
 }
 #else
 # define DEFINE_ENUM_FLAG_OPERATORS(type)

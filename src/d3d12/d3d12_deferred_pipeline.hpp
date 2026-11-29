@@ -1,6 +1,7 @@
 #pragma once
 
 #include "thread.hpp"
+#include "util_win32_compat.h"
 #include "util_env.hpp"
 #include <atomic>
 #include <deque>

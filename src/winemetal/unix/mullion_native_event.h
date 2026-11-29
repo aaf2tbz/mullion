@@ -47,6 +47,10 @@ struct mullion_evt_core;
 struct mullion_evt_core *mullion_evt_core_retain(void *handle);
 void mullion_evt_core_signal_release(struct mullion_evt_core *core);
 
+/* Internal: a new handle to the event `handle` is, closed on its own (DuplicateHandle); NULL for anything that is
+ * not an event. */
+void *mullion_evt_duplicate(void *handle);
+
 #ifdef __cplusplus
 }
 #endif
