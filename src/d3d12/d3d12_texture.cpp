@@ -589,8 +589,15 @@ public:
       offset += size_and_align.size;
     }
 
+#ifdef _WIN32
     if (shared && FAILED(CreateShare()))
       return FAIL(E_FAIL);
+#else
+    // a share's object is a Win32 file mapping, which there are none of natively: the texture is made unshared, as
+    // Direct3D 11 makes one the shm path cannot hold, and CreateSharedHandle fails on it
+    if (shared)
+      WARN("D3D12Texture: no cross-process sharing of committed textures natively, creating it unshared");
+#endif
     return S_OK;
   };
 
@@ -656,6 +663,7 @@ public:
     // a name is published as a mapping of the share's identity, as Direct3D 11 does (d3d11_texture_device.cpp), so
     // that OpenSharedHandleByName and OpenSharedResourceByName find the share: "Creation fails if the name is already
     // used" (IDXGIResource1::CreateSharedHandle)
+#ifdef _WIN32
     if (name && !share_->published_name && share_->carrier) {
       swprintf(share_->carrier->data.published_name, MAX_PATH + 1, L"%s", name);
       swprintf(share_->data.published_name, MAX_PATH + 1, L"%s", name);
@@ -680,6 +688,7 @@ public:
       UnmapViewOfFile(view);
       share_->published_name = published;
     }
+#endif
     // a handle to the share's own object, inherited or not as the caller asked
     BOOL inherit = attributes ? attributes->bInheritHandle : FALSE;
     if (!DuplicateHandle(

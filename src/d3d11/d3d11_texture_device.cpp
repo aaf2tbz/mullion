@@ -518,6 +518,7 @@ public:
     // "the name is in the same namespace as the name of any other object that can be opened by a process, such as a
     // file, a mutex, or an event, and a name can be used by only one resource at a time" and "Creation fails if the
     // name is already used" with DXGI_ERROR_NAME_ALREADY_EXISTS (Microsoft Learn, IDXGIResource1::CreateSharedHandle)
+#ifdef _WIN32
     if (pName && !share_->published_name) {
       // the carrier is named after the share's id, and one object has one name, so the caller's name is published
       // as a mapping of the same identity: an open by that name finds the identity, whose `mapping_name` is the
@@ -553,6 +554,7 @@ public:
       UnmapViewOfFile(view);
       share_->published_name = published;
     }
+#endif
 
     // the caller gets a handle to the share's own object: "The duplicate handle refers to the same object as the
     // original handle" (Microsoft Learn, DuplicateHandle), which is what makes a kept handle outlive every resource
@@ -1178,6 +1180,10 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
 HRESULT
 ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture) {
   InitReturnPtr(ppTexture);
+#ifndef _WIN32
+  // an NT handle is a Win32 file mapping, which there are none of natively (ImportSharedTexture takes shm handles)
+  return E_NOTIMPL;
+#else
 
   if (IsLegacySharedHandle(hResource)) {
     WARN("ImportSharedTextureFromNtHandle: Invalid shared handle type");
@@ -1216,6 +1222,7 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
     ERR("ImportSharedTextureFromNtHandle: Unsupported resource dimension");
     return E_INVALIDARG;
   }
+#endif
 }
 
 HRESULT
@@ -1225,6 +1232,11 @@ ImportSharedTextureByName(
   // "opens a shared resource using a name of a shared resource that was created with the NT handle sharing flag"
   // (Microsoft Learn, IDXGIResource1::OpenSharedResourceByName): the name a CreateSharedHandle published resolves
   // to the share's identity, which names the carrier that holds the share's keyed mutex state
+#ifndef _WIN32
+  // names are Win32 objects' names, which there are none of natively
+  InitReturnPtr(ppTexture);
+  return E_NOTIMPL;
+#else
   HANDLE mapping = nullptr;
   if (FAILED(openHandleByName(lpName, MappingAccess(dwDesiredAccess), &mapping))) {
     WARN("ImportSharedTextureByName: Failed to open shared texture by name");
@@ -1251,6 +1263,7 @@ ImportSharedTextureByName(
   HRESULT res = ImportSharedTextureFromNtHandle(pDevice, mapping, riid, ppTexture);
   CloseHandle(mapping);
   return res;
+#endif
 }
 
 #pragma endregion

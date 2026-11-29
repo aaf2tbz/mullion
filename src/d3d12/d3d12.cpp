@@ -268,6 +268,7 @@ D3D12EnableExperimentalFeatures(UINT NumFeatures, const IID *pIIDs, void *pConfi
   return S_OK;
 }
 
+#ifdef _WIN32
 BOOL WINAPI
 DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   if (reason != DLL_PROCESS_ATTACH)
@@ -276,5 +277,6 @@ DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   DisableThreadLibraryCalls(instance);
   return TRUE;
 }
+#endif
 
 } // namespace mullion

@@ -10,6 +10,10 @@ namespace mullion {
 // where a window's client area is (WMTWindowPlacement), in pixels no DPI awareness has scaled
 inline WMTWindowPlacement
 windowPlacement(HWND hWindow) {
+#ifndef _WIN32
+  // no Win32 windows natively: an embedder presents through shared textures, so there is no placement to follow
+  return WMTWindowPlacement{};
+#else
   auto awareness = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   auto top_level = GetAncestor(hWindow, GA_ROOT);
   RECT client{}, around{};
@@ -22,6 +26,7 @@ windowPlacement(HWND hWindow) {
   };
   SetThreadDpiAwarenessContext(awareness);
   return placement;
+#endif
 }
 
 // keeps a Metal view where its window's client area is, for a Wine whose views do not follow their windows

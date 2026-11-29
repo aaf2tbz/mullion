@@ -1,6 +1,8 @@
 #include "dxgi_interfaces.h"
 #include "dxgi_ngx_certificate.h"
+#ifdef _WIN32
 #include <wincrypt.h>
+#endif
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include "config/config.hpp"

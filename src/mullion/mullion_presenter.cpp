@@ -304,6 +304,7 @@ Presenter::drawToWindow(double after) {
   std::this_thread::sleep_until(window_last_draw_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                                         std::chrono::duration<double>(after)
                                                     ));
+#ifdef _WIN32
   // a top-down bitmap: negative height
   BITMAPINFO bitmap{{sizeof(BITMAPINFOHEADER), (LONG)frame.width, -(LONG)frame.height, 1, 32, BI_RGB}};
   // the window may be gone, and its own DC may be in use on its thread (CS_OWNDC): a cache DC, or no frame
@@ -317,6 +318,8 @@ Presenter::drawToWindow(double after) {
       SRCCOPY
   );
   ReleaseDC(window_, dc);
+#endif
+  // natively there is no GDI to draw with: the frame is dropped (an embedder presents through shared textures)
   window_last_draw_ = std::chrono::steady_clock::now();
   WMT::MetalDrawable{}.countPresent(statistics_, frame.number);
 }

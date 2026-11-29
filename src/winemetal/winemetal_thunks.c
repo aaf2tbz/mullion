@@ -379,6 +379,40 @@ wmt_flight_main(DWORD reason, BOOL exiting) {
   }
   }
 }
+#else
+/* Native: the bridge's calls are direct, so there are none to time, and the flight recorder, which rides on Wine's
+ * TLS, heaps and exception handlers, keeps nothing: MULLION_DIAG=profile reports no bridge calls, and a dump is
+ * empty */
+#include <stdlib.h>
+
+WINEMETAL_API void
+WMTDiagTimeCalls(void) {}
+
+WINEMETAL_API int64_t
+WMTDiagSemaphoreCount(void *semaphore) {
+  (void)semaphore;
+  return -1;
+}
+
+WINEMETAL_API void
+WMTDiagCallTotals(struct WMTDiagCall calls[WMTUnixCallCount]) {
+  memset(calls, 0, sizeof(*calls) * WMTUnixCallCount);
+}
+
+WINEMETAL_API const void *
+WMTFlightSite(const char *format) {
+  return strdup(format);
+}
+
+WINEMETAL_API void
+WMTFlightRecord(const void *site, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+  (void)site, (void)a, (void)b, (void)c, (void)d;
+}
+
+WINEMETAL_API void
+WMTFlightDump(const char *reason) {
+  (void)reason;
+}
 #endif
 
 WINEMETAL_API void

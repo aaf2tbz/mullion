@@ -1930,16 +1930,26 @@ public:
     HRESULT texture = OpenSharedTexture(this, handle, riid, object);
     if (texture != S_FALSE)
       return texture;
+#ifdef _WIN32
     char mach_port_name[54];
     auto event = openSharedEvent(GetMTLDevice(), handle, mach_port_name);
     return OpenFence(this, std::move(event), mach_port_name, riid, object);
+#else
+    // a fence's handle is a Win32 file mapping, which there are none of natively
+    return E_NOTIMPL;
+#endif
   };
 
   HRESULT STDMETHODCALLTYPE
   OpenSharedHandleByName(const WCHAR *name, DWORD access, HANDLE *handle) {
     InitReturnPtr(handle);
     // "Currently the only value this parameter accepts is GENERIC_ALL" (OpenSharedHandleByName, Access)
+#ifdef _WIN32
     return name && handle && access == GENERIC_ALL ? openHandleByName(name, access, handle) : E_INVALIDARG;
+#else
+    // names are Win32 objects' names, which there are none of natively
+    return name && handle && access == GENERIC_ALL ? E_NOTIMPL : E_INVALIDARG;
+#endif
   };
 
   HRESULT STDMETHODCALLTYPE
