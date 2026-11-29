@@ -1097,7 +1097,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   desc.MiscFlags = pod->misc_flags;
   desc.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
 
-  WMTTextureInfo info;
+  WMTTextureInfo info{};
   D3D11_TEXTURE2D_DESC1 finalDesc;
   if (FAILED(CreateMTLTextureDescriptor(pDevice, &desc, &finalDesc, &info))) {
     WARN("ImportSharedTexture: invalid texture description");

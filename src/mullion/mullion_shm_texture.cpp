@@ -1,8 +1,9 @@
 #ifndef _WIN32
 
-#include "d3d11_texture_shared_native.hpp"
-#include "d3d11_resource.hpp"
+#include "mullion_shm_texture.hpp"
 #include "mullion_format.hpp"
+#include "log/log.hpp"
+#include "util_math.hpp"
 
 #include <cstdint>
 #include <errno.h>
@@ -49,7 +50,7 @@ anon_shm_file(uint64_t size) {
 
 HRESULT
 AllocateShmLinearTexture2D(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
+    WMT::Device device, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
     uint64_t import_stride, uint64_t import_size, uint64_t import_offset, Rc<Texture> &out_texture,
     Rc<TextureAllocation> &out_allocation, shm_texture_pod &out_pod
 ) {
@@ -64,9 +65,10 @@ AllocateShmLinearTexture2D(
   }
 
   MTL_DXGI_FORMAT_DESC format_desc;
-  if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc)) ||
+  if (FAILED(MTLQueryDXGIFormat(device, finalDesc.Format, format_desc)) ||
       format_desc.PixelFormat == WMTPixelFormatInvalid || format_desc.BytesPerTexel == 0 ||
-      (format_desc.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+      (format_desc.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
+                            MTL_DXGI_FORMAT_VIDEO_PLANAR))) {
     ERR("shm texture: format ", finalDesc.Format, " cannot back a linear texture");
     return E_FAIL;
   }
@@ -86,13 +88,11 @@ AllocateShmLinearTexture2D(
       return E_INVALIDARG;
     }
   } else {
-    uint32_t bytes_per_row, bytes_per_image, bytes_per_slice;
-    if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, 0, bytes_per_row, bytes_per_image, bytes_per_slice, true))) {
-      ERR("shm texture: no linear layout for format ", finalDesc.Format);
-      return E_FAIL;
-    }
-    stride = bytes_per_row;
-    logical_size = bytes_per_image;
+    /* rows aligned as Metal has a linear texture's (GetLinearTextureLayout's, aligned, of a 2D texture of the formats
+     * above) */
+    stride = align(uint64_t(format_desc.BytesPerTexel) * finalDesc.Width,
+                   uint64_t(device.minimumLinearTextureAlignmentForPixelFormat(format_desc.PixelFormat)));
+    logical_size = stride * finalDesc.Height;
   }
 
   /* The surface may start part-way into the object (a texture placed in a
@@ -139,7 +139,7 @@ AllocateShmLinearTexture2D(
   buffer_info.options = WMTResourceHazardTrackingModeUntracked; /* StorageModeShared */
   buffer_info.memory.set(mapped);
   buffer_info.gpu_address = 0;
-  auto buffer = pDevice->GetMTLDevice().newBufferMapped(buffer_info);
+  auto buffer = device.newBufferMapped(buffer_info);
   if (!buffer) {
     ERR("shm texture: newBufferWithBytesNoCopy failed");
     munmap(mapped, mapped_size);
@@ -151,6 +151,8 @@ AllocateShmLinearTexture2D(
   WMTTextureInfo linear_info = info;
   linear_info.mach_port = 0;
   linear_info.options = WMTResourceHazardTrackingModeUntracked;
+  /* a linear texture is never sparse: Metal refuses a buffer's texture with a placement page size */
+  linear_info.placement_sparse_page_size = WMTSparsePageSize(0);
 
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::Shared);
@@ -159,7 +161,7 @@ AllocateShmLinearTexture2D(
   if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
     flags.set(TextureAllocationFlag::ShaderReadonly);
 
-  Rc<Texture> texture = new Texture((unsigned)logical_size, (unsigned)stride, linear_info, pDevice->GetMTLDevice());
+  Rc<Texture> texture = new Texture((unsigned)logical_size, (unsigned)stride, linear_info, device);
   Rc<TextureAllocation> allocation =
       texture->allocateFromBuffer(std::move(buffer), (uint8_t *)mapped + delta, (unsigned)delta, flags);
   if (!allocation->texture()) {
