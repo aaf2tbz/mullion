@@ -27,7 +27,9 @@ mullion_native_include_dirs = [
 ]
 
 if not mullion_crossbuild
-  mullion_include_dirs += mullion_native_include_dirs
+  # newer DirectX headers than the directx submodule's, from the mingw-w64 a PE build compiles against: what Mullion
+  # uses of D3D12 and of newer D3D11: unmodified copies of mingw-w64 14.0.0's, first so they are the ones found
+  mullion_include_dirs += ['./include/native/directx-overlay'] + mullion_native_include_dirs
 endif
 
 source_prefix_path = fs.relative_to(
