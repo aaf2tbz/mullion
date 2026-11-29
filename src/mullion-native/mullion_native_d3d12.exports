@@ -6,3 +6,8 @@ _D3D12CreateVersionedRootSignatureDeserializer
 _D3D12SerializeRootSignature
 _D3D12SerializeVersionedRootSignature
 _D3D12GetInterface
+_D3D12GetDebugInterface
+_D3D12EnableExperimentalFeatures
+
+# Embedder API - src/mullion-native/mullion_native.h
+_dxmt_open_existing_heap_from_fd

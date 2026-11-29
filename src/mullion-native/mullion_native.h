@@ -40,6 +40,20 @@ void  dxmt_event_close(void* handle);
 int   dxmt_event_dup_fd(void* handle);
 mullion_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
 
+/* == D3D12 heaps over shared memory ======================================== */
+
+/* An ID3D12Heap (AddRef'd, queried for `iid`, a const GUID *) whose placed
+ * buffers alias the bytes [offset, offset + size) of the shared memory object
+ * `fd` (borrowed; the heap maps it and keeps the mapping), so writes through
+ * the memory object are what the GPU reads, with no copy.  `device` is an
+ * ID3D12Device Mullion made.  `offset` and `size` are in whole pages.
+ * heap_type and heap_flags are the application's D3D12_HEAP_TYPE and
+ * D3D12_HEAP_FLAGS, advisory.  Returns an HRESULT.  Present only when the
+ * image has D3D12. */
+int32_t dxmt_open_existing_heap_from_fd(void* device, int fd, uint64_t offset, uint64_t size,
+                                        uint32_t heap_type, uint32_t heap_flags, const void* iid,
+                                        void** heap);
+
 /* == Cross-process shared textures ========================================= */
 
 #define MULLION_SHARED_TEXTURE_MAGIC 0x58544D44u /* 'DMTX' */
