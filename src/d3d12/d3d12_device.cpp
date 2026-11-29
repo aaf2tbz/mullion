@@ -1913,8 +1913,14 @@ public:
     // are not shared so far
     if (FAILED(object->QueryInterface(IID_PPV_ARGS(&fence)))) {
       Com<ID3D12Resource> resource;
+#ifdef _WIN32
       if (!env::metalVR() || FAILED(object->QueryInterface(IID_PPV_ARGS(&resource))))
         return E_NOTIMPL;
+#else
+      // natively a committed texture on a shared heap is shared for any application (an embedder's swap chain)
+      if (FAILED(object->QueryInterface(IID_PPV_ARGS(&resource))))
+        return E_NOTIMPL;
+#endif
       return static_cast<MTLD3D12Resource *>(resource.ptr())->CreateSharedHandle(attributes, access, name, handle);
     }
     // a fence made with D3D12_FENCE_FLAG_SHARED, whose Access "is GENERIC_ALL" (ID3D12Device::CreateSharedHandle)

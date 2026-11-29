@@ -23,6 +23,10 @@
 #include "mullion_format.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_shared_texture.hpp"
+#ifndef _WIN32
+#include "mullion_shm_texture.hpp"
+#include <unistd.h>
+#endif
 #include "util_env.hpp"
 #include "com/com_pointer.hpp"
 
@@ -374,6 +378,38 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   Com<MTLD3D12Heap, false> heap_;
   // a committed texture on a shared heap, or one opened from a share: the share's object
   std::unique_ptr<D3D12TextureShare> share_;
+#ifndef _WIN32
+  // natively, a shared texture is one linear plane of shm (mullion_shm_texture.hpp): the POD its shared handle points
+  // to, which owns its fd and lives as long as the texture. magic is 0 when the texture is not shared
+  shm_texture_pod shm_pod_ = {};
+
+  // the texture over shm: a new object (import_fd -1) or a producer's, at its layout. desc_ is the texture's
+  HRESULT
+  InitializeShm(const WMTTextureInfo &texture_info, int import_fd, uint64_t stride, uint64_t size, uint64_t offset) {
+    D3D11_TEXTURE2D_DESC1 desc11 = SharedDesc11(desc_);
+    // a legacy handle's, as Direct3D 11 opens it (OpenSharedResource)
+    desc11.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    Rc<Texture> storage;
+    Rc<TextureAllocation> allocation;
+    shm_texture_pod pod{};
+    HRESULT hr = AllocateShmLinearTexture2D(
+        device_->GetMTLDevice(), desc11, texture_info, import_fd, stride, size, offset, storage, allocation, pod
+    );
+    if (FAILED(hr))
+      return hr;
+    storage->rename(std::move(allocation));
+    if (!storage->current() || !storage->current()->texture()) {
+      close(pod.fd);
+      return E_FAIL;
+    }
+    device_->RegisterResidency(storage->current()->texture());
+    storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
+    storage->paired = false;
+    texture = std::move(storage);
+    shm_pod_ = pod;
+    return S_OK;
+  }
+#endif
 
 public:
   // a committed texture of the application's own (not a swap chain's or an adopted one): its allocation may come from,
@@ -497,8 +533,22 @@ public:
     // a committed 2D texture on a shared heap is a Metal shared texture, which other devices and processes open
     // (ID3D12Device::CreateSharedHandle); other shared resources are not shared so far
     // only a VR runtime shares textures between processes this way, so only with MULLION_METALVR (env::metalVR)
+#ifdef _WIN32
     const bool shared = !pHeap && !Reserved && !pTexture && (HeapFlags & D3D12_HEAP_FLAG_SHARED) && planes == 1 &&
                         desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && env::metalVR();
+#else
+    // natively a committed 2D texture on a shared heap is one linear plane of anonymous shm, as Direct3D 11's is
+    // (mullion_shm_texture.hpp), for any application: an embedder presents through them (Neptune's swap chain
+    // buffers). one the linear path cannot hold (mipmaps, an array, MSAA, a compressed or depth format) is made
+    // unshared, and CreateSharedHandle fails on it
+    if (!pHeap && !Reserved && !pTexture && (HeapFlags & D3D12_HEAP_FLAG_SHARED) && planes == 1 &&
+        desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+      if (SUCCEEDED(InitializeShm(texture_info, -1, 0, 0, 0)))
+        return S_OK;
+      WARN("D3D12Texture: texture cannot be shared natively, creating it unshared");
+    }
+    const bool shared = false;
+#endif
     uint64_t offset = HeapOffset;
     for (UINT plane = 0; plane < planes; plane++) {
       if (plane && FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, plane)))
@@ -592,11 +642,6 @@ public:
 #ifdef _WIN32
     if (shared && FAILED(CreateShare()))
       return FAIL(E_FAIL);
-#else
-    // a share's object is a Win32 file mapping, which there are none of natively: the texture is made unshared, as
-    // Direct3D 11 makes one the shm path cannot hold, and CreateSharedHandle fails on it
-    if (shared)
-      WARN("D3D12Texture: no cross-process sharing of committed textures natively, creating it unshared");
 #endif
     return S_OK;
   };
@@ -650,8 +695,48 @@ public:
     return S_OK;
   }
 
+#ifndef _WIN32
+  // a texture over the POD of a share another device or process made (OpenSharedHandle): its fd is the caller's, and
+  // is dup'd
+  HRESULT
+  InitializeShm(const shm_texture_pod &pod) {
+    D3D11_TEXTURE2D_DESC1 desc11{};
+    desc11.Width = pod.width;
+    desc11.Height = pod.height;
+    desc11.MipLevels = pod.mip_levels;
+    desc11.ArraySize = pod.array_size;
+    desc11.Format = DXGI_FORMAT(pod.dxgi_format);
+    desc11.SampleDesc = {pod.sample_count, 0};
+    desc11.Usage = D3D11_USAGE_DEFAULT;
+    desc11.BindFlags = pod.bind_flags;
+    desc_ = SharedDesc12(desc11);
+    heap_props_ = {D3D12_HEAP_TYPE_DEFAULT};
+    heap_flags_ = D3D12_HEAP_FLAG_SHARED;
+    WMTTextureInfo texture_info{};
+    if (FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u)))
+      return FAIL(E_INVALIDARG);
+    if (!desc_.MipLevels)
+      desc_.MipLevels = texture_info.mipmap_level_count;
+    desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    return InitializeShm(texture_info, pod.fd, pod.stride, pod.size, pod.offset);
+  }
+#endif
+
   HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle) override {
+#ifndef _WIN32
+    // natively the handle is the texture's POD, which the texture owns and keeps for its life: a caller does not close
+    // it (mullion_shm_texture.hpp)
+    if (shm_pod_.magic == MULLION_SHARED_TEXTURE_MAGIC) {
+      if (access != GENERIC_ALL)
+        return E_INVALIDARG;
+      // names are Win32 objects' names, which there are none of natively
+      if (name)
+        return E_NOTIMPL;
+      *handle = reinterpret_cast<HANDLE>(&shm_pod_);
+      return S_OK;
+    }
+#endif
     if (!share_ || !share_->named_mapping)
       return E_NOTIMPL;
     // "Currently the only value this parameter accepts is GENERIC_ALL" (ID3D12Device::CreateSharedHandle, Access)
@@ -699,6 +784,10 @@ public:
   }
 
   ~MTLD3D12Texture() {
+#ifndef _WIN32
+    if (shm_pod_.magic == MULLION_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
+      close(shm_pod_.fd);
+#endif
     const bool pool = pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
     EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture), pool, info = pool_info_,
                                    size = pool_size_] {
@@ -1618,6 +1707,20 @@ CreateCommittedTexture(
 
 HRESULT
 OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **ppResource) {
+#ifndef _WIN32
+  // natively a shared texture's handle is its POD (mullion_shm_texture.hpp), its fd valid in this process; anything
+  // else is not a texture's
+  auto pod = reinterpret_cast<const shm_texture_pod *>(handle);
+  if (!mullion_win32_object(handle) || pod->magic != MULLION_SHARED_TEXTURE_MAGIC)
+    return S_FALSE;
+  if (pod->version != MULLION_SHARED_HANDLE_VERSION || pod->fd < 0)
+    return E_INVALIDARG;
+  auto opened = Com(new MTLD3D12Texture(pDevice));
+  HRESULT shm = opened->InitializeShm(*pod);
+  if (FAILED(shm))
+    return shm;
+  return opened->QueryInterface(riid, ppResource);
+#endif
   if (!env::metalVR())
     return S_FALSE;
   SharedTextureData data{};
