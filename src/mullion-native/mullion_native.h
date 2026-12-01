@@ -54,6 +54,18 @@ int32_t dxmt_open_existing_heap_from_fd(void* device, int fd, uint64_t offset, u
                                         uint32_t heap_type, uint32_t heap_flags, const void* iid,
                                         void** heap);
 
+/* == An embedder's swap chain ============================================== */
+
+/* An embedder that presents by itself makes its back buffers with
+ * ID3D11Device::CreateTexture2D.  Setting any private data under this GUID
+ * on such a texture (ID3D11DeviceChild::SetPrivateData, before its views
+ * are made) names it a swap chain's back buffer: its shader resource and
+ * render target views may then take any format of its type group, as a
+ * swap chain's buffers do (an sRGB view of R8G8B8A8_UNORM).  Setting no
+ * data takes the name away.  {5C1D8E0A-3B7F-4E52-9A41-7E2D6C0BF318} */
+#define MULLION_PDID_BACK_BUFFER_INIT \
+    { 0x5c1d8e0a, 0x3b7f, 0x4e52, { 0x9a, 0x41, 0x7e, 0x2d, 0x6c, 0x0b, 0xf3, 0x18 } }
+
 /* == Cross-process shared textures ========================================= */
 
 #define MULLION_SHARED_TEXTURE_MAGIC 0x58544D44u /* 'DMTX' */

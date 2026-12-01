@@ -244,9 +244,30 @@ template <typename TEXTURE_DESC>
 void GetMipmapSize(const TEXTURE_DESC *pDesc, uint32_t level, uint32_t *pWidth,
                    uint32_t *pHeight, uint32_t *pDepth);
 
+#ifdef MULLION_NATIVE
+// MULLION_PDID_BackBuffer (src/mullion-native/mullion_native.h)
+constexpr GUID MullionBackBufferPrivateData = {
+    0x5c1d8e0a, 0x3b7f, 0x4e52, {0x9a, 0x41, 0x7e, 0x2d, 0x6c, 0x0b, 0xf3, 0x18}
+};
+#endif
+
 template <typename tag, typename... Base>
 class TResourceBase : public MTLD3D11DeviceChild<D3D11ResourceCommon, Base...> {
 public:
+#ifdef MULLION_NATIVE
+  // an embedder that keeps its own swap chain (Neptune's guest) names its back buffer: the views of a swap chain's
+  // buffer may take any format of its type group (D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST), an sRGB view of
+  // R8G8B8A8_UNORM as Unity makes, which a texture of CreateTexture2D refuses
+  void OnSetPrivateData(REFGUID guid, UINT DataSize, const void *pData) override {
+    if (guid != MullionBackBufferPrivateData)
+      return;
+    if (pData && DataSize)
+      this->dxgi_usage_ |= DXGI_USAGE_BACK_BUFFER;
+    else
+      this->dxgi_usage_ &= ~DXGI_USAGE_BACK_BUFFER;
+  }
+#endif
+
   TResourceBase(const tag::DESC1 &desc, MTLD3D11Device *device) :
       MTLD3D11DeviceChild<D3D11ResourceCommon, Base...>(device),
       desc(desc),
