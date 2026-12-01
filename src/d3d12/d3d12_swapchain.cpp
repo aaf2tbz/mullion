@@ -57,7 +57,9 @@ TODO: some implementations can be shared with d3d11 swapchain
 
 namespace mullion {
 
-WMTColorSpace
+// file-local, as d3d11_swapchain.cpp's copies are, so they stay distinct symbols where d3d12, d3d11 and dxgi link
+// into one image (libmullion-native.dylib)
+static WMTColorSpace
 ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space, bool hdr) {
   switch (color_space) {
   case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
@@ -76,7 +78,7 @@ ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space, bool hdr) {
 /**
  FIXME: duplicated implementation in dxgi_output.cpp
 */
-uint32_t
+static uint32_t
 GetMonitorFormatBpp(DXGI_FORMAT Format) {
   switch (Format) {
   case DXGI_FORMAT_R8G8B8A8_UNORM:

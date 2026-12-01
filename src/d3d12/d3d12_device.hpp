@@ -124,11 +124,11 @@ HRESULT CreateLibraryRootSignature(
 // subobject types
 struct LibrarySubobject {
   D3D12_STATE_SUBOBJECT_TYPE type;
-  std::wstring name;
+  str::wide_string name;
   // a root signature, serialized
   std::span<const uint8_t> bytes;
   // an association's subobject, then its exports; a hit group's any hit, closest hit and intersection shaders
-  std::vector<std::wstring> names;
+  std::vector<str::wide_string> names;
   // a shader config's payload and attribute sizes, a pipeline config's depth and flags, or state object flags
   uint32_t values[2]{};
 };
@@ -209,11 +209,15 @@ LabelForCapture(obj_handle_t object, const WCHAR *name) {
   static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
   if (!capturable || !object || !name)
     return;
+#ifdef _WIN32
   int length = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
   if (length <= 0)
     return;
   std::string label(length, '\0');
   WideCharToMultiByte(CP_UTF8, 0, name, -1, label.data(), length, nullptr, nullptr);
+#else
+  std::string label = str::fromws(name);
+#endif
   // setLabel: of any Metal object (MTLCommandEncoder_setLabel sends it as it is)
   MTLCommandEncoder_setLabel(object, WMT::String::string(label.c_str(), WMTUTF8StringEncoding).handle);
 }

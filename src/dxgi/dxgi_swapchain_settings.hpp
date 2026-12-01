@@ -13,6 +13,10 @@ PresentCopies(const DXGI_PRESENT_PARAMETERS *parameters, UINT width, UINT height
   std::vector<PresentCopy> copies;
   if (!parameters || !parameters->DirtyRectsCount || !parameters->pDirtyRects)
     return copies;
+#ifndef _WIN32
+  // no GDI regions natively: the frame is presented as new, all of it drawn
+  return copies;
+#else
   HRGN kept = CreateRectRgn(0, 0, width, height), scrolled = CreateRectRgn(0, 0, 0, 0);
   for (UINT i = 0; i < parameters->DirtyRectsCount; i++) {
     HRGN dirty = CreateRectRgnIndirect(&parameters->pDirtyRects[i]);
@@ -38,6 +42,7 @@ PresentCopies(const DXGI_PRESENT_PARAMETERS *parameters, UINT width, UINT height
     DeleteObject(region);
   }
   return copies;
+#endif
 }
 
 // what a swap chain keeps for the settings of IDXGISwapChain1 and IDXGISwapChain2 that leave its buffers as they are

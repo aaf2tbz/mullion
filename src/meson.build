@@ -24,3 +24,8 @@ endif
 if get_option('enable_nvngx')
 subdir('nvngx')
 endif
+
+# Last: links every module above into the single native dylib.
+if not mullion_crossbuild
+subdir('mullion-native')
+endif

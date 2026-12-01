@@ -4,8 +4,12 @@
 #include <mutex>
 #include <optional>
 #include <vector>
+#ifdef _WIN32
 #include <windef.h>
 #include <winbase.h>
+#else
+#include "util_win32_compat.h"
+#endif
 
 namespace mullion {
 

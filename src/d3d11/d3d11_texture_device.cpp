@@ -29,6 +29,10 @@
 #include "mullion_texture.hpp"
 #include "d3d11_resource.hpp"
 #include "util_win32_compat.h"
+#ifndef _WIN32
+#include "d3d11_texture_shared_native.hpp"
+#include <unistd.h>
+#endif
 
 #include <limits>
 #include <mutex>
@@ -169,6 +173,11 @@ private:
   Rc<RenamableTexturePool> renamable_;
   float min_lod = 0.0;
   Rc<TextureShare> share_;
+#ifndef _WIN32
+  /* Native shm sharing: legacy-handle POD returned by GetSharedHandle;
+   * owns its fd.  magic == 0 when this texture is not shared. */
+  shm_texture_pod shm_pod_ = {};
+#endif
 
   using SRVBase =
       TResourceViewBase<tag_shader_resource_view<DeviceTexture<tag_texture>>>;
@@ -301,6 +310,22 @@ public:
         this->texture_->paired = paired(*pDesc, *this->texture_);
         this->keyed_mutex_ = std::move(keyed_mutex);
       }
+
+#ifndef _WIN32
+  DeviceTexture(
+      const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, const shm_texture_pod &pod, MTLD3D11Device *pDevice
+  ) :
+      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice), shm_pod_(pod) {
+        this->texture_ = std::move(u_texture);
+        this->texture_->centered = centered(*pDesc);
+        this->texture_->paired = paired(*pDesc, *this->texture_);
+      }
+
+  ~DeviceTexture() {
+    if (shm_pod_.magic == MULLION_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
+      close(shm_pod_.fd);
+  }
+#endif
 
   Rc<StagingResource> staging(UINT) final { return nullptr; }
   Rc<DynamicBuffer> dynamicBuffer(UINT*, UINT*) final { return {}; }
@@ -455,6 +480,15 @@ public:
       return S_OK;
     }
 
+#ifndef _WIN32
+    /* Legacy-handle semantics: the same POD pointer every call, valid for
+     * the texture's lifetime, never closed by the caller. */
+    if (shm_pod_.magic == MULLION_SHARED_TEXTURE_MAGIC) {
+      *pSharedHandle = reinterpret_cast<HANDLE>(&shm_pod_);
+      return S_OK;
+    }
+#endif
+
     if (!share_) {
       return E_INVALIDARG;
     }
@@ -484,6 +518,7 @@ public:
     // "the name is in the same namespace as the name of any other object that can be opened by a process, such as a
     // file, a mutex, or an event, and a name can be used by only one resource at a time" and "Creation fails if the
     // name is already used" with DXGI_ERROR_NAME_ALREADY_EXISTS (Microsoft Learn, IDXGIResource1::CreateSharedHandle)
+#ifdef _WIN32
     if (pName && !share_->published_name) {
       // the carrier is named after the share's id, and one object has one name, so the caller's name is published
       // as a mapping of the same identity: an open by that name finds the identity, whose `mapping_name` is the
@@ -519,6 +554,7 @@ public:
       UnmapViewOfFile(view);
       share_->published_name = published;
     }
+#endif
 
     // the caller gets a handle to the share's own object: "The duplicate handle refers to the same object as the
     // original handle" (Microsoft Learn, DuplicateHandle), which is what makes a kept handle outlive every resource
@@ -628,6 +664,38 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
 
   auto shared_flag =
       D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+#ifndef _WIN32
+  if (finalDesc.MiscFlags & shared_flag) {
+    /* Native: no Wine sections or mach port shares; share as a linear
+     * texture over anonymous shm (see d3d11_texture_shared_native.hpp). */
+    if (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) {
+      ERR("DeviceTexture: NT-handle sharing not supported natively");
+      return E_FAIL;
+    }
+    /* A texture the linear shm path cannot hold (an array, mipmaps, MSAA, a compressed or depth format, not 2D) is
+     * created unshared: games flag resources they never open elsewhere (THE FINALS: a 2-slice array for its practice
+     * range, whose failure the game reports as running out of video memory). GetSharedHandle then fails on it. */
+    if constexpr (!std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
+      WARN("DeviceTexture: only Texture2D can be shared natively, creating it unshared");
+    } else {
+      Rc<Texture> shm_texture;
+      Rc<TextureAllocation> shm_allocation;
+      shm_texture_pod pod;
+      HRESULT hr = AllocateShmLinearTexture2D(
+          pDevice, finalDesc, info, -1, 0, 0, 0, shm_texture, shm_allocation, pod
+      );
+      if (SUCCEEDED(hr)) {
+        texture = std::move(shm_texture);
+        initialize(std::move(shm_allocation));
+        *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+            ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pod, pDevice))
+        );
+        return S_OK;
+      }
+      WARN("DeviceTexture: texture cannot be shared natively, creating it unshared");
+    }
+  }
+#else
   if (finalDesc.MiscFlags & shared_flag) {
     // use a dedicated path for now, because there are other works for private storage mode
 
@@ -719,6 +787,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     );
     return S_OK;
   }
+#endif /* _WIN32 */
 
   Flags<TextureAllocationFlag> flags;
   flags.set(finalDesc.CPUAccessFlags ? TextureAllocationFlag::GpuManaged : TextureAllocationFlag::GpuPrivate);
@@ -991,6 +1060,68 @@ WrapTexture(
   }
 }
 
+#ifndef _WIN32
+
+/* Native: hResource is a pointer to the exporter's shm_texture_pod, with
+ * the fd field already valid in this process.  The fd is dup'd internally;
+ * the caller keeps ownership of its copy. */
+HRESULT
+ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture) {
+  InitReturnPtr(ppTexture);
+
+  if (!hResource) {
+    WARN("ImportSharedTexture: NULL handle");
+    return E_INVALIDARG;
+  }
+
+  if (ppTexture == nullptr)
+    return S_FALSE;
+
+  const auto *pod = reinterpret_cast<const shm_texture_pod *>(hResource);
+  if (pod->magic != MULLION_SHARED_TEXTURE_MAGIC || pod->version != MULLION_SHARED_HANDLE_VERSION || pod->fd < 0) {
+    WARN("ImportSharedTexture: bad shm descriptor");
+    return E_INVALIDARG;
+  }
+
+  D3D11_TEXTURE2D_DESC1 desc = {};
+  desc.Width = pod->width;
+  desc.Height = pod->height;
+  desc.MipLevels = pod->mip_levels;
+  desc.ArraySize = pod->array_size;
+  desc.Format = (DXGI_FORMAT)pod->dxgi_format;
+  desc.SampleDesc.Count = pod->sample_count;
+  desc.SampleDesc.Quality = 0;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = pod->bind_flags;
+  desc.CPUAccessFlags = pod->cpu_access;
+  desc.MiscFlags = pod->misc_flags;
+  desc.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+
+  WMTTextureInfo info{};
+  D3D11_TEXTURE2D_DESC1 finalDesc;
+  if (FAILED(CreateMTLTextureDescriptor(pDevice, &desc, &finalDesc, &info))) {
+    WARN("ImportSharedTexture: invalid texture description");
+    return E_INVALIDARG;
+  }
+
+  Rc<Texture> texture;
+  Rc<TextureAllocation> allocation;
+  shm_texture_pod own_pod;
+  HRESULT hr = AllocateShmLinearTexture2D(
+      pDevice, finalDesc, info, pod->fd, pod->stride, pod->size, pod->offset, texture, allocation, own_pod
+  );
+  if (FAILED(hr))
+    return hr;
+  /* Contents come from the producer; no initialization. */
+  texture->rename(std::move(allocation));
+
+  Com<DeviceTexture<tag_texture_2d>> device_texture =
+      ref(new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod, pDevice));
+  return device_texture->QueryInterface(riid, ppTexture);
+}
+
+#else /* _WIN32 */
+
 HRESULT
 ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture) {
   InitReturnPtr(ppTexture);
@@ -1044,9 +1175,15 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   }
 }
 
+#endif /* _WIN32 */
+
 HRESULT
 ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture) {
   InitReturnPtr(ppTexture);
+#ifndef _WIN32
+  // an NT handle is a Win32 file mapping, which there are none of natively (ImportSharedTexture takes shm handles)
+  return E_NOTIMPL;
+#else
 
   if (IsLegacySharedHandle(hResource)) {
     WARN("ImportSharedTextureFromNtHandle: Invalid shared handle type");
@@ -1085,6 +1222,7 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
     ERR("ImportSharedTextureFromNtHandle: Unsupported resource dimension");
     return E_INVALIDARG;
   }
+#endif
 }
 
 HRESULT
@@ -1094,6 +1232,11 @@ ImportSharedTextureByName(
   // "opens a shared resource using a name of a shared resource that was created with the NT handle sharing flag"
   // (Microsoft Learn, IDXGIResource1::OpenSharedResourceByName): the name a CreateSharedHandle published resolves
   // to the share's identity, which names the carrier that holds the share's keyed mutex state
+#ifndef _WIN32
+  // names are Win32 objects' names, which there are none of natively
+  InitReturnPtr(ppTexture);
+  return E_NOTIMPL;
+#else
   HANDLE mapping = nullptr;
   if (FAILED(openHandleByName(lpName, MappingAccess(dwDesiredAccess), &mapping))) {
     WARN("ImportSharedTextureByName: Failed to open shared texture by name");
@@ -1120,6 +1263,7 @@ ImportSharedTextureByName(
   HRESULT res = ImportSharedTextureFromNtHandle(pDevice, mapping, riid, ppTexture);
   CloseHandle(mapping);
   return res;
+#endif
 }
 
 #pragma endregion

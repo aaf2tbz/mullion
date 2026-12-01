@@ -40,6 +40,8 @@ benchmark('d3d11_tessellation_bench',
 # tests/fuzz.py's harness: runs generated compute shaders and prints what they wrote
 executable('d3d11_shader_fuzz', 'd3d11_shader_fuzz.cpp', dependencies : d3d11_test_deps)
 executable('where', ['where.cpp'], dependencies : [cpp.find_library('dbghelp')])
+# no test: where a program's threads are when where.exe cannot walk their frames, such as one spinning in FEX's JIT
+executable('threadrip', ['threadrip.cpp'], dependencies : [cpp.find_library('psapi')])
 # 'window' tests present to a real window
 test('d3d11_xrbias', executable('d3d11_xrbias', ['d3d11_xrbias.cpp'],
      dependencies : d3d11_test_deps + [cpp.find_library('gdi32')]),

@@ -57,6 +57,7 @@ private:
   std::vector<std::weak_ptr<Completion>> watched_;
   size_t swept_ = 16;
 
+#ifdef _WIN32
   Watcher() {
     auto wait = CreateThreadpoolWait(
         [](PTP_CALLBACK_INSTANCE, void *context, PTP_WAIT wait, TP_WAIT_RESULT) {
@@ -68,6 +69,18 @@ private:
   }
 
   void Look(PTP_WAIT wait);
+#else
+  // no thread pool natively: a thread of its own waits on the event, for as long as the process
+  Watcher() {
+    std::thread([this] {
+      env::setThreadName("mullion-fence-watcher");
+      while (WaitForSingleObject(reached, INFINITE) == WAIT_OBJECT_0)
+        Look();
+    }).detach();
+  }
+
+  void Look();
+#endif
 };
 
 // a shared fence's value is its event's, which the devices it is shared with signal too. Metal's events only rise, so
@@ -111,10 +124,15 @@ struct Completion : Reached, std::enable_shared_from_this<Completion> {
   }
 };
 
+#ifdef _WIN32
 void
 Watcher::Look(PTP_WAIT wait) {
   // set again first: a notification that comes while the fences are looked at has them looked at again
   SetThreadpoolWait(wait, reached, nullptr);
+#else
+void
+Watcher::Look() {
+#endif
   std::vector<std::shared_ptr<Completion>> live;
   {
     std::lock_guard<mullion::mutex> lock(mutex_);
@@ -163,8 +181,10 @@ public:
       if (!(event = device_->GetMTLDevice().newSharedEvent()))
         return E_OUTOFMEMORY;
       event.signalValue(InitialValue);
+#ifdef _WIN32
       if (!shareEvent(event, mach_port_name_))
         return E_FAIL;
+#endif
     }
     // an opened fence has the value of the fence it opens, a created one its initial value
     completion_->value = event ? event.signaledValue() : InitialValue;
@@ -184,7 +204,12 @@ public:
 
   HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, const WCHAR *name, HANDLE *handle) override {
+#ifdef _WIN32
     return mach_port_name_[0] ? shareHandle(mach_port_name_, attributes, name, handle) : E_INVALIDARG;
+#else
+    // a fence's handle is a Win32 file mapping, which there are none of natively
+    return E_NOTIMPL;
+#endif
   }
 
   ULONG STDMETHODCALLTYPE

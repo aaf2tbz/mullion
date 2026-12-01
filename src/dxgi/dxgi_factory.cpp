@@ -62,6 +62,7 @@ class StatusNotifications {
   inline static mullion::mutex mutex_;
   inline static std::unordered_map<DWORD, Target> occlusion_, stereo_;
   inline static DWORD cookie_ = 0;
+#ifdef _WIN32
   inline static HWINEVENTHOOK hook_ = nullptr;
 
   static void CALLBACK
@@ -88,6 +89,13 @@ class StatusNotifications {
     return target.event && query(target.event, 2, info, sizeof(info), nullptr) >= 0 &&
            std::wstring_view(name.Buffer, name.Length / sizeof(WCHAR)) == L"Event";
   }
+#else
+  // natively there are no windows to be minimized: an event is kept, and never raised, and no window is valid
+  static bool
+  valid(const Target &target) {
+    return target.event && !target.window;
+  }
+#endif
 
 public:
   static HRESULT
@@ -100,6 +108,7 @@ public:
     for (auto &[_, registered] : targets)
       if (occlusion && target.event && registered.event == target.event)
         return DXGI_ERROR_INVALID_CALL;
+#ifdef _WIN32
     if (occlusion && !hook_) {
       HMODULE module;
       GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -109,6 +118,7 @@ public:
       if (!hook_)
         return HRESULT_FROM_WIN32(GetLastError());
     }
+#endif
     *cookie = ++cookie_;
     targets.emplace(*cookie, target);
     return S_OK;
@@ -118,10 +128,12 @@ public:
   remove(bool occlusion, DWORD cookie) {
     std::lock_guard lock(mutex_);
     (occlusion ? occlusion_ : stereo_).erase(cookie);
+#ifdef _WIN32
     if (occlusion && occlusion_.empty() && hook_) {
       UnhookWinEvent(hook_);
       hook_ = nullptr;
     }
+#endif
   }
 };
 

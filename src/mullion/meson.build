@@ -29,6 +29,11 @@ mullion_src = [
   'mullion_tessellation_templates.cpp',
 ]
 
+if not mullion_crossbuild
+  # native shared textures over shm (D3D11 and D3D12)
+  mullion_src += [ 'mullion_shm_texture.cpp' ]
+endif
+
 mullion_shaders = [
   'mullion_command.metal'
 ]

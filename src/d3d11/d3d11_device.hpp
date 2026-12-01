@@ -9,6 +9,7 @@
 #include "mullion_format.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
+#include "util_win32_compat.h"
 #include <atomic>
 #include <utility>
 #include <vector>
