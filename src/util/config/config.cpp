@@ -57,6 +57,12 @@ namespace mullion {
     { R"(\\BONELAB_Steam_Windows64\.exe$)", {{
       { "d3d11.defuseFma",   "True" },
     }} },
+    /** Blade & Sorcery: its shoreline shader tessellates (tri patches, fractional odd);
+     *  with the pipeline built for factors up to 63 the shoreline shows wedge-shaped
+     *  holes, and capped at 4 it renders whole */
+    { R"(\\BladeAndSorcery\.exe$)", {{
+      { "d3d11.maxTessFactor",   "4" },
+    }} },
     /** Helldivers 2 */
     { R"(\\helldivers2\.exe$)", {{
       { "d3d11.maxFeatureLevel",   "12_1" },
