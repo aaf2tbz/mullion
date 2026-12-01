@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <windows.h>
+#include "util_win32_compat.h"
 #include <cstring>
 #include <mutex>
 #include <unordered_set>

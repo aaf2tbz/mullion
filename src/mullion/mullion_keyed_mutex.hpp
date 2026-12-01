@@ -20,6 +20,7 @@
 #include "Metal.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include <windows.h>
+#include "util_win32_compat.h"
 #include <atomic>
 #include <cstdint>
 #include <functional>

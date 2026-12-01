@@ -1,0 +1,9 @@
+prefix=@prefix@
+libdir=${prefix}/@libdir@
+includedir=${prefix}/@includedir@
+
+Name: mullion-native
+Description: MULLION native D3D-on-Metal backend
+Version: @version@
+Libs: -L${libdir} -lmullion-native
+Cflags: -I${includedir}/mullion-native

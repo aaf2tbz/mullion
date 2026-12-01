@@ -20,6 +20,12 @@
 #include "mullion_memory.hpp"
 #include "d3d12_pageable.hpp"
 #include "com/com_pointer.hpp"
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 namespace mullion {
 
@@ -135,6 +141,35 @@ public:
     return S_OK;
   }
 
+#ifndef _WIN32
+  // the bytes [offset, offset + size) of a shared memory object an embedder holds, as OpenExistingHeapFromAddress has
+  // an application's: buffers placed on the heap are Metal buffers over those pages (newBufferWithBytesNoCopy), so
+  // what is written through the memory object is what the GPU reads, with no copy. `fd` is borrowed: the mapping keeps
+  // the pages. the window is in pages, as a buffer over memory starts on one, and placements are 64 KiB apart
+  HRESULT
+  ImportFd(int fd, uint64_t offset, uint64_t size) {
+    const uint64_t page = getpagesize();
+    struct stat st;
+    if (fd < 0 || !size || offset % page || size % page || offset > UINT64_MAX - size)
+      return FAIL(E_INVALIDARG);
+    // the object has to hold the whole window: touching a page past its end raises SIGBUS
+    if (fstat(fd, &st) || uint64_t(st.st_size) < offset + size)
+      return FAIL(E_INVALIDARG);
+    void *mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off_t(offset));
+    if (mapped == MAP_FAILED) {
+      ERR("D3D12Heap: failed to map ", size, " bytes of fd ", fd, " at ", offset, ": ", errno);
+      return FAIL(E_OUTOFMEMORY);
+    }
+    // the last buffer placed on the heap unmaps it, as each holds the mapping
+    memory = std::shared_ptr<void>(mapped, [size](void *pointer) { munmap(pointer, size); });
+    desc_ = {size,
+             {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0, 1, 1},
+             D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+             D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER};
+    return S_OK;
+  }
+#endif
+
   virtual D3D12_HEAP_DESC *STDMETHODCALLTYPE
   GetDesc(D3D12_HEAP_DESC *__ret) {
     *__ret = desc_;
@@ -163,5 +198,32 @@ CreateHeap(MTLD3D12Device *pDevice, const D3D12_HEAP_DESC *pDesc, REFIID riid, v
     return S_FALSE;
   return heap->QueryInterface(riid, ppHeap);
 }
+
+#ifndef _WIN32
+// the embedder's import of shared memory as a heap (mullion_native.h): `device` is an ID3D12Device Mullion made
+extern "C" int32_t
+dxmt_open_existing_heap_from_fd(
+    void *device, int fd, uint64_t offset, uint64_t size, uint32_t heap_type, uint32_t heap_flags, const void *iid,
+    void **heap
+) {
+  if (!heap || !iid)
+    return E_POINTER;
+  *heap = nullptr;
+  if (!device)
+    return E_INVALIDARG;
+  // the device's own interface, which is Mullion's device (MTLD3D12Device derives from it alone)
+  Com<ID3D12Device15> d3d12;
+  if (FAILED(static_cast<IUnknown *>(device)->QueryInterface(__uuidof(ID3D12Device15), (void **)&d3d12)))
+    return E_INVALIDARG;
+  // the application's heap type and flags say what it will place there; the heap is what the memory is
+  TRACE("dxmt_open_existing_heap_from_fd: fd ", fd, " at ", offset, ", ", size, " bytes (type ", heap_type,
+        ", flags ", heap_flags, ")");
+  auto imported = Com(new MTLD3D12HeapImpl(static_cast<MTLD3D12Device *>(d3d12.ptr())));
+  HRESULT hr = imported->ImportFd(fd, offset, size);
+  if (FAILED(hr))
+    return hr;
+  return imported->QueryInterface(*static_cast<const GUID *>(iid), heap);
+}
+#endif
 
 }; // namespace mullion

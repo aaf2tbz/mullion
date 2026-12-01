@@ -14,6 +14,7 @@ public:
   MTLD3D11DeviceObject(MTLD3D11Device *pDevice) : m_parent(pDevice) {}
 
   virtual void OnSetDebugObjectName(LPCSTR Name) {}
+  virtual void OnSetPrivateData(REFGUID guid, UINT DataSize, const void *pData) {}
 
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize,
                                            void *pData) final {
@@ -27,6 +28,7 @@ public:
       std::string str((char *)pData, DataSize);
       OnSetDebugObjectName(str.c_str());
     }
+    OnSetPrivateData(guid, DataSize, pData);
     return m_privateData.setData(guid, DataSize, pData);
   }
 

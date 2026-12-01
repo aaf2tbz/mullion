@@ -15,14 +15,18 @@ public:
   struct GDIState {
     mullion::mutex mutex;
     HDC dc = nullptr;
+#ifdef _WIN32
     HGDIOBJ old = nullptr;
+#endif
     void *bits = nullptr;
 
     ~GDIState() {
+#ifdef _WIN32
       if (dc) {
         DeleteObject(SelectObject(dc, old));
         DeleteDC(dc);
       }
+#endif
     }
   };
 
@@ -133,6 +137,11 @@ public:
       return E_INVALIDARG;
     if (!gdi_)
       return DXGI_ERROR_INVALID_CALL;
+#ifndef _WIN32
+    // no GDI natively: an embedder presents through shared textures
+    *phdc = nullptr;
+    return E_NOTIMPL;
+#else
     std::lock_guard lock(gdi_->mutex);
     const auto &desc = desc_;
     if (gdi_->dc)
@@ -194,12 +203,16 @@ public:
     gdi_->dc = dc;
     *phdc = dc;
     return S_OK;
+#endif
   }
 
   HRESULT STDMETHODCALLTYPE
   ReleaseDC(RECT *pDirtyRect) final {
     if (!gdi_)
       return DXGI_ERROR_INVALID_CALL;
+#ifndef _WIN32
+    return DXGI_ERROR_INVALID_CALL;
+#else
     std::lock_guard lock(gdi_->mutex);
     if (!gdi_->dc)
       return DXGI_ERROR_INVALID_CALL;
@@ -218,6 +231,7 @@ public:
     DeleteDC(gdi_->dc);
     gdi_->dc = nullptr;
     return S_OK;
+#endif
   }
 
   HRESULT STDMETHODCALLTYPE

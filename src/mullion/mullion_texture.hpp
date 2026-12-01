@@ -171,8 +171,8 @@ public:
 
 private:
   TextureAllocation(
-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-      unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_texture, unsigned offset,
+      const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
   );
   TextureAllocation(
       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
@@ -348,6 +348,13 @@ public:
   // without a texture where Metal could not make it, which the next call tries again. its caller serializes calls
   Rc<TextureAllocation> formatViewMove();
   Rc<TextureAllocation> import(mach_port_t mach_port);
+  /* Linear texture over a caller-provided buffer (must be constructed with
+   * the (bytes_per_image, bytes_per_row, ...) ctor).  Used by the native
+   * shm-backed shared-texture path. */
+  Rc<TextureAllocation>
+  allocateFromBuffer(
+      WMT::Reference<WMT::Buffer> &&buffer, void *mapped, unsigned offset, Flags<TextureAllocationFlag> flags
+  );
   // an allocation of a Metal texture another API made, of this texture's description (D3D11On12's wrapped resources)
   Rc<TextureAllocation> wrap(WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags);
 

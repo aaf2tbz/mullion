@@ -1,6 +1,7 @@
 #include "mullion_memory.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
+#include "util_win32_compat.h"
 #include "thread.hpp"
 #include "util_env.hpp"
 #include <windows.h>

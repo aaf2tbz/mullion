@@ -1,9 +1,13 @@
 #include "mullion_heartbeat.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
+#include "util_win32_compat.h"
 #include "thread.hpp"
 #include "util_env.hpp"
 #include <windows.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -97,12 +101,23 @@ void Beat();
 bool
 enabled() {
   static const bool on = env::getEnvVar("MULLION_RESIDENCY_HEARTBEAT") != "0" && [] {
+#ifdef _WIN32
     HMODULE module;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&Beat), &module))
       return true;
     WARN("residency heartbeat: off, as its module cannot be kept loaded: ", GetLastError());
     return false;
+#else
+    // the image is kept loaded as GET_MODULE_HANDLE_EX_FLAG_PIN keeps a DLL: dlopen with RTLD_NODELETE
+    Dl_info info;
+    if (dladdr(reinterpret_cast<const void *>(&Beat), &info) && info.dli_fname &&
+        dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE))
+      return true;
+    const char *error = dlerror();
+    WARN("residency heartbeat: off, as its image cannot be kept loaded: ", error ? error : "no image");
+    return false;
+#endif
   }();
   return on;
 }

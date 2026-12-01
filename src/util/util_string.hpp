@@ -12,6 +12,7 @@
 
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <vector>
 #include <cstdint>
@@ -156,6 +157,17 @@ std::string fromws(const WCHAR *ws);
  * \returns Wide string object
  */
 std::wstring tows(const char *mbs);
+
+// a string of WCHAR, which is wchar_t on Windows and char16_t natively (Windows' 16 bits, as an application's are)
+#ifdef _WIN32
+using wide_string = std::wstring;
+using wide_string_view = std::wstring_view;
+#define MULLION_WIDE(s) L##s
+#else
+using wide_string = std::basic_string<WCHAR>;
+using wide_string_view = std::basic_string_view<WCHAR>;
+#define MULLION_WIDE(s) u##s
+#endif
 
 #ifdef _WIN32
 using path_string = std::wstring;
