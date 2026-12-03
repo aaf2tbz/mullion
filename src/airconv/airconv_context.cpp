@@ -2,6 +2,7 @@
 #include <set>
 #include <cstdlib>
 #include <cstring>
+#include "nt/air_builder.hpp"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
@@ -20,6 +21,9 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/LICM.h"
+#include "llvm/Transforms/Scalar/ADCE.h"
+#include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/IPO/DeadArgumentElimination.h"
@@ -164,7 +168,7 @@ AvoidConstantDividends(llvm::Module &M) {
     auto Attrs = AttributeList::get(
         Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                   {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                  {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                  {~0U, llvm::air::ReadNoneAttribute(Context)}}
     );
     auto Reverse = M.getOrInsertFunction("air.reverse_bits" + Suffix, FunctionType::get(Ty, {Ty}, false), Attrs);
     IRBuilder<> B(Op);
@@ -409,6 +413,9 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     if (!skip || !strstr(skip, "simdgroup-barrier"))
       GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
     GlobalCleanupPM.addPass(air::GuardOutOfBoundsPass());
+    GlobalCleanupPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
+    GlobalCleanupPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
+    GlobalCleanupPM.addPass(ADCEPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
     // the shader cache's key has, for another window): more, and Metal's compiler spills them
     if (!skip || !strstr(skip, "hoist-loads")) {
@@ -487,9 +494,12 @@ linkDenorm(llvm::Module &M) {
   linkShader(M, air_denorm);
 }
 
+// for a module that calls air_samplepos.metal's functions, as the converter does itself (AIRBuilder::CreateSamplePos,
+// a target-independent rasterizer's coverage) where no instruction of the shader names them
 void
 linkSamplePos(llvm::Module &M) {
-  linkShader(M, air_samplepos);
+  if (M.getFunction("mullion.sample_pos.i32") || M.getFunction("mullion.forced_coverage.i32"))
+    linkShader(M, air_samplepos);
 }
 
 void

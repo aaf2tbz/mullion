@@ -360,8 +360,11 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (UAVBuffer) {
         auto [buffer_view, first] = UAVBuffer->view_(View, UAVBuffer->current(), Slice.firstElement);
+        uint32_t low = buffer_view.gpu_resource_id
+            ? uint32_t(first)
+            : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(UAVBuffer->pixelFormat(View))));
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | first;
+        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
         gpu_storage.UAVTexelBuffer.padding[0] = UAVBuffer->current()->gpuAddress();
         gpu_storage.UAVTexelBuffer.padding[1] = UAVBuffer->current()->gpuAddress() + Slice.byteOffset;
       } else {
@@ -410,8 +413,11 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (Buffer) {
         auto [buffer_view, first] = Buffer->view_(View, Buffer->current(), Slice.firstElement);
+        uint32_t low = buffer_view.gpu_resource_id
+            ? uint32_t(first)
+            : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(Buffer->pixelFormat(View))));
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | first;
+        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
         gpu_storage.UAVTexelBuffer.padding[1] = Buffer->current()->gpuAddress() + Slice.byteOffset;
       } else {
         gpu_storage.UAVTexelBuffer.resource_id = 0;
@@ -822,7 +828,7 @@ public:
     // MULLION_D3D12_MINMAX_FILTER=0 leaves the minimum and maximum filters' emulation out of pipelines (A/B runs): such
     // samplers then filter as Metal's do
     static const bool minmax_filter = env::getEnvVar("MULLION_D3D12_MINMAX_FILTER") != "0";
-    auto emulations = cached.emulations & (minmax_filter ? ~0u : ~uint32_t(SM50_SHADER_FLAG_NO_MINMAX_FILTER));
+    auto emulations = minmax_filter ? cached.emulations : cached.emulations & ~uint64_t(SM50_SHADER_FLAG_NO_MINMAX_FILTER);
     if (emulations & ~device_->sampler_emulations)
       device_->sampler_emulations |= emulations;
     if (trace::On(trace::Shader) &&

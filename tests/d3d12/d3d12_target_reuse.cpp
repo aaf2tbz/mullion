@@ -1,14 +1,16 @@
-// contract: a committed render target or depth buffer made after another of the same description was released is a
-// texture of its own: its views name its own subresources, and what a clear writes there is what a copy reads back,
-// whatever views the released one had. "Render Target and Depth Stencil ... resources must be initialized" by a clear,
-// a discard or a copy before other use (ID3D12GraphicsCommandList::DiscardResource), so only what was written after
-// that is read; a committed texture that is neither a target nor a depth buffer starts zeroed, as committed resources
-// do unless made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED. each round makes the texture again, makes its views in another
-// order than the round before (a view of the last round's subresource order would clear the wrong one) and checks
-// every subresource; RGBA8 targets, typeless ones with sRGB views and D32 depth buffers, with mips and array layers;
-// a texture made with CREATE_NOT_ZEROED then one without, of one description, and the second reads zero. the
-// textures are of more than a MiB each.
+// contract: a committed texture starts zeroed unless made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED ("By default,
+// committed resources and heaps are almost always zeroed upon creation", D3D12_HEAP_FLAGS; "Committed resources do not
+// require any special initialization", D3D12 Resource Heaps spec), render targets and depth buffers too, whatever was
+// released before it. one made with that flag starts undefined, and may be memory a released texture had; it is then
+// a texture of its own: its views name its own subresources, and what a clear writes there is what a copy reads back,
+// whatever views the released one had. rounds alternate: an even one makes the texture without the flag and reads it
+// before anything writes it (zero), an odd one with it, after the even one before it made and released a texture of
+// the same description. each round makes its views in another order than the round before (a view of the last
+// round's subresource order would clear the wrong one), clears every subresource and checks them all; RGBA8 targets,
+// typeless ones with sRGB views and D32 depth buffers, with mips and array layers, and plain textures, which are
+// given data before they are released. the textures are of more than a MiB each.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_flags
+// https://microsoft.github.io/DirectX-Specs/d3d/ResourceHeaps.html
 #include "d3d12_test.hpp"
 #include <d3d12.h>
 #include <vector>
@@ -56,18 +58,32 @@ main() {
                                           : is_depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE
                                                      : D3D12_RESOURCE_STATE_RENDER_TARGET;
       ComPtr<ID3D12Resource> texture;
-      // a plain texture's odd rounds start undefined, and are not read
-      const bool undefined = plain && round % 2;
-      CHECK(device->CreateCommittedResource(&heap, undefined ? D3D12_HEAP_FLAG_CREATE_NOT_ZEROED : D3D12_HEAP_FLAG_NONE,
+      // odd rounds start undefined: a plain texture's are not read, a target's only after its clears
+      const bool not_zeroed = round % 2, undefined = plain && not_zeroed, zeroed = !not_zeroed;
+      CHECK(device->CreateCommittedResource(&heap, not_zeroed ? D3D12_HEAP_FLAG_CREATE_NOT_ZEROED : D3D12_HEAP_FLAG_NONE,
                                             &desc, state, nullptr, IID_PPV_ARGS(&texture)));
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[subs];
       UINT64 total = 0;
       device->GetCopyableFootprints(&desc, 0, subs, 0, footprints, nullptr, nullptr, &total);
       auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
       auto upload = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ);
+      auto first = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
       CHECK(forget(readback.Get()));
+      CHECK(forget(first.Get()));
       CHECK(allocator->Reset());
       CHECK(list->Reset(allocator.Get(), nullptr));
+      // a target that starts zeroed, read before its clears
+      if (!plain && zeroed) {
+        transition(list.Get(), texture.Get(), state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        for (UINT sub = 0; sub < subs; sub++) {
+          D3D12_TEXTURE_COPY_LOCATION dst{first.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+          dst.PlacedFootprint = footprints[sub];
+          D3D12_TEXTURE_COPY_LOCATION src{texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          src.SubresourceIndex = sub;
+          list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
+        transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+      }
       // the views, in an order that turns with the round
       for (UINT k = 0; k < subs; k++) {
         const UINT sub = (k + round) % subs, mip = sub % mips, layer = sub / mips;
@@ -120,8 +136,21 @@ main() {
       }
       CHECK(submit(device.Get(), queue.Get(), list.Get()));
       const uint8_t *bytes;
-      CHECK(readback->Map(0, nullptr, (void **)&bytes));
       bool ok = true;
+      if (!plain && zeroed) {
+        CHECK(first->Map(0, nullptr, (void **)&bytes));
+        for (UINT sub = 0; sub < subs && ok; sub++) {
+          const auto &fp = footprints[sub];
+          for (UINT y = 0; y < fp.Footprint.Height && ok; y++)
+            for (UINT x = 0; x < fp.Footprint.Width && ok; x++) {
+              uint32_t got;
+              memcpy(&got, bytes + fp.Offset + y * fp.Footprint.RowPitch + x * 4, 4);
+              ok = expect(got == 0, "before its clears, subresource %u texel (%u,%u) is %08x, want 0", sub, x, y, got);
+            }
+        }
+        first->Unmap(0, nullptr);
+      }
+      CHECK(readback->Map(0, nullptr, (void **)&bytes));
       for (UINT sub = 0; sub < subs && ok && !undefined; sub++) {
         const auto &fp = footprints[sub];
         for (UINT y = 0; y < fp.Footprint.Height && ok; y++)

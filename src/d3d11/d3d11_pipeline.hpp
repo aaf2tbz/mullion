@@ -19,6 +19,8 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   UINT NumColorAttachments;
   WMTPixelFormat ColorAttachmentFormats[8];
   WMTPixelFormat DepthStencilFormat;
+  // the pixel shader writes depth to D24_UNORM_S8_UINT, which Metal keeps as 32-bit float: it rounds it to 24 bits
+  bool DepthUnorm24;
   WMTPrimitiveTopologyClass TopologyClass;
   bool RasterizationEnabled;
   uint8_t SampleCount;
@@ -40,6 +42,9 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   bool PassThrough;
   // the lines it passes on are quadrilaterals (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
   bool QuadLines;
+  // a target-independent rasterizer's forced sample count, whose primitives the mesh stage passes on conservatively
+  // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples); 0 for none
+  uint32_t ForcedSamples;
   bool PipelineStatistics = false;
   bool PixelMinMaxFiltering = true;
 };
@@ -85,6 +90,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     // the blending the pipeline takes of its state, which states made apart share (IMTLD3D11BlendState::PipelineHash)
     state.add(v.BlendState ? v.BlendState->PipelineHash(v.NumColorAttachments) : 0);
     state.add((size_t)v.DepthStencilFormat);
+    state.add(v.DepthUnorm24);
     state.add((size_t)v.TopologyClass);
     state.add((size_t)v.IndexBufferFormat);
     state.add((size_t)v.GSStripTopology);
@@ -98,6 +104,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.InputPrimitive);
     state.add((size_t)v.PassThrough);
     state.add(v.QuadLines);
+    state.add(v.ForcedSamples);
     state.add(v.PipelineStatistics);
     state.add(v.PixelMinMaxFiltering);
     state.add((size_t)v.SampleCount);
@@ -125,7 +132,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.DomainShader == y.DomainShader) && 
            (x.GeometryShader == y.GeometryShader) &&
            (x.InputLayout == y.InputLayout) &&
-           (x.DepthStencilFormat == y.DepthStencilFormat) &&
+           (x.DepthStencilFormat == y.DepthStencilFormat) && (x.DepthUnorm24 == y.DepthUnorm24) &&
            (x.TopologyClass == y.TopologyClass) &&
            (x.RasterizationEnabled == y.RasterizationEnabled) &&
            (x.GSStripTopology == y.GSStripTopology) &&
@@ -136,6 +143,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.ClipDistances == y.ClipDistances) &&
            (x.GSPassthrough == y.GSPassthrough) && (x.SOLayout == y.SOLayout) &&
            (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.QuadLines == y.QuadLines) &&
+           (x.ForcedSamples == y.ForcedSamples) &&
            (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelMinMaxFiltering == y.PixelMinMaxFiltering);
   }
 };

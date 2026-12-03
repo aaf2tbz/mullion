@@ -22,7 +22,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   layer_props_.device = device;
   layer_props_.opaque = true;
   layer_props_.display_sync_enabled = false;
-  layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+  layer_props_.framebuffer_only = true;
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
 }
 
@@ -40,16 +40,6 @@ Presenter::upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32
   width = native_width;
   height = native_height;
   return true;
-}
-
-double
-Presenter::paceToScreen(double duration, double screen_rate) {
-  if (!(duration > 0) || !std::isfinite(duration) || !(screen_rate >= 24) || !std::isfinite(screen_rate))
-    return duration;
-  double refreshes = duration * screen_rate;
-  if (refreshes < 1 || std::abs(refreshes - std::round(refreshes)) < 0.01)
-    return duration;
-  return std::floor(refreshes) / screen_rate;
 }
 
 double
@@ -193,6 +183,9 @@ Presenter::encodeCommands(
     std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
     std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count
 ) {
+  // a composition swap chain's frame is its buffer, which a compositor reads: no layer or window shows it
+  if (!layer_ && !window_)
+    return {};
   const auto &metadata = state.metadata;
   double width = state.layer_props.drawable_width;
   double height = state.layer_props.drawable_height;
@@ -293,17 +286,20 @@ template WMT::MetalDrawable Presenter::encodeCommands(
 
 void
 Presenter::drawToWindow(double after) {
-  WindowFrame frame;
-  {
-    std::lock_guard lock(window_mutex_);
-    if (window_frames_.empty())
-      return;
-    frame = std::move(window_frames_.front());
-    window_frames_.pop_front();
-  }
   std::this_thread::sleep_until(window_last_draw_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                                         std::chrono::duration<double>(after)
                                                     ));
+  WindowFrame frame;
+  {
+    std::lock_guard lock(window_mutex_);
+    // with no window nothing was encoded, and the sync interval is waited out all the same (IDXGISwapChain::Present)
+    if (window_frames_.empty()) {
+      window_last_draw_ = std::chrono::steady_clock::now();
+      return;
+    }
+    frame = std::move(window_frames_.front());
+    window_frames_.pop_front();
+  }
 #ifdef _WIN32
   // a top-down bitmap: negative height
   BITMAPINFO bitmap{{sizeof(BITMAPINFOHEADER), (LONG)frame.width, -(LONG)frame.height, 1, 32, BI_RGB}};

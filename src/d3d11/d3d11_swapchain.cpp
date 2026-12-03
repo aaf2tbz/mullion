@@ -12,6 +12,7 @@
 #include "mullion_hud_state.hpp"
 #include "mullion_statistics.hpp"
 #include "mullion_presenter.hpp"
+#include "mullion_pacing.hpp"
 #include "mullion_format.hpp"
 #include "dxgi_swapchain_settings.hpp"
 #include "log/log.hpp"
@@ -123,12 +124,12 @@ public:
       hud(WMT::DeveloperHUDProperties::instance()) {
 
     // frames can go to the window through GDI instead, as they do when a window gets no Metal view: slower, and
-    // readable from the window
-    if (!Config::getInstance().getOption<bool>("dxgi.presentThroughGDI", false))
+    // readable from the window. a composition swap chain has no window: its frames stay in its buffers
+    if (hWnd && !Config::getInstance().getOption<bool>("dxgi.presentThroughGDI", false))
       native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, follower_.placement(hWnd), pDevice->GetMTLDevice(), layer_weak_);
     follower_.follow(hWnd, native_view_, true);
 
-    if (!native_view_) {
+    if (hWnd && !native_view_) {
       WARN("No Metal view for this window; presenting through GDI (slower).");
     }
 
@@ -141,11 +142,10 @@ public:
                                  scale_factor, desc_.SampleDesc.Count, hWnd));
 
     frame_latency = kSwapchainLatency;
-    present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
-                                         DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
-
-    // without this flag, there is still a DXGIDevice level of frame latency control
+    // without this flag, there is still a DXGIDevice level of frame latency control, and no handle to wait on: the
+    // semaphore exists only to be given out, and the flag cannot change (ResizeBuffers)
     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+      present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
       frame_latency_fence_ = std::make_unique<CpuFence>();
     }
 
@@ -199,9 +199,11 @@ public:
     device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
-    if (diag::profile)
-      diag::LatencyClosed(present_semaphore_);
-    CloseHandle(present_semaphore_);
+    if (present_semaphore_) {
+      if (diag::profile)
+        diag::LatencyClosed(present_semaphore_);
+      CloseHandle(present_semaphore_);
+    }
   };
 
   HRESULT
@@ -487,6 +489,9 @@ public:
       return DXGI_ERROR_INVALID_CALL;
     if (BufferCount == 1 && desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
       return DXGI_ERROR_INVALID_CALL;
+    // a composition swap chain has no window to take a size of 0 from
+    if (!hWnd && (!Width || !Height))
+      return DXGI_ERROR_INVALID_CALL;
     for (const auto &buffer : backbuffers_)
       if (buffer->GetPrivateRefCount() > 1)
         return DXGI_ERROR_INVALID_CALL;
@@ -652,12 +657,12 @@ public:
   // the layer's size on screen changes after the buffers do (a window going fullscreen is resized by macOS after
   // ResizeBuffers, which saw its earlier size): the scaler follows it, so the frame is upscaled to what it is shown
   // at. frames already queued keep the scaler and texture they were given
-  // a sync interval's duration of the display mode's refreshes, as the screen shows it (Presenter::paceToScreen)
+  // a sync interval's duration of the display mode's refreshes, as the screen shows it (PaceToScreen)
   double
   PacedDuration(double duration) {
     if (screen_refresh_rate_ < 0)
       screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-    double paced = Presenter::paceToScreen(duration, screen_refresh_rate_);
+    double paced = PaceToScreen(duration, screen_refresh_rate_);
     if (paced != duration && (paced_[0] != duration || paced_[1] != screen_refresh_rate_)) {
       paced_[0] = duration;
       paced_[1] = screen_refresh_rate_;
@@ -807,8 +812,9 @@ public:
     if (pHwnd == NULL) {
       return E_POINTER;
     }
+    // NULL and DXGI_ERROR_INVALID_CALL for a swap chain with no window (IDXGISwapChain1::GetHwnd)
     *pHwnd = hWnd;
-    return S_OK;
+    return hWnd ? S_OK : DXGI_ERROR_INVALID_CALL;
   };
 
   HRESULT
@@ -951,9 +957,11 @@ public:
         scaler_info.output_height = upscaled->height();
         ctx.upscale(backbuffer, eye, upscaled, scaler);
         ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
-        if (diag::profile)
-          diag::LatencyReleased(present_semaphore_);
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        if (present_semaphore_) {
+          if (diag::profile)
+            diag::LatencyReleased(present_semaphore_);
+          ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        }
         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
       });
     } else {
@@ -962,10 +970,14 @@ public:
         sync_state = SyncFrame(++presentation_count_),
         backbuffer = backbuffers_[0]->texture(), eye
       ](ArgumentEncodingContext &ctx) mutable {
-        ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
-        if (diag::profile)
-          diag::LatencyReleased(present_semaphore_);
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        // a composition swap chain's frame is its buffer, which a compositor reads
+        if (hWnd)
+          ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
+        if (present_semaphore_) {
+          if (diag::profile)
+            diag::LatencyReleased(present_semaphore_);
+          ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        }
         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
       });
     }
@@ -1145,12 +1157,12 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   SetMatrixTransform(const DXGI_MATRIX_3X2_F *matrix) override {
-    return DXGI_ERROR_INVALID_CALL;
+    return settings_.SetMatrixTransform(!hWnd, matrix);
   };
 
   HRESULT STDMETHODCALLTYPE
   GetMatrixTransform(DXGI_MATRIX_3X2_F *matrix) override {
-    return DXGI_ERROR_INVALID_CALL;
+    return settings_.GetMatrixTransform(!hWnd, matrix);
   };
 
   HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(
@@ -1217,7 +1229,7 @@ private:
   D3D11_TEXTURE2D_DESC1 backbuffer_desc_;
   IMTLD3D11DeviceContext* device_context_;
   std::vector<Com<D3D11ResourceCommon, false>> backbuffers_;
-  HANDLE present_semaphore_;
+  HANDLE present_semaphore_ = nullptr;
   std::unique_ptr<CpuFence> frame_latency_fence_;
   HWND hWnd;
   HMONITOR monitor_;
@@ -1278,8 +1290,9 @@ CreateSwapChain(
   Com<IDXGISwapChain1> swapchain;
   // d3d11.metalSpatialUpscale in the config turns it on as the environment variable does, so a
   // program started by another (a launcher, a game client) follows the config file it reads at start
-  if (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
-      Config::getInstance().getOption<bool>("d3d11.metalSpatialUpscale", false)) {
+  // a composition swap chain shows nothing to upscale
+  if (hWnd && (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
+               Config::getInstance().getOption<bool>("d3d11.metalSpatialUpscale", false))) {
     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
       swapchain = Com<IDXGISwapChain1>::transfer(new MTLD3D11SwapChain<true>(
           pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc

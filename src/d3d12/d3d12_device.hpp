@@ -218,8 +218,10 @@ LabelForCapture(obj_handle_t object, const WCHAR *name) {
 #else
   std::string label = str::fromws(name);
 #endif
-  // setLabel: of any Metal object (MTLCommandEncoder_setLabel sends it as it is)
-  MTLCommandEncoder_setLabel(object, WMT::String::string(label.c_str(), WMTUTF8StringEncoding).handle);
+  // setLabel: of any Metal object (MTLCommandEncoder_setLabel sends it as it is). the string is owned and released
+  // here: an autoreleased one would leak on a thread with no pool, as an application's is
+  auto string = WMT::MakeString(label.c_str(), WMTUTF8StringEncoding);
+  MTLCommandEncoder_setLabel(object, string.handle);
 }
 
 class MTLD3D12Resource : public ID3D12Resource2 {
@@ -699,6 +701,15 @@ public:
   bool conservative = false;
   // of the hulls of the triangles' pixels, which the mesh stage shares among SM50_CONSERVATIVE_HULL_POINTS threads
   bool conservative_hull = false;
+  // a target-independent rasterizer's, conservative at one raster sample (d3d12_pipeline_graphics.cpp's
+  // TargetIndependent)
+  bool forced = false;
+  // what Metal is given: a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the
+  // polygon's
+  WMTDepthClipMode
+  MetalDepthClipMode() const {
+    return conservative ? WMTDepthClipModeClamp : depth_clip_mode;
+  }
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
@@ -1002,15 +1013,15 @@ public:
   // the address alone, and what ends with it (the buffer's acceleration structures)
   virtual void UnregisterVA(BufferAllocation *allocation) = 0;
 
-  // committed render targets and depth buffers released lately, with their memory still resident: a texture of the
-  // same description made next takes one instead of new memory, which the kernel wires and zeroes when the residency
-  // set is next committed (4.9 ms a frame for four 4096x4096 RGBA8 targets on an M6). an application initializes such
-  // a texture before reading it, with a clear, a discard or a copy ("Render Target and Depth Stencil ... must be
-  // initialized", ID3D12GraphicsCommandList::DiscardResource), so what one held before is never seen; nor is it of any
-  // texture made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, whose memory starts undefined (UE5 makes its committed
-  // resources so, streamed textures among them). the pool holds
-  // at most a sixteenth of the working set, and no more than 512 MiB, for 2 seconds; MULLION_D3D12_TEXTURE_POOL=0 is
-  // without it
+  // committed textures made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED and released lately, with their memory still
+  // resident: a texture of the same description made so next takes one instead of new memory, which the kernel wires
+  // and zeroes when the residency set is next committed. such a texture's memory starts undefined, and a render target
+  // or depth buffer among them is cleared, discarded or copied to before other use ("when you have memory that you've
+  // freed that can be re-used, that memory can be cheaply recycled without having to re-zero it", DirectX blog, "More
+  // control over memory allocation"; UE5 makes its committed resources so). any other committed resource starts
+  // zeroed ("Committed resources do not require any special initialization", D3D12 Resource Heaps spec), render
+  // targets included, so it never takes pooled memory. the pool holds at most a sixteenth of the working set, and no
+  // more than 512 MiB, for 2 seconds; MULLION_D3D12_TEXTURE_POOL=0 is without it
   // and the size it is counted at
   Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
   // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
@@ -1054,6 +1065,8 @@ public:
       BufferAllocation *src, BufferAllocation *dst, const std::vector<WMTSparseBufferMappingCopy> &ranges
   ) = 0;
   virtual std::vector<uint64_t> SparseBufferMappings() = 0;
+  // cached Metal buffer holding the current SparseBufferMappings() snapshot; invalidated on mapping changes
+  virtual WMT::Reference<WMT::Buffer> SparseBufferMappingsBuffer() = 0;
   // whether a reserved buffer exists, which SparseBufferMappings has an entry for whatever it maps
   virtual bool HasSparseBuffers() = 0;
   // whether a reserved buffer's tile has ever been mapped (UpdateTileMappings, on any queue): until one has, nothing is
@@ -1068,8 +1081,8 @@ public:
   virtual std::shared_ptr<AccelerationStructure> LookupAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS VA) = 0;
   virtual void
   SetAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS VA, std::shared_ptr<AccelerationStructure> Structure) = 0;
-  // gives a structure its compacted size's place, once
-  virtual void AllocateCompactedSize(CompactedSize &Size) = 0;
+  // gives a structure its compacted size's place, once; false when Metal made no memory for it
+  virtual bool AllocateCompactedSize(CompactedSize &Size) = 0;
   virtual void FreeCompactedSize(const CompactedSize &Size) = 0;
 
   // a ray tracing shader's slot in every pipeline's function table (airconv_ray.h), until it is freed
@@ -1231,7 +1244,9 @@ CreatePlacedBuffer(
 );
 
 HRESULT
-OpenHeap(MTLD3D12Device *pDevice, const void *Address, HANDLE Mapping, REFIID riid, void **ppHeap);
+OpenHeap(
+    MTLD3D12Device *pDevice, const void *Address, HANDLE Mapping, REFIID riid, void **ppHeap, SIZE_T Size = 0
+);
 
 HRESULT
 CreateHeap(MTLD3D12Device *pDevice, const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap);
@@ -1397,6 +1412,8 @@ bool IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps);
 // has none while experimental shader models are on (D3D12EnableExperimentalFeatures). Direct3D checks that before
 // it reads anything else of one, and refuses what is not with E_INVALIDARG
 bool ShaderContainerHolds(const void *container, size_t size);
+// how much of a shader's bytecode is its container: its header's size where that is less than the length given
+size_t ShaderContainerLength(const void *code, size_t size);
 // the SHA1 of a shader's bytecode, which one that held (ShaderContainerHolds) does not compute again
 Sha1Digest ShaderDigest(const void *code, size_t size);
 

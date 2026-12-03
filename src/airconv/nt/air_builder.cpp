@@ -1226,12 +1226,11 @@ Value *
 AIRBuilder::CreateGetNumSamples() {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context,
-      {
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
-      }
+      Context, {
+                   {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
+                   {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
+                   {~0U, llvm::air::ReadNoneAttribute(Context)},
+               }
   );
 
   SmallVector<Value *> Ops;
@@ -1254,7 +1253,7 @@ AIRBuilder::CreateSamplePos(Value *SampleCount, Value *Index) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto Fn = getModule()->getOrInsertFunction(
       "mullion.sample_pos.i32", FunctionType::get(getFloatTy(2), {getIntTy(), getIntTy()}, false), Attrs
@@ -1313,7 +1312,9 @@ AIRBuilder::CreateDerivative(Value *Val, bool YAxis) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
+                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
+                {~0U, llvm::air::ReadNoneAttribute(Context)},
+                {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)}}
   );
 
   SmallVector<Value *> Ops;
@@ -1409,7 +1410,7 @@ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
   }
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1450,7 +1451,7 @@ AIRBuilder::CreateDotProduct(Value *LHS, Value *RHS) {
 
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1476,7 +1477,7 @@ Value *
 AIRBuilder::CreateCountZero(Value *Val, bool TrailingZero) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1502,7 +1503,7 @@ Value *
 AIRBuilder::CreateConvertToFloat(Value *Val, Signedness SrcSign) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1523,7 +1524,7 @@ Value *
 AIRBuilder::CreateConvertToHalf(Value *Val, Signedness SrcSign) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1544,7 +1545,7 @@ Value *
 AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1560,15 +1561,15 @@ AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
 
   auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
 
-  Value *Converted = builder.CreateCall(Fn, {Val});
-  if (Bits <= 32)
-    return Converted;
-  // Metal's conversion clamps to an integer of up to 32 bits and gives 0 for a NaN. to 64 bits it does neither
-  // for a signed integer (an infinity gives 0, and a value past the range the low bits of a wider integer), so
-  // the range's ends and the NaN are chosen here: the first values past each end, which a float holds exactly
+  // Metal's compiler takes a conversion of a NaN or of a value past the integer's range as undefined, as LLVM's
+  // fptosi and fptoui: it folds ftou(itof(ftoi(x))) to x, and drops a store of ftou(-FLT_MAX) (measured, the same on
+  // D3DMetal). so the conversion only ever sees a value inside the range, and the range's ends and the NaN are chosen
+  // here: the first values past each end, which a float holds exactly
   bool Signed = Sign == Signedness::Signed;
   auto Above = ConstantFP::get(TySrc, std::ldexp(1.0, Signed ? Bits - 1 : Bits));
   auto Below = ConstantFP::get(TySrc, Signed ? -std::ldexp(1.0, Bits - 1) : 0.0);
+  auto Inside = builder.CreateAnd(builder.CreateFCmpOGT(Val, Below), builder.CreateFCmpOLT(Val, Above));
+  Value *Converted = builder.CreateCall(Fn, {builder.CreateSelect(Inside, Val, Constant::getNullValue(TySrc))});
   auto Most = ConstantInt::get(TyDst, Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits));
   auto Least = ConstantInt::get(TyDst, Signed ? APInt::getSignedMinValue(Bits) : APInt::getMinValue(Bits));
   Converted = builder.CreateSelect(builder.CreateFCmpOGE(Val, Above), Most, Converted);
@@ -1699,7 +1700,7 @@ std::pair<Value *, Value *>
 AIRBuilder::CreateCentroidSample(Value *Coverage, Value *Mask) {
   // the center when every sample is covered, else the first covered; a helper run covers none, and takes the
   // mask's first sample, or the center with all of them
-  auto all = builder.CreateSub(builder.CreateShl(getInt(1), CreateGetNumSamples()), getInt(1));
+  auto all = builder.CreateSub(builder.CreateShl(getInt(1), ForcedSamples ? getInt(ForcedSamples) : CreateGetNumSamples()), getInt(1));
   auto mask = builder.CreateAnd(Mask, all), covered = builder.CreateAnd(Coverage, mask);
   auto pick = builder.CreateSelect(builder.CreateICmpNE(covered, getInt(0)), covered, mask);
   auto ctz = getModule()->getOrInsertFunction("air.ctz.i32", FunctionType::get(getIntTy(), {getIntTy(), builder.getInt1Ty()}, false));
@@ -1710,11 +1711,14 @@ Value *
 AIRBuilder::CreateCentroidOffset(Value *Coverage) {
   auto [center, first] =
       CreateCentroidSample(CentroidCoverage ? CentroidCoverage : Coverage, CentroidMask ? CentroidMask : getInt(~0u));
-  return builder.CreateSelect(center, ConstantAggregateZero::get(getFloatTy(2)), CreateRasterizerSamplePos(first));
+  auto at = ForcedSamples ? CreateSamplePos(getInt(ForcedSamples), first) : CreateRasterizerSamplePos(first);
+  return builder.CreateSelect(center, ConstantAggregateZero::get(getFloatTy(2)), at);
 }
 
 Value *
 AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective) {
+  if (ForcedSamples)
+    return CreateInterpolateAtOffset(Interpoant, CreateSamplePos(getInt(ForcedSamples), SampleIndex), Perspective);
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
       Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
@@ -2005,7 +2009,7 @@ AIRBuilder::CreateFPUnOp(FPUnOp Op, Value *Operand, bool FastVariant) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto OperandType = Operand->getType();
 
@@ -2063,7 +2067,7 @@ AIRBuilder::CreateFPBinOp(FPBinOp Op, Value *LHS, Value *RHS, bool FastVariant) 
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto OperandType = LHS->getType();
 
@@ -2094,7 +2098,7 @@ AIRBuilder::CreateIntUnOp(IntUnOp Op, Value *Operand) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto OperandType = Operand->getType();
 
@@ -2122,7 +2126,7 @@ AIRBuilder::CreateIntBinOp(IntBinOp Op, Value *LHS, Value *RHS, bool Signed) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto OperandType = LHS->getType();
 

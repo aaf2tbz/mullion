@@ -79,7 +79,7 @@ auto extend_to_vec4(pvalue value) {
         return ctx.builder.CreateShuffleVector(value, {0, 1, 1, 1});
       if (vecTy->getNumElements() == 1)
         return ctx.builder.CreateShuffleVector(value, {0, 0, 0, 0});
-      assert(0 && "?");
+      llvm_unreachable("unhandled vector width");
     } else {
       return ctx.builder.CreateVectorSplat(4, value);
     }
@@ -124,7 +124,7 @@ auto to_desired_type_from_int_vec4(pvalue vec4, llvm::Type *desired, uint32_t ma
           return ctx.builder.CreateExtractElement(
             ctx.builder.CreateBitCast(vec4, ctx.types._float4), (uint64_t)__builtin_ctz(mask)
           );
-        assert(0 && "unhandled vec4");
+        llvm_unreachable("unhandled vec4");
       };
     return convert(vec4, desired);
   });
@@ -332,7 +332,7 @@ pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array
         llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
       return load_from_array_at(
                ctx.resource.output.ptr_int4, const_index
-             ) >>= [=, &ctx](auto ivec4) {
+             ) >>= [=](auto ivec4) {
         auto desired_type =
           ctx.function->getReturnType()->getStructElementType(to_element);
         uint32_t stored_mask = 0;
@@ -340,7 +340,7 @@ pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array
           stored_mask |= (mask >> channels[c] & 1) << c;
         auto stored = ctx.builder.CreateShuffleVector(ivec4, channels);
         return to_desired_type_from_int_vec4(stored, desired_type, stored_mask) |
-               [=, &ctx](auto value) {
+               [=](auto value) {
                  return ctx.builder.CreateInsertValue(ret, value, {to_element});
                };
       };

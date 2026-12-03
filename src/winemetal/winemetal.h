@@ -126,7 +126,7 @@ enum WMTResourceOptions : uint64_t {
   WMTResourceOptionCPUCacheModeWriteCombined = 1,
 };
 
-struct WMTMemoryPointer {
+struct __attribute__((aligned(8))) WMTMemoryPointer {
   void *ptr;
 #if defined(__i386__)
   uint32_t high_part;
@@ -160,7 +160,7 @@ struct WMTMemoryPointer {
 #endif
 };
 
-struct WMTConstMemoryPointer {
+struct __attribute__((aligned(8))) WMTConstMemoryPointer {
   const void *ptr;
 #if defined(__i386__)
   uint32_t high_part;
@@ -195,6 +195,13 @@ struct WMTConstMemoryPointer {
 
 STATIC_ASSERT(sizeof(WMTMemoryPointer) == 8);
 STATIC_ASSERT(sizeof(WMTConstMemoryPointer) == 8);
+#ifdef __cplusplus
+STATIC_ASSERT(alignof(WMTMemoryPointer) == 8);
+STATIC_ASSERT(alignof(WMTConstMemoryPointer) == 8);
+#else
+STATIC_ASSERT(_Alignof(struct WMTMemoryPointer) == 8);
+STATIC_ASSERT(_Alignof(struct WMTConstMemoryPointer) == 8);
+#endif
 
 struct WMTBufferInfo {
   uint64_t length;                 // in
@@ -645,7 +652,7 @@ struct WMTComputePipelineInfo {
   bool support_indirect_command_buffers;
   bool tgsize_is_multiple_of_sgwidth;
   uint32_t immutable_buffers;
-  uint8_t padding[4];
+  uint32_t max_total_threads_per_threadgroup;
 };
 
 WINEMETAL_API obj_handle_t MTLDevice_newComputePipelineState(
@@ -2109,12 +2116,13 @@ WINEMETAL_API void MetalLayer_setProps(obj_handle_t layer, const struct WMTLayer
 WINEMETAL_API void MetalLayer_getProps(obj_handle_t layer, struct WMTLayerProps *props);
 
 // where a window's client area is, for a Wine that does not say: its top-level window, the area within that
-// window's client area and that area's size, in the window system's pixels, and the primary screen's width in them
+// window's client area, the top-level client and outer window sizes, and the primary screen's size in Wine pixels
 struct WMTWindowPlacement {
   uint64_t top_level;
   int32_t x, y, width, height;
   int32_t top_level_width, top_level_height;
-  uint32_t screen_width;
+  int32_t window_width, window_height;
+  uint32_t screen_width, screen_height;
 };
 
 WINEMETAL_API obj_handle_t CreateMetalViewFromHWND(

@@ -2,11 +2,23 @@
 #pragma once
 
 #include "llvm/ADT/APFloat.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 
 namespace llvm::air {
+
+// a function that reads and writes no memory: ReadNone up to LLVM 15, memory(none) after, whose verifier rejects
+// ReadNone on a function
+inline Attribute
+ReadNoneAttribute(LLVMContext &Context) {
+#if LLVM_VERSION_MAJOR >= 16
+  return Attribute::getWithMemoryEffects(Context, MemoryEffects::none());
+#else
+  return Attribute::get(Context, Attribute::AttrKind::ReadNone);
+#endif
+}
 
 struct sample_level {
   Value *lod;
@@ -325,6 +337,9 @@ public:
   bool CenteredSamples = false;
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
   bool PairedSamples = false;
+  // a pixel shader of a target-independent rasterizer rasterizes one sample, and evaluates its inputs at the samples
+  // of the standard pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
+  uint32_t ForcedSamples = 0;
   // a pixel shader's covered samples and the state's sample mask, where D3D takes a centroid among the covered samples
   // in the mask (D3D11.3 3.5.5) and Metal among all covered: null where they agree
   Value *CentroidCoverage = nullptr, *CentroidMask = nullptr;
