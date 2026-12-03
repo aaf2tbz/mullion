@@ -26,8 +26,9 @@ main() {
   const std::wstring wide = L"a\u00E9\u4E2D\U0001F600z";
   if (mullion::str::tows(utf8.c_str()) != wide)
     failures++, std::printf("tows mismatch\n");
-  check(mullion::str::fromws(wide.c_str()), utf8);
-  check(mullion::str::fromws(mullion::str::tows(utf8.c_str()).c_str()), utf8);
+  // fromws takes WCHAR, which is char16_t outside Windows, so its input is a wide_string, not the wchar_t one
+  const mullion::str::wide_string wcharWide = MULLION_WIDE("a\u00E9\u4E2D\U0001F600z");
+  check(mullion::str::fromws(wcharWide.c_str()), utf8);
 
   const std::u16string utf16 = u"a\u00E9\u4E2D\U0001F600z";
   std::u16string u16Out(mullion::str::transcodeString<char16_t>(nullptr, 0, utf8.data(), utf8.size()), u'\0');
