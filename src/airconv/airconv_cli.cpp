@@ -63,6 +63,12 @@ static cl::opt<bool> NoCustomBorder(
   cl::desc("Leave out custom border colors, as a pipeline made before any sampler has one does")
 );
 
+static cl::opt<unsigned> ShaderFlags(
+  "flags", cl::init(0), cl::desc("Convert with these SM50_SHADER_FLAG bits, as a device's pipeline does (shaders.txt)")
+);
+
+static cl::opt<unsigned> SimdWidth("simd-width", cl::init(0), cl::desc("The device's SIMD width (32 on Apple GPUs)"));
+
 static cl::opt<unsigned> TessellatorVertexSize(
   "tessellator-vertex-size", cl::init(0),
   cl::desc("Convert a tessellation pipeline's stage as a pipeline of a domain shader of vertices this large does, "
@@ -275,8 +281,8 @@ int main(int argc, char **argv) {
 
   SM50_SHADER_COMMON_DATA data;
   data.metal_version = MetalVersion;
-  data.flags = NoCustomBorder ? SM50_SHADER_FLAG_NO_CUSTOM_BORDER : SM50_SHADER_FLAG{};
-  data.simd_width = 0; // no device to ask; a vertex shader's wave has no lane count here
+  data.flags = SM50_SHADER_FLAG(ShaderFlags | (NoCustomBorder ? SM50_SHADER_FLAG_NO_CUSTOM_BORDER : 0));
+  data.simd_width = SimdWidth; // no device to ask: 0 leaves a vertex shader's wave without a lane count
   data.next = 0;
   data.type = SM50_SHADER_COMMON;
   SM50_SHADER_PSO_TESSELLATOR_DATA tessellator{};

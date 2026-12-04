@@ -596,9 +596,13 @@ public:
 
   // the SHA-1 of each of its shaders, which is what logs call the pipeline. with MULLION_LOG_LEVEL=trace or
   // MULLION_SHADER_DUMP_ALL=1 every shader is also written as DumpShaders writes them, so that a pass a log or a
-  // profile names can be looked at
+  // profile names can be looked at. MULLION_SHADER_DUMP_ALL=1 also writes its root signature, as <digest>.rootsig, and
+  // a line of shaders.txt: its name, the root signature's digest and the conversion flags (airconv's CLI)
   std::string name;
-  void Name(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders);
+  void Name(
+      std::initializer_list<D3D12_SHADER_BYTECODE> Shaders, ID3D12RootSignature *RootSignature = nullptr,
+      uint32_t Flags = 0
+  );
 };
 
 class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {

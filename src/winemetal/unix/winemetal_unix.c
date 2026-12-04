@@ -4857,6 +4857,14 @@ _MTLCounterSampleBuffer_resolveCounterRange(void *obj) {
       [data getBytes:params->data_out.ptr length:params->data_length];
     }
   }
+  // a Metal 4 heap keeps what its entries last held: one Metal doesn't write next time (it drops a timestamp that
+  // follows another with no work between, as an empty segment of the compute encoder's) would read back as the time
+  // of a command buffer long done, and a pass would seem to take seconds or less than nothing. the heap is read once
+  // its command buffer is done and then goes back to the pool, so its entries are invalidated here: one not written
+  // next time reads 0, which the profile's reader takes as no sample (mullion-diag, NOT_WRITTEN)
+  if (@available(macOS 26.0, *))
+    if ([(id)sample_buffer conformsToProtocol:@protocol(MTL4CounterHeap)])
+      [(id<MTL4CounterHeap>)sample_buffer invalidateCounterRange:NSMakeRange(params->start, params->len)];
   return STATUS_SUCCESS;
 }
 
@@ -5907,6 +5915,13 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // asked about, by address: a pass binds the same few for each of its draws
   id<MTLResidencySet> residency;
   NSMutableSet *allocations;
+  // what the set holds from the buffer it last served (MullionMetal4Parts): the passes of a frame use much the same
+  // allocations as the last frame's, so the set keeps them, and the commit removes only those this buffer didn't use.
+  // that commit then weighs the change, not the whole set: emptying it and adding everything again cost each buffer
+  // as much as all its draws took to encode. `transient` is what must not outlast the buffer: a drawable's texture,
+  // which its layer takes back only once nothing holds it (and a texture of any IOSurface, as one may be)
+  NSMutableSet *carried;
+  NSMutableArray *transient;
   id recent[512];
   NSMutableSet *objects;
   id<MTLBuffer> bytes;
@@ -5978,6 +5993,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
   id<MTLResidencySet> residency;
+  // what `residency` holds, kept alive until a buffer takes the set (MullionMetal4Buffer's `carried`)
+  NSMutableSet *carried;
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
   // what the tables were made for
   struct WMTMetal4BindingCounts bindings;
@@ -5988,6 +6005,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 - (void)dealloc {
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
+  [carried release];
   [residency release];
   [super dealloc];
 }
@@ -6076,9 +6094,19 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
       parts->tables[stage] = table;
       tables[stage] = nil;
     }
-    // a set gives its allocations up at its next commit
-    [residency removeAllAllocations];
-    [residency commit];
+    // the set keeps what the buffer used for the next one to take (`carried`), all but what must not outlast it. what
+    // it carried and never committed, when it failed before its commit, is still in it
+    if (carried)
+      [allocations unionSet:carried];
+    if (transient.count) {
+      for (id resource in transient)
+        [residency removeAllocation:resource];
+      [residency commit];
+      for (id resource in transient)
+        [allocations removeObject:resource];
+    }
+    parts->carried = allocations;
+    allocations = nil;
     parts->residency = residency;
     residency = nil;
     parts->bindings = bindings;
@@ -6092,6 +6120,8 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
     [tables[i] release];
   [objects release];
   [allocations release];
+  [carried release];
+  [transient release];
   [buffer release];
   if (allocator && done) {
     [allocator reset];
@@ -6112,6 +6142,32 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
 }
 @end
 
+// what the set carried from the buffer before and this one didn't use leaves it at the commit, which lets go of it
+// after (metal4_release_carried): the set may have it until then
+static void
+API_AVAILABLE(macos(26.0)) metal4_drop_carried(MullionMetal4Buffer *state) {
+  NSUInteger count = state->carried.count;
+  if (count) {
+    id<MTLAllocation> *stale = malloc(count * sizeof(*stale));
+    if (stale) {
+      NSUInteger n = 0;
+      for (id resource in state->carried)
+        stale[n++] = resource;
+      [state->residency removeAllocations:stale count:n];
+      free(stale);
+    } else {
+      for (id resource in state->carried)
+        [state->residency removeAllocation:resource];
+    }
+  }
+}
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_release_carried(MullionMetal4Buffer *state) {
+  [state->carried release];
+  state->carried = nil;
+}
+
 static void
 API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
   if (!resource)
@@ -6123,7 +6179,14 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
   *recent = resource;
   if (![state->allocations containsObject:resource]) {
     [state->allocations addObject:resource];
+    if (state->carried && [state->carried containsObject:resource]) {
+      // in the set since the buffer before: it stays
+      [state->carried removeObject:resource];
+      return;
+    }
     [state->residency addAllocation:resource];
+    if ([resource respondsToSelector:@selector(iosurface)] && [(id<MTLTexture>)resource iosurface])
+      [state->transient addObject:resource];
   }
 }
 
@@ -6261,6 +6324,7 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->value = p->value;
     state->bindings = p->bindings;
     state->allocations = [[NSMutableSet alloc] init];
+    state->transient = [[NSMutableArray alloc] init];
     state->objects = [[NSMutableSet alloc] init];
     state->feedback_ready = dispatch_group_create();
     NSMutableArray *parts_pool = metal4_parts(state->queue);
@@ -6274,6 +6338,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     if (parts && !memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
       state->residency = parts->residency;
       parts->residency = nil;
+      state->carried = parts->carried;
+      parts->carried = nil;
       for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
         state->tables[i] = parts->tables[i];
         parts->tables[i] = nil;
@@ -6284,7 +6350,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
                                                  error:nil];
-    if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations) {
+    if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations ||
+        !state->transient) {
       [state fail:nil];
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
@@ -6427,11 +6494,28 @@ _MTL4CommandBuffer_encoder(void *obj) {
     if (state->render) {
       [owner closeCompute];
       const struct WMTRenderPassInfo *info = p->render.ptr;
-      MTL4RenderPassDescriptor *descriptor = [[MTL4RenderPassDescriptor alloc] init];
+      // a render pass's descriptor is the thread's, made once: one of its own and its eight color attachments' cost
+      // as much again as the pass's encoder. it lets go of the pass's textures when the encoder has them (a drawable's
+      // goes back to its layer only once nothing holds it), so the next pass sets only the attachments it has
+      static __thread MTL4RenderPassDescriptor *pass_descriptor;
+      static __thread NSUInteger default_tile_width, default_tile_height;
+      static __thread bool pass_positions;
+      if (!pass_descriptor) {
+        pass_descriptor = [[MTL4RenderPassDescriptor alloc] init];
+        default_tile_width = pass_descriptor.tileWidth;
+        default_tile_height = pass_descriptor.tileHeight;
+      }
+      MTL4RenderPassDescriptor *descriptor = pass_descriptor;
+      if (!descriptor) {
+        [owner fail:nil];
+        return STATUS_SUCCESS;
+      }
       MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
+      unsigned used = 0;
       for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
         if (!info->colors[i].texture)
           continue;
+        used |= 1u << i;
         MTLRenderPassColorAttachmentDescriptor *att = colors[i];
         att.clearColor = MTLClearColorMake(
             info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
@@ -6443,34 +6527,32 @@ _MTL4CommandBuffer_encoder(void *obj) {
         att.texture = (id<MTLTexture>)info->colors[i].texture;
         att.loadAction = (MTLLoadAction)info->colors[i].load_action;
         att.storeAction = (MTLStoreAction)info->colors[i].store_action;
-        if (info->colors[i].resolve_texture) {
-          att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-          att.resolveLevel = info->colors[i].resolve_level;
-          att.resolveSlice = info->colors[i].resolve_slice;
-          att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
-        }
+        att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+        att.resolveLevel = info->colors[i].resolve_level;
+        att.resolveSlice = info->colors[i].resolve_slice;
+        att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
       }
 
-      if (info->depth.texture) {
-        MTLRenderPassDepthAttachmentDescriptor *att = descriptor.depthAttachment;
-        att.clearDepth = info->depth.clear_depth;
-        att.depthPlane = info->depth.depth_plane;
-        att.level = info->depth.level;
-        att.slice = info->depth.slice;
-        att.texture = (id<MTLTexture>)info->depth.texture;
-        att.loadAction = (MTLLoadAction)info->depth.load_action;
-        att.storeAction = (MTLStoreAction)info->depth.store_action;
+      MTLRenderPassDepthAttachmentDescriptor *depth = info->depth.texture ? descriptor.depthAttachment : nil;
+      if (depth) {
+        depth.clearDepth = info->depth.clear_depth;
+        depth.depthPlane = info->depth.depth_plane;
+        depth.level = info->depth.level;
+        depth.slice = info->depth.slice;
+        depth.texture = (id<MTLTexture>)info->depth.texture;
+        depth.loadAction = (MTLLoadAction)info->depth.load_action;
+        depth.storeAction = (MTLStoreAction)info->depth.store_action;
       }
 
-      if (info->stencil.texture) {
-        MTLRenderPassStencilAttachmentDescriptor *att = descriptor.stencilAttachment;
-        att.clearStencil = info->stencil.clear_stencil;
-        att.depthPlane = info->stencil.depth_plane;
-        att.level = info->stencil.level;
-        att.slice = info->stencil.slice;
-        att.texture = (id<MTLTexture>)info->stencil.texture;
-        att.loadAction = (MTLLoadAction)info->stencil.load_action;
-        att.storeAction = (MTLStoreAction)info->stencil.store_action;
+      MTLRenderPassStencilAttachmentDescriptor *stencil = info->stencil.texture ? descriptor.stencilAttachment : nil;
+      if (stencil) {
+        stencil.clearStencil = info->stencil.clear_stencil;
+        stencil.depthPlane = info->stencil.depth_plane;
+        stencil.level = info->stencil.level;
+        stencil.slice = info->stencil.slice;
+        stencil.texture = (id<MTLTexture>)info->stencil.texture;
+        stencil.loadAction = (MTLLoadAction)info->stencil.load_action;
+        stencil.storeAction = (MTLStoreAction)info->stencil.store_action;
       }
 
       descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
@@ -6478,11 +6560,19 @@ _MTL4CommandBuffer_encoder(void *obj) {
       descriptor.renderTargetHeight = info->render_target_height;
       descriptor.renderTargetWidth = info->render_target_width;
       descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
-      sample_positions(descriptor, info);
+      // the last pass's custom sample positions don't carry over to one with none
+      if (info->programmed_samples > 1)
+        sample_positions(descriptor, info);
+      else if (pass_positions)
+        [descriptor setSamplePositions:NULL count:0];
+      pass_positions = info->programmed_samples > 1;
 
       if (info->tile_height && info->tile_width) {
         descriptor.tileWidth = info->tile_width;
         descriptor.tileHeight = info->tile_height;
+      } else {
+        descriptor.tileWidth = default_tile_width;
+        descriptor.tileHeight = default_tile_height;
       }
 
       for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
@@ -6493,7 +6583,17 @@ _MTL4CommandBuffer_encoder(void *obj) {
       metal4_resident(owner, (id<MTLTexture>)info->stencil.texture);
       metal4_resident(owner, (id<MTLBuffer>)info->visibility_buffer);
       state->encoder = [[owner->buffer renderCommandEncoderWithDescriptor:descriptor] retain];
-      [descriptor release];
+      while (used) {
+        unsigned i = (unsigned)__builtin_ctz(used);
+        used &= used - 1;
+        colors[i].texture = nil;
+        colors[i].resolveTexture = nil;
+      }
+      if (depth)
+        depth.texture = nil;
+      if (stencil)
+        stencil.texture = nil;
+      descriptor.visibilityResultBuffer = nil;
     } else {
       state->encoder = [[owner->buffer computeCommandEncoder] retain];
       [state->encoder waitForFence:owner->fence
@@ -6608,7 +6708,9 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
     [state closeCompute];
+    metal4_drop_carried(state);
     [state->residency commit];
+    metal4_release_carried(state);
     [state->buffer endCommandBuffer];
     dispatch_group_enter(state->feedback_ready);
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
@@ -6718,7 +6820,10 @@ _MTL4CounterHeap_new(void *obj) {
     desc.count = p->arg;
     // the driver writes the error of a heap past its size without checking that one was asked for
     NSError *error = nil;
-    p->ret = (obj_handle_t)[(id<MTLDevice>)p->handle newCounterHeapWithDescriptor:desc error:&error];
+    id<MTL4CounterHeap> heap = [(id<MTLDevice>)p->handle newCounterHeapWithDescriptor:desc error:&error];
+    // and none of a new heap's entries has a time yet (MTLCounterSampleBuffer_resolveCounterRange)
+    [heap invalidateCounterRange:NSMakeRange(0, heap.count)];
+    p->ret = (obj_handle_t)heap;
     [desc release];
   }
   return STATUS_SUCCESS;

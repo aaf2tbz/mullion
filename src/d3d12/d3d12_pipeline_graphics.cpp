@@ -310,8 +310,8 @@ ExtractMTLInputLayoutElements(
   return S_OK;
 }
 
-void
-MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders) {
+static const std::string &
+ShaderDumpDirectory() {
   // MULLION_TRACE_SHADER=heavy: into shaders/ next to the trace log
   static const auto dir = [] {
     auto given = env::getEnvVar("MULLION_SHADER_DUMP_PATH");
@@ -321,6 +321,12 @@ MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> 
     env::createDirectory(shaders);
     return shaders;
   }();
+  return dir;
+}
+
+void
+MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders) {
+  auto &dir = ShaderDumpDirectory();
   if (dir.empty())
     return;
   // a shader shared by many pipelines is written once
@@ -342,13 +348,31 @@ MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> 
 }
 
 void
-MTLD3D12PipelineState::Name(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders) {
+MTLD3D12PipelineState::Name(
+    std::initializer_list<D3D12_SHADER_BYTECODE> Shaders, ID3D12RootSignature *RootSignature, uint32_t Flags
+) {
   for (auto &Shader : Shaders)
     if (Shader.pShaderBytecode)
       name += ShaderDigest(Shader.pShaderBytecode, Shader.BytecodeLength).string() + " ";
   static const bool dump_all = env::getEnvVar("MULLION_SHADER_DUMP_ALL") == "1";
   if (dump_all || Logger::logLevel() == LogLevel::Trace || trace::Heavy(trace::Shader))
     DumpShaders(Shaders);
+  auto &dir = ShaderDumpDirectory();
+  if (!dump_all || !RootSignature || dir.empty())
+    return;
+  auto root_signature = static_cast<MTLD3D12RootSignature *>(RootSignature);
+  auto digest = root_signature->Digest.string();
+  static std::mutex mutex;
+  static std::unordered_set<std::string> written, named;
+  std::lock_guard lock(mutex);
+  if (written.insert(digest).second) {
+    const void *blob = nullptr;
+    UINT size = root_signature->GetBlob(&blob);
+    std::ofstream(dir + "\\" + digest + ".rootsig", std::ios::binary).write((const char *)blob, size);
+  }
+  auto line = name + "\t" + digest + "\t" + std::to_string(Flags);
+  if (named.insert(line).second)
+    std::ofstream(dir + "\\shaders.txt", std::ios::app) << line << "\n";
 }
 
 HRESULT
@@ -1556,7 +1580,7 @@ public:
           }
       );
     };
-    Name({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS, MS, AS});
+    Name({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS, MS, AS}, pDesc->pRootSignature, common.flags);
 
     if (mesh_shader) {
       // an amplification shader builds its payload in place (airconv's direct payload); MULLION_D3D12_FAST_MESH=0, read

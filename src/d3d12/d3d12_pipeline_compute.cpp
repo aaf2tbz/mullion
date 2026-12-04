@@ -63,7 +63,7 @@ public:
     common.simd_width = device_->GetSIMDWidth();
     common.next = &rootsig;
 
-    Name({pDesc->CS});
+    Name({pDesc->CS}, pDesc->pRootSignature, common.flags);
     // as a graphics pipeline's stages (MTLD3D12GraphicsPipelineStateImpl::Initialize)
     if (ShaderProgramType(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength) != microsoft::D3D11_SB_COMPUTE_SHADER)
       return E_INVALIDARG;
