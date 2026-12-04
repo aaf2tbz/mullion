@@ -37,6 +37,8 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_HEAP_PROPERTIES heap_props_;
   D3D12_HEAP_FLAGS heap_flags_;
   bool reserved_ = false;
+  // a Metal buffer of its own over the application's memory (MTLD3D12Device::ImportedBuffer)
+  bool imported_ = false;
   // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
@@ -122,6 +124,8 @@ public:
     if (upload_check::Enabled() && !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
         (heap_props_.Type == D3D12_HEAP_TYPE_UPLOAD || heap_props_.Type == D3D12_HEAP_TYPE(5) /* GPU_UPLOAD */))
       upload_check::AddUpload(buffer->current());
+    if ((imported_ = pHeap && pHeap->memory))
+      device_->ImportedBuffer(true);
 
     return S_OK;
   };
@@ -131,6 +135,8 @@ public:
   ~MTLD3D12Buffer() {
     if (buffer && upload_check::Enabled())
       upload_check::RemoveUpload(buffer->current());
+    if (imported_)
+      device_->ImportedBuffer(false);
     if (!buffer || !buffer->current()->buffer())
       return;
     device_->UnregisterVA(buffer->current());
