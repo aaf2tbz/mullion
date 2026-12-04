@@ -862,7 +862,7 @@ D3D11TexturePool::evict(std::vector<Rc<TextureAllocation>> &freed, size_t index)
 bool
 D3D11TexturePool::recycle(TextureAllocation *allocation) {
   static const uint64_t limit = std::min<uint64_t>(512ull << 20, memory::Limit(device_) / 16);
-  if (allocation->recycle_size > limit || memory::Budget(device_) < memory::Limit(device_))
+  if (allocation->recycle_size > limit || memory::Short(device_))
     return false;
   std::vector<Rc<TextureAllocation>> freed;
   {

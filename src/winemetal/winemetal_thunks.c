@@ -329,6 +329,19 @@ flight_exception(EXCEPTION_POINTERS *pointers) {
 #endif
       char reason[1024];
       flight_exception_reason(reason, sizeof(reason), record->ExceptionAddress, callers, called);
+      // which thread of the program's it was, by the name the program gave it (SetThreadDescription)
+      WCHAR *description = NULL;
+      if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &description)) && description && description[0]) {
+        char name[128];
+        int i = 0;
+        for (; description[i] && i < (int)sizeof(name) - 1; i++)
+          name[i] = description[i] < 0x80 ? (char)description[i] : '?';
+        name[i] = 0;
+        reason_append(reason, sizeof(reason), ", thread ");
+        reason_append(reason, sizeof(reason), name);
+      }
+      if (description)
+        LocalFree(description);
       WMTFlightDump(reason);
     }
   }
@@ -1381,6 +1394,13 @@ SharedEventListener_destroy(obj_handle_t event_queue) {
   struct unixcall_generic_obj_noret params;
   params.handle = event_queue;
   UNIX_CALL(110, &params);
+}
+
+WINEMETAL_API bool
+WMTSetThreadQoS(uint32_t level) {
+  struct unixcall_set_thread_qos params = {level, 0};
+  UNIX_CALL(WMTUnixSetThreadQoS, &params);
+  return params.ret;
 }
 
 WINEMETAL_API void

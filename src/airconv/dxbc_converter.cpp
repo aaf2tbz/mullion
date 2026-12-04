@@ -2467,6 +2467,14 @@ AIRCONV_API int SM50Compile(
   // pArgs is ignored for now
   LLVMContext context;
 
+  // the root constants a pixel shader is specialized on, read where its root signature's bindings are made
+  SM50_SHADER_ROOT_CONSTANTS_DATA *root_constants = nullptr;
+  mullion::dxbc::args_get_data<SM50_SHADER_ROOT_CONSTANTS, SM50_SHADER_ROOT_CONSTANTS_DATA>(pArgs, &root_constants);
+  struct SpecializedScope {
+    SpecializedScope(const SM50_SHADER_ROOT_CONSTANTS_DATA *data) { mullion::dxbc::specialized_root_constants = data; }
+    ~SpecializedScope() { mullion::dxbc::specialized_root_constants = nullptr; }
+  } specialized_scope(root_constants);
+
   // what the converter means by its pointers (air_typed.hpp), while this context is used
 
   mullion::air::typed::Scope typed_scope(context);
