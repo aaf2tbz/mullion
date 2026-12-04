@@ -7,6 +7,7 @@
 #include "dxgi_interfaces.h"
 #include "mullion_device.hpp"
 #include "mullion_format.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
 #include "util_win32_compat.h"
@@ -57,7 +58,9 @@ public:
   void
   age() {
     uint64_t oldest = oldest_.load(std::memory_order_relaxed);
-    if (oldest && GetTickCount64() - oldest > kAge)
+    if (oldest && memory::Governing())
+      age(0);
+    else if (oldest && GetTickCount64() - oldest > kAge)
       age(kAge);
   }
   // the device goes: nothing more is pooled
