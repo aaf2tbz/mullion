@@ -5,6 +5,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
+#include "mullion_qos.hpp"
 #include <atomic>
 
 namespace mullion {
@@ -61,7 +62,8 @@ public:
       device_->CreateGraphicsPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
-    wait_while(ready_, false, std::memory_order_acquire);
+    pipeline_waits::Time([&] { return ready_.load(std::memory_order_acquire); },
+                         [&] { wait_while(ready_, false, std::memory_order_acquire); });
     *pPipeline = {state_};
   }
 
@@ -168,7 +170,8 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
-    wait_while(ready_, false, std::memory_order_acquire);
+    pipeline_waits::Time([&] { return ready_.load(std::memory_order_acquire); },
+                         [&] { wait_while(ready_, false, std::memory_order_acquire); });
     *pPipeline = {state_};
   }
 

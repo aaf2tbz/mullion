@@ -43,6 +43,7 @@
 #include <sstream>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
+#include "mullion_qos.hpp"
 
 namespace mullion {
 
@@ -882,6 +883,7 @@ private:
   CommandBufferWaitingThread() {
     env::setThreadName("mullion-cmdbuf-waiting-thread");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    qos::Render();
 
     uint64_t internal_seq = 1;
     for (;;) {
