@@ -205,7 +205,7 @@ public:
   HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, const WCHAR *name, HANDLE *handle) override {
 #ifdef _WIN32
-    return mach_port_name_[0] ? shareHandle(mach_port_name_, attributes, name, handle) : E_INVALIDARG;
+    return mach_port_name_[0] ? shareHandle(completion_->event, mach_port_name_, attributes, name, handle) : E_INVALIDARG;
 #else
     // a fence's handle is a Win32 file mapping, which there are none of natively
     return E_NOTIMPL;

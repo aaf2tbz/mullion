@@ -58,7 +58,8 @@ struct MullionGammaRamp {
 
 class Presenter : public RcObject {
 public:
-  // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI
+  // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI; with
+  // neither (a composition swap chain), nothing is shown
   Presenter(
       WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count,
       HWND window
@@ -90,14 +91,6 @@ public:
   // input (the caller upscales by its factor then)
   bool upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height);
 
-  // how long a frame of a swap chain's sync interval is shown for at least (presentDrawableAfterMinimumDuration),
-  // given that of the display mode's refreshes it is and the screen's refresh rate: a mode Wine emulates
-  // (MetalSharp's MetalFX display) leaves the screen at its own refresh, on which a frame waits for the first refresh
-  // after its duration, so 1/60 s on a 144 Hz screen is three refreshes and 48 frames a second. a duration of more
-  // than one of the screen's refreshes that they do not divide is the whole refreshes in it; any other is kept (it
-  // is never made longer), as is every one where the rate is unknown
-  static double paceToScreen(double duration, double screen_rate);
-
   // the refresh rate of the primary display or the other one (WMTGetDisplayDescription); 0 where unknown
   static double screenRefreshRate(bool primary);
 
@@ -120,7 +113,8 @@ public:
   );
 
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
-  // presentDrawableAfterMinimumDuration does); call it once that frame's command buffer has completed
+  // presentDrawableAfterMinimumDuration does); call it once that frame's command buffer has completed. without a
+  // window (a composition swap chain) it only waits
   void drawToWindow(double after);
 
   // the frames shown (IDXGISwapChain::GetFrameStatistics), counting refreshes at `refresh_rate` since the presenter

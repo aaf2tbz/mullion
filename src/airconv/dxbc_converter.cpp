@@ -9,6 +9,7 @@
 #include "d3d12.h"
 #include "../winemetal/winemetal.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -99,7 +100,7 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
   case microsoft::D3D11_SB_RETURN_TYPE_UNUSED:
     break;
   }
-  assert(0 && "invalid D3D10_SB_RESOURCE_RETURN_TYPE");
+  llvm_unreachable("invalid D3D10_SB_RESOURCE_RETURN_TYPE");
 }
 
 uint32_t next_pow2(uint32_t x) {
@@ -136,12 +137,9 @@ void setup_immediate_constant_buffer(
   );
   icb->setAlignment(llvm::Align(4));
   resource_map.icb = icb;
-  resource_map.icb_float = builder.CreateBitCast(
-    resource_map.icb, llvm::ArrayType::get(
+  resource_map.icb_float = mullion::air::typed::Cast(builder, resource_map.icb, llvm::ArrayType::get(
                         types._float4, shader_info->immConstantBufferData.size()
-                      )
-                        ->getPointerTo(2)
-  );
+                      ), 2);
 }
 
 void setup_tgsm(
@@ -164,7 +162,7 @@ llvm::Value *
 index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *view, llvm::Value *format, llvm::Value *position) {
   // an index is one or two ushorts of the view
   constexpr uint32_t kFormatR32Uint = 42; // DXGI_FORMAT_R32_UINT
-  auto view_ty = view->getType()->getNonOpaquePointerElementType();
+  auto view_ty = mullion::air::typed::PointeeIR(view);
   auto ushort_ptr = builder.getInt16Ty()->getPointerTo((uint32_t)air::AddressSpace::device);
   auto wide = builder.CreateICmpEQ(format, builder.getInt32(kFormatR32Uint));
   auto shorts = builder.CreateSelect(wide, builder.getInt64(2), builder.getInt64(1));
@@ -184,7 +182,7 @@ index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *vi
           ),
           ushort_ptr
       ),
-      builder.CreateBitCast(view, ushort_ptr)
+      mullion::air::typed::Cast(builder, view, builder.getInt16Ty(), (uint32_t)air::AddressSpace::device)
   );
   auto lo = builder.CreateZExt(builder.CreateLoad(builder.getInt16Ty(), p), types._int);
   auto hi = builder.CreateZExt(
@@ -204,11 +202,7 @@ void setup_temp_register(
   resource_map.temp.ptr_int4 = builder.CreateAlloca(
     llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount)
   );
-  resource_map.temp.ptr_float4 = builder.CreateBitCast(
-    resource_map.temp.ptr_int4,
-    llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount)
-      ->getPointerTo()
-  );
+  resource_map.temp.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.temp.ptr_int4, llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount), 0);
   for (auto &phase : shader_info->phases) {
     resource_map.phases.push_back({});
     auto &phase_temp = resource_map.phases.back();
@@ -216,19 +210,13 @@ void setup_temp_register(
     phase_temp.temp.ptr_int4 = builder.CreateAlloca(
       llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount)
     );
-    phase_temp.temp.ptr_float4 = builder.CreateBitCast(
-      phase_temp.temp.ptr_int4,
-      llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount)
-        ->getPointerTo()
-    );
+    phase_temp.temp.ptr_float4 = mullion::air::typed::Cast(builder, phase_temp.temp.ptr_int4, llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount), 0);
 
     for (auto &[idx, info] : phase.indexableTempRegisterCounts) {
       auto &[numRegisters, mask] = info;
       auto channel_count = std::bit_width(mask);
       auto ptr_int_vec = builder.CreateAlloca(llvm::ArrayType::get(types._int, numRegisters * channel_count));
-      auto ptr_float_vec = builder.CreateBitCast(
-          ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
-      );
+      auto ptr_float_vec = mullion::air::typed::Cast(builder, ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count), 0);
       phase_temp.indexable_temp_map[idx] = {
         ptr_int_vec, ptr_float_vec, (uint32_t)channel_count
       };
@@ -238,9 +226,7 @@ void setup_temp_register(
     auto &[numRegisters, mask] = info;
     auto channel_count = std::bit_width(mask);
     auto ptr_int_vec = builder.CreateAlloca(llvm::ArrayType::get(types._int, numRegisters * channel_count));
-    auto ptr_float_vec = builder.CreateBitCast(
-        ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
-    );
+    auto ptr_float_vec = mullion::air::typed::Cast(builder, ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count), 0);
     resource_map.indexable_temp_map[idx] = {
       ptr_int_vec, ptr_float_vec, (uint32_t)channel_count
     };
@@ -268,7 +254,7 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
     airLangVersion->addOperand(MDTuple::get(
         context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(2), createUnsignedInteger(0)}
     ));
-    module.setTargetTriple("air64-apple-macosx15.0.0");
+    module.setTargetTriple(llvm::Triple("air64-apple-macosx15.0.0"));
     break;
   }
   case SM50_SHADER_METAL_400: {
@@ -278,7 +264,7 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
     airLangVersion->addOperand(MDTuple::get(
         context, {createString("Metal"), createUnsignedInteger(4), createUnsignedInteger(0), createUnsignedInteger(0)}
     ));
-    module.setTargetTriple("air64_v28-apple-macosx26.0.0");
+    module.setTargetTriple(llvm::Triple("air64_v28-apple-macosx26.0.0"));
     break;
   }
   default: {
@@ -384,8 +370,8 @@ gate_writes(llvm::Function &function, llvm::Value *live) {
       writes.push_back(store);
     if (auto call = llvm::dyn_cast<llvm::CallInst>(&i); call && call->getCalledFunction()) {
       auto name = call->getCalledFunction()->getName();
-      if (name.startswith("air.write_") || name.startswith("air.atomic_") ||
-          (name.startswith("air.atomic.global.") && !name.startswith("air.atomic.global.load.")))
+      if (name.starts_with("air.write_") || name.starts_with("air.atomic_") ||
+          (name.starts_with("air.atomic.global.") && !name.starts_with("air.atomic.global.load.")))
         writes.push_back(call);
     }
   }
@@ -600,7 +586,10 @@ llvm::Error convert_dxbc_pixel_shader(
   bool pso_alpha_to_coverage = false;
   bool early_tests = func_signature.EarlyFragmentTests();
   SM50_SHADER_PSO_PIXEL_SHADER_DATA *pso_data = nullptr;
+  // a target-independent rasterizer's samples, which the shader finds covered itself (forced_samples)
+  uint32_t forced = 0;
   if (args_get_data<SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_PIXEL_SHADER_DATA>(pArgs, &pso_data)) {
+    forced = pso_data->conservative ? pso_data->forced_samples : 0;
     pso_dual_source_blending = pso_data->dual_source_blending;
     pso_disable_depth_output = pso_data->disable_depth_output;
     pso_unorm_output_reg_mask = pso_data->unorm_output_reg_mask;
@@ -641,8 +630,9 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.shader_blends_dual_source = pso_dual_source_blending && pso_data->blend[0].blend;
     // a shader's depth is ignored once the tests ran before it (D3D11.3 16.12.1)
     sig_ctx.disable_depth_output = pso_disable_depth_output || early_tests;
+    sig_ctx.unorm24_depth = pso_data && pso_data->unorm24_depth;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
-    sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff;
+    sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff || forced;
     sig_ctx.barycentric_rows = pso_data && (pso_data->quad_lines || pso_data->conservative);
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
     if (pso_pixel_formats)
@@ -670,7 +660,7 @@ llvm::Error convert_dxbc_pixel_shader(
           auto alpha = ctx.resource.coverage_alpha;
           if (!alpha) {
             auto output = ctx.resource.output.ptr_float4;
-            auto output_ty = llvm::cast<llvm::PointerType>(output->getType())->getNonOpaquePointerElementType();
+            auto output_ty = mullion::air::typed::PointeeIR(output);
             auto o0 = builder.CreateLoad(
               output_ty->getArrayElementType(), builder.CreateConstInBoundsGEP2_32(output_ty, output, 0, 0)
             );
@@ -733,7 +723,7 @@ llvm::Error convert_dxbc_pixel_shader(
         .user = clip_varying_name(i), .type = air::msl_float, .interpolation = air::Interpolation::center_perspective,
         .pull_mode = true
     }));
-  if (clips || pso_sample_mask != 0xffffffff)
+  if (clips || pso_sample_mask != 0xffffffff || forced)
     input_coverage = func_signature.DefineInput(air::InputInputCoverage{});
   // the cull distances' varyings, linear in the window (SM50_CULL_VARYING)
   std::vector<uint32_t> culls;
@@ -795,7 +785,8 @@ llvm::Error convert_dxbc_pixel_shader(
   std::vector<std::pair<uint32_t, uint32_t>> conservative_over_w; // an input, and where it is interpolated
   // a hull covers just the pixels the primitive touches: the shader tests them only for SV_InnerCoverage
   bool conservative_hull = pso_data && pso_data->conservative && pso_data->conservative_hull;
-  bool conservative_test = pso_data && pso_data->conservative && (!conservative_hull || shader_info->use_inner_coverage);
+  bool conservative_test =
+      pso_data && pso_data->conservative && (!conservative_hull || shader_info->use_inner_coverage || forced);
   if (pso_data && pso_data->conservative) {
     auto &inputs = func_signature.Inputs();
     for (uint32_t i = 0; i < inputs.size(); i++) {
@@ -921,6 +912,30 @@ llvm::Error convert_dxbc_pixel_shader(
   setup_metal_version(module, metal_version);
   air.CenteredSamples = pso_data && pso_data->centered_samples;
   air.PairedSamples = pso_data && pso_data->paired_samples;
+  air.ForcedSamples = forced;
+
+  // under a forced sample count the shader runs only where the sample mask has one of the targets' samples (D3D11.3
+  // 3.5.6.2): a target-independent rasterizer's one, or with ForcedSampleCount 1 (single_raster_sample) the targets'
+  // count. a pass without targets has no mask (3.5.6.4)
+  if ((forced || (pso_data && pso_data->single_raster_sample)) && pso_sample_mask != 0xffffffff) {
+    auto targets = forced ? builder.getInt32(1)
+                          : builder.CreateSub(
+                                builder.CreateShl(builder.getInt32(1), air.CreateGetNumSamples()), builder.getInt32(1)
+                            );
+    auto discard = llvm::BasicBlock::Create(context, "masked_discard", function, epilogue_bb);
+    auto live = llvm::BasicBlock::Create(context, "masked_live", function, epilogue_bb);
+    builder.CreateCondBr(
+        builder.CreateICmpEQ(builder.CreateAnd(targets, pso_sample_mask), builder.getInt32(0)), discard, live
+    );
+    builder.SetInsertPoint(discard);
+    air.CreateDiscard();
+    // and does nothing more: Metal keeps a discarded run's memory writes under multisampling
+    if (function->getReturnType()->isVoidTy())
+      builder.CreateRetVoid();
+    else
+      builder.CreateRet(llvm::Constant::getNullValue(function->getReturnType()));
+    builder.SetInsertPoint(live);
+  }
 
   // a pixel of a primitive a cull distance culls is discarded before the shader does anything, the quad's derivatives
   // taken while all its threads run: one where a varying and both its derivatives are 0 (SM50_CULL_VARYING)
@@ -977,9 +992,37 @@ llvm::Error convert_dxbc_pixel_shader(
              position, builder.CreateFMul(builder.CreateExtractElement(position, uint64_t(3)), rcp_w(0)), uint64_t(3)
          )}
     );
-    // a covered pixel has all its samples (D3D11.3 15.17.5), where Metal gives a shader that writes memory, which it
-    // runs once a sample, that sample's alone
-    if (~conservative_coverage) {
+    // the forced pattern's samples in the polygon (D3D11.3 3.5.6.2), a pixel of none no candidate for the shader
+    if (forced) {
+      pvalue corner[SM50_CONSERVATIVE_CORNERS];
+      for (uint32_t k = 0; k < SM50_CONSERVATIVE_CORNERS; k++)
+        corner[k] = builder.CreateInsertElement(
+            builder.CreateInsertElement(llvm::UndefValue::get(types._float2), window[2 * k], uint64_t(0)), window[2 * k + 1],
+            uint64_t(1)
+        );
+      auto covered = builder.CreateCall(
+          module.getOrInsertFunction(
+              "mullion.forced_coverage.i32",
+              llvm::FunctionType::get(
+                  builder.getInt32Ty(), {types._float2, types._float2, types._float2, types._float2, types._float2,
+                                         types._float2, builder.getInt32Ty()},
+                  false
+              )
+          ),
+          {builder.CreateShuffleVector(position, {0, 1}), corner[0], corner[1], corner[2], corner[3], corner[4],
+           builder.getInt32(forced)}
+      );
+      auto discard = llvm::BasicBlock::Create(context, "forced_discard", function, epilogue_bb);
+      auto live = llvm::BasicBlock::Create(context, "forced_live", function, epilogue_bb);
+      builder.CreateCondBr(builder.CreateICmpEQ(covered, builder.getInt32(0)), discard, live);
+      builder.SetInsertPoint(discard);
+      air.CreateDiscard();
+      builder.CreateBr(live);
+      builder.SetInsertPoint(live);
+      conservative_inputs.push_back({function->getArg(input_coverage), covered});
+    } else if (~conservative_coverage) {
+      // a covered pixel has all its samples (D3D11.3 15.17.5), where Metal gives a shader that writes memory, which it
+      // runs once a sample, that sample's alone
       auto all =
           builder.CreateSub(builder.CreateShl(builder.getInt32(1), air.CreateGetNumSamples()), builder.getInt32(1));
       conservative_inputs.push_back(
@@ -987,7 +1030,7 @@ llvm::Error convert_dxbc_pixel_shader(
            ~conservative_sample ? builder.CreateShl(builder.getInt32(1), function->getArg(conservative_sample)) : all}
       );
     }
-    if (conservative_test) {
+    if (conservative_test && !forced) {
       auto [culled, inside] = conservative_overlap(builder, air, position, window);
       resource_map.inner_coverage = builder.CreateZExt(inside, builder.getInt32Ty());
       if (!conservative_hull) {
@@ -1031,6 +1074,16 @@ llvm::Error convert_dxbc_pixel_shader(
     builder.CreateBr(test);
     builder.SetInsertPoint(clipped);
     kept = mask;
+    // a forced sample a distance clips is not the primitive's, nor a pixel of none a candidate (D3D11.3 3.5.6.2)
+    if (forced) {
+      auto discard = llvm::BasicBlock::Create(context, "forced_clip_discard", function, epilogue_bb);
+      auto live = llvm::BasicBlock::Create(context, "forced_clip_live", function, epilogue_bb);
+      builder.CreateCondBr(builder.CreateICmpEQ(kept, builder.getInt32(0)), discard, live);
+      builder.SetInsertPoint(discard);
+      air.CreateDiscard();
+      builder.CreateBr(live);
+      builder.SetInsertPoint(live);
+    }
   }
   // the samples in the depth bounds, all where the draw does not test them. a shader whose tests come first is
   // discarded for a pixel of none before anything else; one whose tests follow it runs, and keeps its memory writes
@@ -1048,10 +1101,7 @@ llvm::Error convert_dxbc_pixel_shader(
     builder.CreateCondBr(enabled, test, tested);
     builder.SetInsertPoint(test);
     auto at = builder.CreateAdd(builder.CreateMul(y, builder.CreateExtractElement(words, uint64_t(1))), x);
-    auto bytes = builder.CreateBitCast(
-        function->getArg(bounds_mask),
-        builder.getInt8Ty()->getPointerTo(function->getArg(bounds_mask)->getType()->getPointerAddressSpace())
-    );
+    auto bytes = mullion::air::typed::Cast(builder, function->getArg(bounds_mask), builder.getInt8Ty(), function->getArg(bounds_mask)->getType()->getPointerAddressSpace());
     auto samples = builder.CreateZExt(
         builder.CreateLoad(builder.getInt8Ty(), builder.CreateGEP(builder.getInt8Ty(), bytes, {at})), builder.getInt32Ty()
     );
@@ -1072,11 +1122,16 @@ llvm::Error convert_dxbc_pixel_shader(
     phi->addIncoming(samples, from);
     bounded = phi;
   }
-  resource_map.kept_samples = kept && bounded ? builder.CreateAnd(kept, bounded) : kept ? kept : bounded;
-  if (pso_sample_mask != 0xffffffff) {
+  // the centroid of the forced samples takes no account of the sample mask, which is the target's (D3D11.3 3.5.6.2)
+  if (pso_sample_mask != 0xffffffff || forced) {
     air.CentroidCoverage = kept ? kept : function->getArg(input_coverage);
-    air.CentroidMask = builder.getInt32(pso_sample_mask);
+    air.CentroidMask = builder.getInt32(forced ? ~0u : pso_sample_mask);
   }
+  // and SV_Coverage has them, but the target's one sample is written by any run not discarded
+  llvm::Value *coverage_kept = kept;
+  if (forced)
+    kept = nullptr;
+  resource_map.kept_samples = kept && bounded ? builder.CreateAnd(kept, bounded) : kept ? kept : bounded;
 
   // whether this run is the one of the first of these covered samples, and of one of them
   auto first = [&](llvm::Value *samples) {
@@ -1115,18 +1170,12 @@ llvm::Error convert_dxbc_pixel_shader(
 
   resource_map.input.ptr_int4 =
     builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-    resource_map.input.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
+  resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register), 0);
   resource_map.input_element_count = max_input_register;
   resource_map.output.ptr_int4 =
     builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register)
     );
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-    resource_map.output.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
-  );
+  resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register), 0);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1145,6 +1194,7 @@ llvm::Error convert_dxbc_pixel_shader(
       .types = types,
       .pso_sample_mask = pso_sample_mask,
       .pso_single_raster_sample = pso_data && pso_data->single_raster_sample,
+      .pso_forced_samples = forced != 0,
       .shader_type = pShaderInternal->shader_type,
       .metal_version = metal_version,
       .simd_width = sm50_common ? sm50_common->simd_width : 0,
@@ -1155,8 +1205,8 @@ llvm::Error convert_dxbc_pixel_shader(
     return err;
   }
   // SV_Coverage is the samples kept
-  if (kept && resource_map.coverage_mask_arg)
-    resource_map.coverage_mask_arg = kept;
+  if (coverage_kept && resource_map.coverage_mask_arg)
+    resource_map.coverage_mask_arg = coverage_kept;
   auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
   if (auto err = real_entry.takeError()) {
     return err;
@@ -1208,7 +1258,7 @@ llvm::Error convert_dxbc_pixel_shader(
     std::vector<llvm::CallInst *> evaluations;
     for (auto user : function->getArg(index)->users())
       if (auto call = llvm::dyn_cast<llvm::CallInst>(user);
-          call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("air.interpolate_"))
+          call && call->getCalledFunction() && call->getCalledFunction()->getName().starts_with("air.interpolate_"))
         evaluations.push_back(call);
     for (auto call : evaluations) {
       auto rcp_w = llvm::cast<llvm::CallInst>(call->clone());
@@ -1488,10 +1538,7 @@ llvm::Error convert_dxbc_vertex_shader(
 
   resource_map.input.ptr_int4 =
     builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-    resource_map.input.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
+  resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register), 0);
   resource_map.input_element_count = max_input_register;
   resource_map.output.ptr_int4 =
     builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register)
@@ -1500,10 +1547,7 @@ llvm::Error convert_dxbc_vertex_shader(
   // a NaN in an interpolant (MetalValidation(1), MTL_SHADER_VALIDATION_NAN_INF), which an undefined value may be
   builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
                       resource_map.output.ptr_int4);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-    resource_map.output.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
-  );
+  resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register), 0);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1551,8 +1595,7 @@ llvm::Error convert_dxbc_vertex_shader(
     unsigned clip_distance_idx = 0;
     for (auto &scalar : pShaderInternal->clip_distance_scalars) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_float4->getType()
-          ->getNonOpaquePointerElementType(),
+        mullion::air::typed::PointeeIR(resource_map.output.ptr_float4),
         resource_map.output.ptr_float4,
         {builder.getInt32(0), builder.getInt32(scalar.reg),
          builder.getInt32(scalar.component)}
@@ -1572,7 +1615,7 @@ llvm::Error convert_dxbc_vertex_shader(
     auto &scalar = pShaderInternal->cull_distance_scalars[i];
     auto distance = builder.CreateLoad(
         types._float, builder.CreateGEP(
-                          resource_map.output.ptr_float4->getType()->getNonOpaquePointerElementType(),
+                          mullion::air::typed::PointeeIR(resource_map.output.ptr_float4),
                           resource_map.output.ptr_float4,
                           {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
                       )
@@ -1590,8 +1633,7 @@ llvm::Error convert_dxbc_vertex_shader(
   } else {
     if (rta_idx_out != ~0u) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(
-        ),
+        mullion::air::typed::PointeeIR(resource_map.output.ptr_int4),
         resource_map.output.ptr_int4,
         {builder.getInt32(0),
          builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexReg),
@@ -1603,8 +1645,7 @@ llvm::Error convert_dxbc_vertex_shader(
     }
     if (va_idx_out != ~0u) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(
-        ),
+        mullion::air::typed::PointeeIR(resource_map.output.ptr_int4),
         resource_map.output.ptr_int4,
         {builder.getInt32(0),
          builder.getInt32(gs_passthrough->Data.ViewportArrayIndexReg),
@@ -2207,6 +2248,22 @@ static int SM50InitializeUncached(
       }
     }
     pRefl->ShadingRateOutput = 0;
+    switch (sm50_shader->shader_type) {
+    case microsoft::D3D10_SB_GEOMETRY_SHADER:
+      pRefl->OutputPrimitive = sm50_shader->gs_output_topology == microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST  ? 1
+                               : sm50_shader->gs_output_topology == microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP ? 2
+                                                                                                                    : 3;
+      break;
+    case microsoft::D3D11_SB_HULL_SHADER:
+      // the tessellator's two windings are both triangles
+      pRefl->OutputPrimitive = std::min<uint32_t>(sm50_shader->tessellator_output_primitive, 3);
+      break;
+    case microsoft::D3D12_SB_MESH_SHADER:
+      pRefl->OutputPrimitive = sm50_shader->mesh_lines ? 2 : 3;
+      break;
+    default:
+      pRefl->OutputPrimitive = 0;
+    }
     for (auto &out : sm50_shader->output_signature)
       if (out.systemValue() == D3D12_SB_NAME_SHADING_RATE &&
           (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER ||
@@ -2275,7 +2332,8 @@ AIRCONV_API int SM50CompileRayDispatcher(
     return failed();
   }
   LLVMContext context;
-  context.setOpaquePointers(false);
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+  mullion::air::typed::Scope typed_scope(context);
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
   if (auto err = mullion::dxbc::convert_ray_dispatcher(
@@ -2304,7 +2362,7 @@ struct BytecodeKey {
   bool operator==(const BytecodeKey &) const = default;
   explicit BytecodeKey(std::string_view bytecode) :
       size(bytecode.size()),
-      xx(llvm::xxHash64(llvm::StringRef(bytecode.data(), bytecode.size()))),
+      xx(llvm::xxh3_64bits((const uint8_t *)bytecode.data(), bytecode.size())),
       std(std::hash<std::string_view>{}(bytecode)) {}
 };
 struct BytecodeKeyHash {
@@ -2409,7 +2467,9 @@ AIRCONV_API int SM50Compile(
   // pArgs is ignored for now
   LLVMContext context;
 
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+
+  mullion::air::typed::Scope typed_scope(context);
 
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)pShader)->shader_info;
 
@@ -2431,8 +2491,7 @@ AIRCONV_API int SM50Compile(
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
 
   if (!runOptimizationPasses(*pModule, errorOut)) {
     *ppError = (sm50_error_t)errorObj.release();
@@ -2477,7 +2536,9 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
   // pArgs is ignored for now
   LLVMContext context;
 
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+
+  mullion::air::typed::Scope typed_scope(context);
 
   auto &shader_info =
     ((mullion::dxbc::SM50ShaderInternal *)pHullShader)->shader_info;
@@ -2496,8 +2557,7 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
   linkTessellation(*pModule);
 
   if (!runOptimizationPasses(*pModule, errorOut)) {
@@ -2543,7 +2603,9 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
   // pArgs is ignored for now
   LLVMContext context;
 
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+
+  mullion::air::typed::Scope typed_scope(context);
 
   auto &shader_info =
     ((mullion::dxbc::SM50ShaderInternal *)pDomainShader)->shader_info;
@@ -2570,8 +2632,7 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
 
   if (shader_info.use_msad || (pGeometryShader && pGeometryShader->shader_info.use_msad))
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos || (pGeometryShader && pGeometryShader->shader_info.use_samplepos))
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
   linkTessellation(*pModule);
   
   if (!runOptimizationPasses(*pModule, errorOut)) {
@@ -2617,7 +2678,9 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
   // pArgs is ignored for now
   LLVMContext context;
 
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+
+  mullion::air::typed::Scope typed_scope(context);
 
   // the vertex shader's own operations; without a geometry shader the pipeline only streams output
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
@@ -2637,8 +2700,7 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
 
   if (!runOptimizationPasses(*pModule, errorOut)) {
     *ppError = (sm50_error_t)errorObj.release();
@@ -2683,7 +2745,9 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   // pArgs is ignored for now
   LLVMContext context;
 
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+
+  mullion::air::typed::Scope typed_scope(context);
 
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)(pGeometryShader ? pGeometryShader : pVertexShader))->shader_info;
   SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
@@ -2715,8 +2779,7 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
   
   if (!runOptimizationPasses(*pModule, errorOut)) {
     *ppError = (sm50_error_t)errorObj.release();

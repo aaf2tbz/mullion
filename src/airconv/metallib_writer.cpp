@@ -1,7 +1,8 @@
 #include "metallib_writer.hpp"
-#include "llvm/ADT/Triple.h"
-#include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/TargetParser/Triple.h"
+#include "air_bitcode/air_bitcode_writer.hpp"
 #include "llvm/IR/Constants.h"
+#include "llvm/Support/SHA256.h"
 
 using namespace llvm;
 
@@ -18,7 +19,7 @@ struct InputAttribute {
   // TODO: extend patch/control point here
 };
 
-void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
 
   SmallVector<char, 0> bitcode;
   SmallVector<char, 0> public_metadata;
@@ -28,11 +29,10 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
   uint32_t fn_count = 0;
 
   raw_svector_ostream bitcode_stream(bitcode);
-  // without the module hash of ThinLTO, which nothing reads: the functions are named by the hash taken below
-  WriteBitcodeToFile(module, bitcode_stream, false, nullptr, false);
+  // AIR as Metal reads it: LLVM 15's bitcode, with typed pointers. the functions are named by the hash taken below
+  mullion::air::bitcode::WriteAIRBitcode(module, bitcode_stream);
 
-  auto hash =
-    compute_sha256_hash((const uint8_t *)bitcode.data(), bitcode.size());
+  auto hash = SHA256::hash(ArrayRef<uint8_t>((const uint8_t *)bitcode.data(), bitcode.size()));
 
   raw_svector_ostream public_metadata_stream(public_metadata);
   raw_svector_ostream private_metadata_stream(private_metadata);

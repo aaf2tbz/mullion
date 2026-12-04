@@ -23,10 +23,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           sparse-checkout: src/nvngx/signing
+          persist-credentials: false
       - name: Install osslsigncode
         run: sudo apt-get update -q && sudo apt-get install -y -q osslsigncode
       - name: Sign

@@ -1,7 +1,7 @@
 #pragma once
 #include "llvm/IR/Module.h"
+#include <array>
 #include <cstdint>
-#include "sha256.hpp"
 
 namespace mullion::metallib {
 
@@ -73,7 +73,7 @@ struct __attribute__((packed)) MTLB_TYPE_TAG {
 struct __attribute__((packed)) MTLB_HASH_TAG {
   MTLBFourCC TAG = MTLBFourCC::Hash;
   uint16_t TAG_SIZE = 0x20;
-  sha256_hash hash;
+  std::array<uint8_t, 32> hash;
 };
 
 struct __attribute__((packed)) MTLB_OFFT_TAG {
@@ -118,7 +118,8 @@ static_assert(sizeof(MTLB_VATY) == 2, "");
 class MetallibWriter {
 
 public:
-  void Write(const llvm::Module &module, llvm::raw_ostream &OS);
+  // writes `module`, which is changed first (air_bitcode_writer.hpp)
+  void Write(llvm::Module &module, llvm::raw_ostream &OS);
 };
 
 } // namespace mullion::metallib

@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "../mullion/mullion_router.hpp"
 #include "d3d12.h"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
@@ -52,6 +53,11 @@ Logger Logger::s_instance("d3d12.log");
 
 extern "C" HRESULT WINAPI
 D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
+  InitReturnPtr(ppDevice);
+
+  if (!mullion::router::offered(
+          mullion::router::Request{mullion::router::Api::D3D12, false, false, uint32_t(MinimumFeatureLevel)}))
+    return E_NOINTERFACE;
 
   Com<IDXGIAdapter> dxgi_adapter = nullptr;
   Com<IDXGIFactory4> dxgi_factory = nullptr;
@@ -194,8 +200,8 @@ ShaderContainerHolds(const void *container, size_t size) {
 // a digest is taken before the container is checked (MTLD3D12PipelineState::Name, Lean), and the bytes past the
 // container's end may not be the application's to read (a D3D12_SHADER_BYTECODE whose length overstates its
 // container, which creation refuses after)
-static size_t
-DigestLength(const void *code, size_t size) {
+size_t
+ShaderContainerLength(const void *code, size_t size) {
   struct {
     uint32_t fourcc;
     uint8_t hash[16];
@@ -212,7 +218,7 @@ DigestLength(const void *code, size_t size) {
 
 Sha1Digest
 ShaderDigest(const void *code, size_t size) {
-  size = DigestLength(code, size);
+  size = ShaderContainerLength(code, size);
   if (auto own = Own(code, size)) {
     std::shared_lock lock(known_lock);
     if (auto found = known.find(*own); found != known.end())
@@ -259,8 +265,11 @@ ShaderProgramType(const void *container, size_t size) {
 extern "C" HRESULT WINAPI
 D3D12EnableExperimentalFeatures(UINT NumFeatures, const IID *pIIDs, void *pConfigurationStructs, UINT *pConfigurationStructSizes) {
   static const GUID shader_models = {0x76f5573e, 0xf13a, 0x40f5, {0xb2, 0x97, 0x81, 0xce, 0x9e, 0x18, 0x93, 0x3f}};
-  if (NumFeatures && !pIIDs)
-    return FAIL(E_INVALIDARG);
+  if (!pIIDs) {
+    if (NumFeatures)
+      return FAIL(E_INVALIDARG);
+    return S_OK;
+  }
   if (!std::all_of(pIIDs, pIIDs + NumFeatures, [](REFIID iid) { return iid == shader_models; }))
     return E_NOINTERFACE;
   if (NumFeatures)

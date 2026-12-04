@@ -377,7 +377,7 @@ native_extreme(const CallInst *call) {
 bool
 is_dx_op(const Value *value) {
   auto call = dyn_cast<CallInst>(value);
-  return call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("dx.op.");
+  return call && call->getCalledFunction() && call->getCalledFunction()->getName().starts_with("dx.op.");
 }
 
 // the 64-bit atomics split64 does, as the op on 32-bit halves: a subtract is an add of the negated value
@@ -621,9 +621,38 @@ expand_constant_uses(Value *value) {
     if (auto expr = dyn_cast<ConstantExpr>(user)) {
       expand_constant_uses(expr);
       for (auto &use : make_early_inc_range(expr->uses()))
-        use.set(expr->getAsInstruction(cast<llvm::Instruction>(use.getUser())));
+        {
+          auto inst = expr->getAsInstruction();
+          inst->insertBefore(cast<llvm::Instruction>(use.getUser())->getIterator());
+          use.set(inst);
+        }
       expr->destroyConstant();
     }
+}
+
+// what a pointer of the DXIL points to. LLVM reads DXIL's typed pointers as its opaque ones, but each GEP still names
+// the type its pointer points to, and a load or store the type it reads or writes there
+Type *
+dxil_pointee(Value *pointer) {
+  if (auto type = mullion::air::typed::Pointee(pointer))
+    return type;
+  Type *accessed = nullptr;
+  // a constant (null, undef, poison) keeps no uses in LLVM 23
+  if (!pointer->hasUseList())
+    report_fatal_error("airconv: what a DXIL pointer points to is not known");
+  for (auto user : pointer->users()) {
+    if (auto gep = dyn_cast<GEPOperator>(user); gep && gep->getPointerOperand() == pointer)
+      return gep->getSourceElementType();
+    if (auto load = dyn_cast<LoadInst>(user); load && !accessed)
+      accessed = load->getType();
+    else if (auto store = dyn_cast<StoreInst>(user); store && store->getPointerOperand() == pointer && !accessed)
+      accessed = store->getValueOperand()->getType();
+    else if (auto cast = dyn_cast<BitCastOperator>(user); cast && !accessed)
+      accessed = dxil_pointee(cast);
+  }
+  if (!accessed)
+    report_fatal_error("airconv: what a DXIL pointer points to is not known");
+  return accessed;
 }
 
 // rebuilds the accesses through `from` on `to`, a pointer to the same type in another address space
@@ -638,9 +667,9 @@ retarget(Value *from, Value *to) {
       if (auto err = retarget(gep, ir.CreateGEP(gep->getSourceElementType(), to, indices, "", gep->isInBounds())))
         return err;
     } else if (auto bitcast = dyn_cast<BitCastInst>(inst)) {
-      auto pointee = bitcast->getDestTy()->getNonOpaquePointerElementType();
+      auto pointee = dxil_pointee(bitcast);
       if (auto err =
-              retarget(bitcast, ir.CreateBitCast(to, pointee->getPointerTo(to->getType()->getPointerAddressSpace()))))
+              retarget(bitcast, mullion::air::typed::Cast(ir, to, pointee, to->getType()->getPointerAddressSpace())))
         return err;
     } else if (auto load = dyn_cast<LoadInst>(inst)) {
       load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), to, load->getAlign()));
@@ -683,7 +712,7 @@ lower_lib_handles(Module &M) {
   auto i32 = Type::getInt32Ty(M.getContext()), i8 = Type::getInt8Ty(M.getContext());
   auto lists = resources->getOperand(0);
   for (auto &F : make_early_inc_range(M)) {
-    if (!F.getName().startswith("dx.op.createHandleForLib"))
+    if (!F.getName().starts_with("dx.op.createHandleForLib"))
       continue;
     auto create = create_handle(M, F.getReturnType());
     for (auto user : make_early_inc_range(F.users())) {
@@ -724,13 +753,138 @@ lower_lib_handles(Module &M) {
   }
 }
 
+// Narrow purely constant-sourced scalar double expressions that only escape via fptrunc (e.g. unsuffixed HLSL float
+// literals selected/multiplied as double and immediately truncated to float, as in Spider-Man 2's
+// CS_RayTracingReflectionBlur). Genuine double-precision operations with runtime double inputs or non-fptrunc uses are
+// left untouched so read_dxil still refuses them.
+static void
+lower_constant_doubles(Module &M) {
+  auto is_narrowable_op = [](const llvm::Instruction &I) {
+    if (!I.getType()->isDoubleTy())
+      return false;
+    if (isa<SelectInst>(&I))
+      return true;
+    if (auto *U = dyn_cast<UnaryOperator>(&I))
+      return U->getOpcode() == llvm::Instruction::FNeg;
+    if (auto *B = dyn_cast<BinaryOperator>(&I)) {
+      switch (B->getOpcode()) {
+      case llvm::Instruction::FAdd:
+      case llvm::Instruction::FSub:
+      case llvm::Instruction::FMul:
+      case llvm::Instruction::FDiv:
+      case llvm::Instruction::FRem:
+        return true;
+      default:
+        return false;
+      }
+    }
+    return false;
+  };
+
+  Type *f32 = Type::getFloatTy(M.getContext());
+  for (auto &F : M) {
+    SmallPtrSet<llvm::Instruction *, 16> cand;
+    for (auto &I : instructions(F))
+      if (is_narrowable_op(I))
+        cand.insert(&I);
+    if (cand.empty())
+      continue;
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      SmallVector<llvm::Instruction *, 8> drop;
+      for (llvm::Instruction *I : cand) {
+        bool ok = true;
+        for (const Use &U : I->operands()) {
+          Value *V = U.get();
+          if (!V->getType()->isDoubleTy())
+            continue;
+          if (!isa<ConstantFP>(V) && !(isa<llvm::Instruction>(V) && cand.contains(cast<llvm::Instruction>(V)))) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          for (const User *Usr : I->users()) {
+            auto *UI = dyn_cast<llvm::Instruction>(Usr);
+            if (!UI || (!cand.contains(UI) && !isa<FPTruncInst>(UI))) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (!ok)
+          drop.push_back(I);
+      }
+      for (llvm::Instruction *I : drop) {
+        cand.erase(I);
+        changed = true;
+      }
+    }
+    if (cand.empty())
+      continue;
+
+    DenseMap<Value *, Value *> narrowed;
+    std::function<Value *(Value *)> lower = [&](Value *V) -> Value * {
+      if (auto it = narrowed.find(V); it != narrowed.end())
+        return it->second;
+      if (auto *C = dyn_cast<ConstantFP>(V)) {
+        Value *res = ConstantFP::get(f32, float(C->getValueAPF().convertToDouble()));
+        return narrowed[V] = res;
+      }
+      auto *I = cast<llvm::Instruction>(V);
+      IRBuilder<> ir(I);
+      if (auto *FPMO = dyn_cast<FPMathOperator>(I))
+        ir.setFastMathFlags(FPMO->getFastMathFlags());
+      Value *res = nullptr;
+      if (auto *Sel = dyn_cast<SelectInst>(I)) {
+        res = ir.CreateSelect(Sel->getCondition(), lower(Sel->getTrueValue()), lower(Sel->getFalseValue()));
+      } else if (auto *U = dyn_cast<UnaryOperator>(I)) {
+        res = ir.CreateFNeg(lower(U->getOperand(0)));
+      } else if (auto *B = dyn_cast<BinaryOperator>(I)) {
+        res = ir.CreateBinOp(B->getOpcode(), lower(B->getOperand(0)), lower(B->getOperand(1)));
+      }
+      return narrowed[V] = res;
+    };
+
+    SmallVector<llvm::Instruction *, 8> truncs;
+    for (auto &I : instructions(F)) {
+      if (auto *T = dyn_cast<FPTruncInst>(&I)) {
+        if (auto *Op = dyn_cast<llvm::Instruction>(T->getOperand(0)); Op && cand.contains(Op))
+          truncs.push_back(T);
+      }
+    }
+    for (llvm::Instruction *T : truncs) {
+      Value *f = lower(T->getOperand(0));
+      if (!T->getType()->isFloatTy())
+        f = IRBuilder<>(T).CreateFPTrunc(f, T->getType());
+      T->replaceAllUsesWith(f);
+      T->eraseFromParent();
+    }
+    for (llvm::Instruction *I : cand)
+      I->dropAllReferences();
+    for (llvm::Instruction *I : cand)
+      I->eraseFromParent();
+  }
+}
+
 Expected<std::unique_ptr<Module>>
 parse(const std::string &bitcode, LLVMContext &context) {
-  auto module = parseBitcodeFile(MemoryBufferRef(bitcode, "dxil"), context);
+  // DXIL's layout aligns an i8 to 32 bits, which LLVM no longer reads (an i8 is byte-aligned): DXIL has no i8 in
+  // memory, and the module takes the AIR layout when it is linked
+  ParserCallbacks callbacks([](StringRef, StringRef layout) -> std::optional<std::string> {
+    auto fixed = layout.str();
+    if (auto at = fixed.find("-i8:32"); at != std::string::npos)
+      fixed.replace(at, 6, "-i8:8");
+    return fixed;
+  });
+  auto module = parseBitcodeFile(MemoryBufferRef(bitcode, "dxil"), context, callbacks);
   if (module) {
     lower_lib_handles(**module);
     lower_bound_handles(**module);
     lower_heap_handles(**module);
+    lower_constant_doubles(**module);
   }
   return module;
 }
@@ -784,7 +938,7 @@ ray_context_type(LLVMContext &ctx) {
   return StructType::create(
       ctx,
       {table->getPointerTo(1), i32->getPointerTo(2), i64->getPointerTo(2), i64->getPointerTo(2), i64,
-       Type::getInt8PtrTy(ctx), ArrayType::get(i32, 3), i32, vector, f32, vector, f32, vector, i32, vector, i32,
+       PointerType::get(ctx, 0), ArrayType::get(i32, 3), i32, vector, f32, vector, f32, vector, i32, vector, i32,
        matrix, matrix, i32, i32, i32, i32, f32, i32, i32, i32, i32, i32, i32, i32, ArrayType::get(i32, 8),
        i64->getPointerTo(2)},
       "mullion.ray_context"
@@ -885,7 +1039,7 @@ if (auto resources = M.getNamedMetadata("dx.resources")) {
                : nullptr;
   };
   for (auto &F : M) {
-    if (!F.getName().startswith("dx.op."))
+    if (!F.getName().starts_with("dx.op."))
       continue;
     for (auto user : F.users()) {
       auto call = cast<CallInst>(user);
@@ -931,7 +1085,7 @@ link_libraries(Module &M, StringRef entry, ArrayRef<SM50ShaderInternal *> librar
     std::vector<Function *> functions{M.getFunction(entry)};
     for (size_t i = 0; i < functions.size(); i++) {
       auto F = functions[i];
-      if (!F || !seen.insert(F).second || F->isIntrinsic() || F->getName().startswith("dx.op."))
+      if (!F || !seen.insert(F).second || F->isIntrinsic() || F->getName().starts_with("dx.op."))
         continue;
       if (F->isDeclaration())
         return F;
@@ -984,7 +1138,7 @@ link_libraries(Module &M, StringRef entry, ArrayRef<SM50ShaderInternal *> librar
       }
       merged.push_back(records.empty() ? nullptr : MDNode::get(context, records));
       for (auto &F : *definition)
-        if (F.getName().startswith("dx.op.createHandle"))
+        if (F.getName().starts_with("dx.op.createHandle"))
           for (auto user : F.users())
             if (auto call = cast<CallInst>(user); cast<ConstantInt>(call->getArgOperand(1))->getZExtValue() == cls)
               call->setArgOperand(2, ConstantInt::get(i32, first + cast<ConstantInt>(call->getArgOperand(2))->getZExtValue()));
@@ -1040,7 +1194,8 @@ read_dxil(
 
   auto &info = shader->shader_info;
   LLVMContext context;
-  context.setOpaquePointers(false);
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+  mullion::air::typed::Scope typed_scope(context);
   auto module = parse(shader->dxil, context);
   if (!module)
     return module.takeError();
@@ -1071,7 +1226,7 @@ read_dxil(
   };
   std::set<uint32_t> used_ops, evaluated_barycentrics;
   for (auto &F : M) {
-    if (!F.getName().startswith("dx.op."))
+    if (!F.getName().starts_with("dx.op."))
       continue;
     for (auto user : F.users()) {
       auto call = cast<CallInst>(user);
@@ -1303,8 +1458,8 @@ read_dxil(
   };
   bool compute = shader->shader_type == D3D11_SB_COMPUTE_SHADER;
   if (shader->shader_type != D3D10_SB_VERTEX_SHADER &&
-      (used({WaveIsFirstLane, WaveGetLaneIndex, WaveGetLaneCount, WavePrefixOp, WaveMultiPrefixOp,
-             WaveMultiPrefixBitCount}) ||
+      (used({WaveIsFirstLane, WaveGetLaneIndex, WaveGetLaneCount, WavePrefixOp, WavePrefixBitCount,
+             WaveMultiPrefixOp, WaveMultiPrefixBitCount}) ||
        (compute && used({DerivFineX, DerivFineY})) ||
        (!feedback_merge_skipped() &&
         used({WriteSamplerFeedback, WriteSamplerFeedbackBias, WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad})))) {
@@ -1312,7 +1467,6 @@ read_dxil(
     shader->func_signature.DefineInput(air::InputThreadsPerSIMDGroup{});
   }
   info.use_msad = used_ops.count(Msad);
-  info.use_samplepos |= used({Texture2DMSGetSamplePosition, RenderTargetGetSamplePosition});
 
   // kDxilShaderFlagsTag, whose bit 3 is ForceEarlyDepthStencil
   if (auto flags = tag(entry.properties, 0); flags && (md_uint(*flags) & (1u << 3)))
@@ -1352,7 +1506,8 @@ read_dxil(
       auto count = parser.GetParameters(&params);
       for (auto &e : elements) {
         SM50ShaderInternal::MeshOutput output{e.semantic, e.row, e.rows, e.col, e.cols, RegisterComponentType::Unknown, {}, 0};
-        for (unsigned i = 0; i < count; i++)
+        // an element with no register (a culled-primitive flag: start row and column -1) has no entry to match
+        for (unsigned i = 0; ~e.row && i < count; i++)
           if (params[i].Register == e.row && (params[i].Mask >> e.col & 1)) {
             output.type = widened((RegisterComponentType)params[i].ComponentType);
             output.name = params[i].SemanticName;
@@ -1668,8 +1823,10 @@ convert_dxil(
   // a ray tracing shader's function takes its payload and attributes, which the visible function has untyped. another
   // stage's keeps the parameters HLSL gave it when it reads one (DXC compiles a read of a mesh shader's output array
   // so): nothing passes them, and they are memory of its own that nothing has written
+  // (one nothing reads is left alone: with opaque pointers nothing says what it points to, and it needs nothing)
   for (auto &argument : F->args())
-    argument.replaceAllUsesWith(
+    if (!argument.use_empty())
+      argument.replaceAllUsesWith(
         ctx.resource.ray_context
             ? (Value *)new BitCastInst(
                   ctx.resource.ray_arguments[argument.getArgNo()], argument.getType(), "",
@@ -1677,7 +1834,7 @@ convert_dxil(
               )
             : argument.getType()->isPointerTy()
                   ? (Value *)new AllocaInst(
-                        argument.getType()->getNonOpaquePointerElementType(), 0, "", &*entry_bb.getFirstInsertionPt()
+                        dxil_pointee(&argument), 0, "", &*entry_bb.getFirstInsertionPt()
                     )
                   : UndefValue::get(argument.getType())
     );
@@ -1685,8 +1842,9 @@ convert_dxil(
     if (isa<AllocaInst>(I))
       I.moveBefore(&*entry_bb.getFirstInsertionPt());
   for (auto &BB : make_early_inc_range(*F)) {
-    BB.moveBefore(epilogue);
-    if (auto ret = dyn_cast<ReturnInst>(BB.getTerminator())) {
+    // into this function: BasicBlock::moveBefore moves a block within its own function only
+    ctx.function->splice(epilogue->getIterator(), F, BB.getIterator());
+    if (auto ret = dyn_cast<ReturnInst>(BB.getTerminatorOrNull())) {
       BranchInst::Create(epilogue, ret);
       ret->eraseFromParent();
     }
@@ -1699,11 +1857,11 @@ convert_dxil(
   Converter dxbc(air, ctx, ctx.resource);
 
   struct Handle {
-    llvm::Optional<TextureResourceHandle> texture;
-    llvm::Optional<BufferResourceHandle> buffer;
-    llvm::Optional<ConstantBufferDescriptor> cbuffer;
-    llvm::Optional<SamplerDescriptor> sampler;
-    llvm::Optional<CounterDescriptor> counter;
+    std::optional<TextureResourceHandle> texture;
+    std::optional<BufferResourceHandle> buffer;
+    std::optional<ConstantBufferDescriptor> cbuffer;
+    std::optional<SamplerDescriptor> sampler;
+    std::optional<CounterDescriptor> counter;
   };
   DenseMap<Value *, Handle> handles;
 
@@ -1761,10 +1919,7 @@ convert_dxil(
       for (auto call : dispatches)
         call->setArgOperand(4, UndefValue::get(call->getArgOperand(4)->getType()));
       IRBuilder<> b(&*ctx.function->getEntryBlock().getFirstInsertionPt());
-      auto payload = b.CreateBitCast(
-          ctx.resource.payload,
-          sent->getValueType()->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
-      );
+      auto payload = mullion::air::typed::Cast(b, ctx.resource.payload, sent->getValueType(), ctx.resource.payload->getType()->getPointerAddressSpace());
       if (auto err = retarget(sent, payload))
         return std::move(err);
       if (sent->use_empty())
@@ -1796,7 +1951,7 @@ convert_dxil(
     auto &b = ctx.builder;
     auto i64 = b.getInt64Ty();
     auto address = b.CreateLoad(
-        i64, b.CreateGEP(i64, b.CreateBitCast(ray_value(RayDispatch), i64->getPointerTo(2)),
+        i64, b.CreateGEP(i64, mullion::air::typed::Cast(b, ray_value(RayDispatch), i64, 2),
                          b.getInt32(offsetof(SM50_RAY_DISPATCH, atomic_locks) / sizeof(uint64_t)))
     );
     return b.CreateIntToPtr(address, b.getInt32Ty()->getPointerTo(1));
@@ -1806,7 +1961,7 @@ convert_dxil(
   // a trace into the kernel (mullion_command.metal, kRayFCIndex_DirectCalls)
   auto ray_call = [&](uint32_t slot, Value *first, Value *second) {
     auto &b = ctx.builder;
-    auto i8p = b.getInt8PtrTy();
+    auto i8p = b.getPtrTy();
     auto ty = FunctionType::get(b.getVoidTy(), {ray->getType(), i8p, i8p}, false);
     auto untyped = [&](Value *v) -> Value * { return v ? b.CreateBitCast(v, i8p) : ConstantPointerNull::get(i8p); };
     const char *runtime = slot == SM50_RAY_FUNCTION_TRACE        ? "mullion_ray_trace"
@@ -1830,7 +1985,7 @@ convert_dxil(
   // an any hit shader ends with its verdict where it calls IgnoreHit or AcceptHitAndEndSearch
   auto ray_verdict = [&](CallInst *call, SM50_RAY_VERDICT verdict) {
     ctx.builder.CreateStore(ctx.builder.getInt32(verdict), ray_field(RayVerdict));
-    if (auto end = dyn_cast<UnreachableInst>(call->getParent()->getTerminator())) {
+    if (auto end = dyn_cast<UnreachableInst>(call->getParent()->getTerminatorOrNull())) {
       BranchInst::Create(epilogue, end);
       end->eraseFromParent();
     }
@@ -2054,7 +2209,7 @@ convert_dxil(
     auto head = at->getParent();
     auto rest = SplitBlock(head, at);
     auto loop = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, rest);
-    head->getTerminator()->setSuccessor(0, loop);
+    head->getTerminatorOrNull()->setSuccessor(0, loop);
     ir.SetInsertPoint(loop);
     auto i = ir.CreatePHI(ir.getInt32Ty(), 2);
     i->addIncoming(ir.getInt32(0), head);
@@ -2089,11 +2244,16 @@ convert_dxil(
       v = ir.CreateInsertElement(v, arg(call, first + i), i);
     return v;
   };
-  // `n` immediate offsets from `first`; missing ones are 0
+  // `n` immediate offsets from `first`; missing ones are 0. false for a computed one (SM 6.7's programmable offsets)
   auto offsets = [&](CallInst *call, unsigned first, unsigned n, int32_t out[3]) {
-    for (unsigned i = 0; i < 3; i++)
-      out[i] =
-          i < n && defined(arg(call, first + i)) ? (int32_t)cast<ConstantInt>(arg(call, first + i))->getSExtValue() : 0;
+    for (unsigned i = 0; i < 3; i++) {
+      auto v = i < n && defined(arg(call, first + i)) ? arg(call, first + i) : nullptr;
+      auto c = dyn_cast_or_null<ConstantInt>(v);
+      if (v && !c)
+        return false;
+      out[i] = c ? (int32_t)c->getSExtValue() : 0;
+    }
+    return true;
   };
   // the texel address operands from `first` (coordinates, then the array slice), with `w` last
   auto texel_coord = [&](CallInst *call, unsigned first, Value *w) {
@@ -2156,7 +2316,7 @@ convert_dxil(
     case CoverageOutput:
       return ctx.resource.coverage_mask_reg;
     }
-    auto ty = file.ptr_int4->getType()->getNonOpaquePointerElementType();
+    auto ty = mullion::air::typed::PointeeIR(file.ptr_int4);
     SmallVector<Value *, 4> index = {ir.getInt32(0)};
     if (ty->getArrayElementType()->isArrayTy())
       index.push_back(point);
@@ -2231,7 +2391,7 @@ convert_dxil(
     if (!b.StructureStride && !inside)
       index = ir.CreateAnd(index, ir.getInt64(UINT32_MAX / (unit->getPrimitiveSizeInBits() / 8)));
     auto space = b.Pointer->getType()->getPointerAddressSpace();
-    auto ptr = ir.CreateGEP(unit, ir.CreatePointerCast(b.Pointer, unit->getPointerTo(space)), {index});
+    auto ptr = ir.CreateGEP(unit, mullion::air::typed::Cast(ir, b.Pointer, unit, space), {index});
     if (!b.Bounds() || inside)
       return ptr;
     auto units = ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(unit->getPrimitiveSizeInBits() / 8));
@@ -2291,7 +2451,7 @@ convert_dxil(
                  )
                : id;
   };
-  auto interpolant = [&](CallInst *call) -> llvm::Optional<InterpolantHandle> {
+  auto interpolant = [&](CallInst *call) -> std::optional<InterpolantHandle> {
     auto &e = entry.input[constant(arg(call, 1))];
     if (!isa<ConstantInt>(arg(call, 2)))
       return {};
@@ -2329,7 +2489,7 @@ convert_dxil(
   // "The bits corresponding to inactive or helper lanes will be zero" (DXC Wave Intrinsics); not every GPU's ballot
   // leaves helpers out
   auto ballot = [&](Value *condition) {
-    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER)
+    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves)
       condition = ir.CreateAnd(condition, ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {})));
     return lanes_where(condition);
   };
@@ -2440,7 +2600,7 @@ convert_dxil(
     auto head = ir.GetInsertBlock();
     auto exit = SplitBlock(head, &*ir.GetInsertPoint());
     auto loop = llvm::BasicBlock::Create(ctx.llvm, "wave_lanes", ctx.function, exit);
-    head->getTerminator()->setSuccessor(0, loop);
+    head->getTerminatorOrNull()->setSuccessor(0, loop);
     ir.SetInsertPoint(loop);
     auto remaining = ir.CreatePHI(ir.getInt64Ty(), 2), result = ir.CreatePHI(identity->getType(), 2);
     remaining->addIncoming(mask, head);
@@ -2472,17 +2632,14 @@ convert_dxil(
     auto i64 = ir.getInt64Ty();
     Value *key = ir.CreateLShr(ir.CreatePtrToInt(ptr, i64), 3);
     if (ptr->getType()->getPointerAddressSpace() != (unsigned)air::AddressSpace::threadgroup) {
-      // by its halves, whose loads and stores are atomic and so never stale (CreateDeviceCoherentLoad): a stale read
-      // under the lock would lose another thread's step
+      // Read and write each half atomically: a stale read under the lock would lose another thread's step.
       auto i32 = ir.getInt32Ty();
       auto half = [=, &ir](unsigned i) {
-        return ir.CreateConstGEP1_32(i32, ir.CreateBitCast(ptr, i32->getPointerTo(ptr->getType()->getPointerAddressSpace())), i);
+        return ir.CreateConstGEP1_32(i32, mullion::air::typed::Cast(ir, ptr, i32, ptr->getType()->getPointerAddressSpace()), i);
       };
-      // without 64-bit atomics (Apple7), the GPU's compiler fails on a word built from two atomic loads, and reads
-      // each half with an atomic OR of 0 instead
+      // Apple7/8 compilers fail on a 64-bit word built from two atomic loads. Native min/max64 support
+      // does not avoid this failure; read each half with an atomic OR of 0 in the emulated path.
       auto read_half = [=, &ir, &air](unsigned i) -> Value * {
-        if (air.HasAtomicMinMax64())
-          return air.CreateDeviceCoherentLoad(i32, half(i));
         return air.CreateAtomicRMW(AtomicRMWInst::Or, half(i), ir.getInt32(0));
       };
       return {key, llvm::air::MemFlags::Device,
@@ -2511,7 +2668,7 @@ convert_dxil(
     auto i32 = ir.getInt32Ty();
     if (op == AtomicRMWInst::Sub)
       v = ir.CreateNeg(v);
-    auto low = ir.CreateBitCast(ptr, i32->getPointerTo(ptr->getType()->getPointerAddressSpace()));
+    auto low = mullion::air::typed::Cast(ir, ptr, i32, ptr->getType()->getPointerAddressSpace());
     auto high = ir.CreateConstGEP1_32(i32, low, 1);
     auto lo = ir.CreateTrunc(v, i32), hi = ir.CreateTrunc(ir.CreateLShr(v, 32), i32);
     auto kind = *split_kind(op);
@@ -2549,7 +2706,7 @@ convert_dxil(
          spin_retry = block("atomic64_spin_retry"), spin_held = block("atomic64_spin_held"),
          spin_given_up = block("atomic64_spin_given_up"), round_end = block("atomic64_round_end");
     // a pixel shader's helper lanes take no part: their atomics do nothing, so one would spin on a lock forever
-    ir.SetInsertPoint(head->getTerminator());
+    ir.SetInsertPoint(head->getTerminatorOrNull());
     Value *lane = ctx.shader_type == D3D10_SB_PIXEL_SHADER
                       ? ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {}))
                       : (Value *)ir.getTrue();
@@ -2559,7 +2716,7 @@ convert_dxil(
     auto mask = ir.CreateLoad(ir.getInt32Ty(), locks);
     auto index = ir.CreateAdd(ir.CreateAnd(hash, mask), ir.getInt32(1));
     auto lock = ir.CreateGEP(ir.getInt32Ty(), locks, {index});
-    head->getTerminator()->setSuccessor(0, loop);
+    head->getTerminatorOrNull()->setSuccessor(0, loop);
     // a lock word counts its holders: even is free, odd is held, and each release makes it the next even number.
     // the wait is bounded, well inside the GPU's watchdog, so a lock whose holder never runs again cannot hang the GPU:
     // a lane gives up once the word has not changed for kSpins tries, and raises the table's flag, which removes the
@@ -2732,16 +2889,20 @@ convert_dxil(
     Value *ret = nullptr;
     auto a = [&](unsigned i) { return arg(call, i); };
     // Metal's SIMD-group functions take every active lane, a helper's too: where D3D leaves helpers out, they skip
-    // the operation, and get zero for its undefined result. WaveReadLaneFirst they take part in (below)
+    // the operation, and get zero for its undefined result. WaveReadLaneFirst they take part in (below); ballot-based
+    // ops already mask helpers out inside ballot()
     llvm::BasicBlock *skipped = nullptr;
-    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves &&
+    auto uses_ballot = op == WaveIsFirstLane || op == WaveAnyTrue || op == WaveAllTrue || op == WaveActiveAllEqual ||
+                       op == WaveActiveBallot || op == WaveAllBitCount || op == WavePrefixBitCount ||
+                       op == WaveMultiPrefixBitCount;
+    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && !uses_ballot &&
         ((op >= WaveIsFirstLane && op <= WavePrefixOp && op != WaveGetLaneIndex && op != WaveGetLaneCount &&
           op != WaveReadLaneFirst) ||
-         op == WaveAllBitCount || op == WavePrefixBitCount || (op >= WaveMatch && op <= WaveMultiPrefixBitCount))) {
+         (op >= WaveMatch && op <= WaveMultiPrefixBitCount))) {
       skipped = ir.GetInsertBlock();
       auto join = SplitBlock(skipped, call);
       auto lanes = llvm::BasicBlock::Create(ctx.llvm, "wave_op", ctx.function, join);
-      skipped->getTerminator()->eraseFromParent();
+      skipped->getTerminatorOrNull()->eraseFromParent();
       ir.SetInsertPoint(skipped);
       ir.CreateCondBr(simd("simd_is_helper_thread", ir.getInt1Ty(), {}), join, lanes);
       ir.SetInsertPoint(lanes);
@@ -2876,7 +3037,7 @@ convert_dxil(
       auto ctz = ctx.module.getOrInsertFunction(
           "air.ctz.i64", FunctionType::get(ir.getInt64Ty(), {ir.getInt64Ty(), ir.getInt1Ty()}, false)
       );
-      auto first = ctx.shader_type == D3D10_SB_PIXEL_SHADER
+      auto first = ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves
                        ? move("simd_shuffle", a(1), {i16(ir.CreateCall(ctz, {ballot(ir.getTrue()), ir.getFalse()}))})
                        : move("simd_broadcast_first", a(1), {});
       auto equal = a(1)->getType()->isFPOrFPVectorTy() ? ir.CreateFCmpOEQ(a(1), first) : ir.CreateICmpEQ(a(1), first);
@@ -3019,10 +3180,13 @@ convert_dxil(
     }
     case WaveAllBitCount:
     case WavePrefixBitCount: {
-      auto one = ir.CreateZExt(a(1), ir.getInt32Ty());
-      ret = simd(
-          op == WaveAllBitCount ? "simd_sum" : "simd_prefix_exclusive_sum", ir.getInt32Ty(), {one}, ir.getInt32Ty()
-      );
+      auto set = ballot(a(1));
+      if (op == WavePrefixBitCount) {
+        auto before =
+            ir.CreateSub(ir.CreateShl(ir.getInt64(1), ir.CreateZExt(lane_index(), ir.getInt64Ty())), ir.getInt64(1));
+        set = ir.CreateAnd(set, before);
+      }
+      ret = ir.CreateTrunc(air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, set), ir.getInt32Ty());
       break;
     }
     case StoreOutput: {
@@ -3067,10 +3231,17 @@ convert_dxil(
       // the payload is the stage's, in its own address space: a mesh shader reads it in place, an amplification
       // shader copies its own there and sets how many mesh threadgroups follow
       auto local = op == DispatchMesh ? a(4) : call;
-      auto type = local->getType()->getNonOpaquePointerElementType();
-      auto payload = ir.CreateBitCast(
-          ctx.resource.payload, type->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
-      );
+      // DXC names the payload's struct in the operation's overload (dx.op.dispatchMesh.struct.Payload); with opaque
+      // pointers a payload that is a constant (an empty one) has no uses to tell it by
+      Type *type = nullptr;
+      if (auto callee = call->getCalledFunction()) {
+        auto name = callee->getName();
+        if (auto at = name.find(".struct."); at != StringRef::npos)
+          type = StructType::getTypeByName(call->getContext(), name.substr(at + 1));
+      }
+      if (!type)
+        type = dxil_pointee(local);
+      auto payload = mullion::air::typed::Cast(ir, ctx.resource.payload, type, ctx.resource.payload->getType()->getPointerAddressSpace());
       if (op == GetMeshPayload) {
         if (auto err = retarget(call, payload))
           return std::move(err);
@@ -3215,15 +3386,15 @@ convert_dxil(
       auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
       auto space = buffer.Pointer->getType()->getPointerAddressSpace();
       Value *pointer = ir.CreateGEP(
-          ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)), offset
+          ir.getInt8Ty(), mullion::air::typed::Cast(ir, buffer.Pointer, ir.getInt8Ty(), space), offset
       );
       if (buffer.Metadata) {
-        auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedSize()));
-        auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), ir.getInt8Ty()->getPointerTo(space));
+        auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedValue()));
+        auto zero = mullion::air::typed::Cast(ir, dxbc.ZeroRow(), ir.getInt8Ty(), space);
         pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, zero);
       }
       ret = ir.CreateAlignedLoad(
-          ty, ir.CreatePointerCast(pointer, ty->getPointerTo(space)),
+          ty, mullion::air::typed::Cast(ir, pointer, ty, space),
           std::min(Align(constant(a(3))), getKnownAlignment(buffer.Pointer, ctx.module.getDataLayout()))
       );
       break;
@@ -3259,7 +3430,8 @@ convert_dxil(
       auto &smp = handles[a(2)];
       auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, smp, 3);
       int32_t offset[3];
-      offsets(call, 7, 3, offset);
+      if (!offsets(call, 7, 3, offset))
+        return make_error<UnsupportedFeature>("DXIL programmable texel offsets are not lowered yet");
       auto handle = tex.texture->Handle;
       // SampleCmp with the level SampleLevel takes (SM 6.7), or the bias or gradients SampleBias and SampleGrad take
       // (SM 6.8): each comparison's operands are its plain sample's after the reference
@@ -3403,7 +3575,8 @@ convert_dxil(
       if (element_bits(ty) > 32)
         return make_error<UnsupportedFeature>("DXIL 64-bit texture loads are not lowered yet");
       int32_t offset[3];
-      offsets(call, 6, 3, offset);
+      if (!offsets(call, 6, 3, offset))
+        return make_error<UnsupportedFeature>("DXIL programmable texel offsets are not lowered yet");
       bool ms = llvm::air::AIRBuilder::getTextureInfo(h.texture->Logical).is_ms;
       auto [value, residency] = texel_read(
           h, texel_coord(call, 3, !ms && defined(a(2)) ? a(2) : ir.getInt32(0)), offset, ms ? a(2) : nullptr, call
@@ -3452,7 +3625,79 @@ convert_dxil(
       if (feedback)
         mask |= op == RawBufferLoad ? constant(a(4)) : (mask & kMaskAll ? 0 : kMaskAll);
       Value *residency = ir.getInt32(0);
+      auto space = b.Pointer->getType()->getPointerAddressSpace();
+      uint32_t unit_bytes = unit->getBitWidth() / 8, stride = b.StructureStride;
+      auto read = mask & kMaskAll;
+      uint32_t unit_mask = 0;
+      for (unsigned i = 0; i < 4; i++)
+        if (read & (1u << i))
+          unit_mask |= llvm::maskTrailingOnes<uint32_t>(parts) << (i * parts);
+      unsigned first_unit = unit_mask ? std::countr_zero(unit_mask) : 0;
+      unsigned last_unit = unit_mask ? llvm::Log2_32(unit_mask) : 0;
+      unsigned span_units = unit_mask ? (last_unit - first_unit + 1) : 0;
+      bool contiguous_vec = !b.GlobalCoherent && !feedback && space != 3 && span_units >= 2 &&
+                            unit_mask == (llvm::maskTrailingOnes<uint32_t>(span_units) << first_unit);
+      auto emit_vec_load = [&](Value *base) {
+        Value *loaded_units[8] = {};
+        for (unsigned off = 0; off < span_units;) {
+          unsigned chunk = std::min(span_units - off, 4u);
+          auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
+          if (chunk == 1) {
+            loaded_units[off] = ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes));
+          } else {
+            auto vty = FixedVectorType::get(unit, chunk);
+            auto vec = ir.CreateAlignedLoad(vty, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
+            for (unsigned c = 0; c < chunk; c++)
+              loaded_units[off + c] = ir.CreateExtractElement(vec, c);
+          }
+          off += chunk;
+        }
+        Value *v = UndefValue::get(FixedVectorType::get(element, 4));
+        for (unsigned i = 0; i < 4; i++) {
+          if (!(read & (1u << i)))
+            continue;
+          unsigned u0 = i * parts - first_unit;
+          Value *val = nullptr;
+          if (parts == 1) {
+            val = loaded_units[u0];
+          } else {
+            val = ir.CreateOr(
+                ir.CreateZExt(loaded_units[u0], element),
+                ir.CreateShl(ir.CreateZExt(loaded_units[u0 + 1], element), unit->getBitWidth())
+            );
+          }
+          v = ir.CreateInsertElement(v, val, i);
+        }
+        return v;
+      };
+      auto emit_vec_store = [&](Value *base) {
+        Value *store_units[8] = {};
+        for (unsigned i = 0; i < 4; i++) {
+          if (!(read & (1u << i)))
+            continue;
+          auto x = ir.CreateBitCast(a(4 + i), element);
+          unsigned u0 = i * parts - first_unit;
+          for (unsigned part = 0; part < parts; part++)
+            store_units[u0 + part] = ir.CreateTrunc(ir.CreateLShr(x, part * unit->getBitWidth()), unit);
+        }
+        for (unsigned off = 0; off < span_units;) {
+          unsigned chunk = std::min(span_units - off, 4u);
+          auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
+          if (chunk == 1) {
+            ir.CreateAlignedStore(store_units[off], ptr, Align(unit_bytes));
+          } else {
+            auto vty = FixedVectorType::get(unit, chunk);
+            Value *vec = UndefValue::get(vty);
+            for (unsigned c = 0; c < chunk; c++)
+              vec = ir.CreateInsertElement(vec, store_units[off + c], c);
+            ir.CreateAlignedStore(vec, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
+          }
+          off += chunk;
+        }
+      };
       auto units = [&](Value *base, bool inside) {
+        if (!store && (inside || !b.Bounds()) && contiguous_vec)
+          return emit_vec_load(base);
         Value *v = UndefValue::get(FixedVectorType::get(element, 4));
         for (unsigned i = 0; i < 4; i++) {
           if (!(mask & (1u << i)))
@@ -3480,20 +3725,91 @@ convert_dxil(
         }
         return v;
       };
-      auto read = mask & kMaskAll, last = llvm::Log2_32(read) * parts + parts - 1;
-      // a structured load that a constant offset keeps inside its element is inside a bounded view where its element is
-      // (an offset past the element is undefined, D3D11.3 22.4.12): one compare of the element index for every unit,
+      auto last = llvm::Log2_32(read) * parts + parts - 1;
+      // a structured access that a constant offset keeps inside its element is inside a bounded view where its element
+      // is (an offset past the element is undefined, D3D11.3 22.4.12): one compare of the element index for every unit,
       // and the address in 32 bits, which an element below the count of a view of 32-bit length keeps from wrapping.
       // a view without bounds may pass 4 GB and keeps the 64-bit address
       auto inner = dyn_cast<ConstantInt>(a(3));
-      uint32_t unit_bytes = unit->getBitWidth() / 8, stride = b.StructureStride;
-      if (!store && !feedback && read && stride && inner && b.Bounds() &&
+      if (!feedback && read && stride && inner && b.Bounds() &&
           inner->getZExtValue() + (last + 1) * unit_bytes <= stride) {
         auto at = ir.CreateUDiv(ir.CreateAdd(ir.CreateMul(a(2), ir.getInt32(stride)), inner), ir.getInt32(unit_bytes));
         auto within =
             ir.CreateICmpULT(a(2), ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(stride)));
-        auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true);
-        ret = to_struct(ty, ir.CreateSelect(within, v, Constant::getNullValue(v->getType())), residency);
+        if (!store) {
+          auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true);
+          ret = to_struct(ty, ir.CreateSelect(within, v, Constant::getNullValue(v->getType())), residency);
+          break;
+        }
+        if (contiguous_vec) {
+          auto head = ir.GetInsertBlock();
+          auto join = SplitBlock(head, call);
+          auto body = llvm::BasicBlock::Create(ctx.llvm, "store_vec", ctx.function, join);
+          head->getTerminator()->eraseFromParent();
+          ir.SetInsertPoint(head);
+          ir.CreateCondBr(within, body, join);
+          ir.SetInsertPoint(body);
+          emit_vec_store(ir.CreateZExt(at, ir.getInt64Ty()));
+          ir.CreateBr(join);
+          ir.SetInsertPoint(call);
+          break;
+        }
+      }
+      if (store && contiguous_vec) {
+        if (!b.Bounds()) {
+          emit_vec_store(base);
+          break;
+        }
+        if (!stride) {
+          // fast-path: single vector store when all units are in bounds, scalar partial-OOB fallback at buffer end
+          auto raw_base = ir.CreateAnd(base, ir.getInt64(UINT32_MAX / unit_bytes));
+          auto total_units = ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(unit_bytes));
+          auto all_in = ir.CreateICmpULE(
+              ir.CreateAdd(raw_base, ir.getInt64(first_unit + span_units)), ir.CreateZExt(total_units, ir.getInt64Ty())
+          );
+          auto head = ir.GetInsertBlock();
+          auto join = SplitBlock(head, call);
+          auto fast = llvm::BasicBlock::Create(ctx.llvm, "store_vec", ctx.function, join);
+          auto slow = llvm::BasicBlock::Create(ctx.llvm, "store_oob", ctx.function, join);
+          head->getTerminator()->eraseFromParent();
+          ir.SetInsertPoint(head);
+          ir.CreateCondBr(all_in, fast, slow);
+          ir.SetInsertPoint(fast);
+          emit_vec_store(raw_base);
+          ir.CreateBr(join);
+          ir.SetInsertPoint(slow);
+          units(base, false);
+          ir.CreateBr(join);
+          ir.SetInsertPoint(call);
+          break;
+        }
+      }
+      if (!store && b.Bounds() && !stride && contiguous_vec) {
+        auto raw_base = ir.CreateAnd(base, ir.getInt64(UINT32_MAX / unit_bytes));
+        auto total_units = ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(unit_bytes));
+        auto all_in = ir.CreateICmpULE(
+            ir.CreateAdd(raw_base, ir.getInt64(first_unit + span_units)), ir.CreateZExt(total_units, ir.getInt64Ty())
+        );
+        auto head = ir.GetInsertBlock();
+        auto join = SplitBlock(head, call);
+        auto fast = llvm::BasicBlock::Create(ctx.llvm, "load_vec", ctx.function, join);
+        auto slow = llvm::BasicBlock::Create(ctx.llvm, "load_oob", ctx.function, join);
+        head->getTerminator()->eraseFromParent();
+        ir.SetInsertPoint(head);
+        ir.CreateCondBr(all_in, fast, slow);
+        ir.SetInsertPoint(fast);
+        auto fast_v = emit_vec_load(raw_base);
+        auto fast_end = ir.GetInsertBlock();
+        ir.CreateBr(join);
+        ir.SetInsertPoint(slow);
+        auto slow_v = units(base, false);
+        auto slow_end = ir.GetInsertBlock();
+        ir.CreateBr(join);
+        ir.SetInsertPoint(call);
+        auto phi = ir.CreatePHI(fast_v->getType(), 2);
+        phi->addIncoming(fast_v, fast_end);
+        phi->addIncoming(slow_v, slow_end);
+        ret = to_struct(ty, phi, residency);
         break;
       }
       // one bound for a load of several units where its last unit is inside
@@ -3729,7 +4045,7 @@ convert_dxil(
         if (!merge) {
           // a write of no bits is left out
           auto one = block("feedback_write");
-          head->getTerminator()->eraseFromParent();
+          head->getTerminatorOrNull()->eraseFromParent();
           ir.SetInsertPoint(head);
           ir.CreateCondBr(wanted, one, rest);
           ir.SetInsertPoint(one);
@@ -3741,7 +4057,7 @@ convert_dxil(
         // loop is the SIMD group's: each turn writes at least one lane's texel
         auto loop = block("feedback_merge"), turn = block("feedback_turn"), lead = block("feedback_lead"),
              next = block("feedback_next");
-        head->getTerminator()->setSuccessor(0, loop);
+        head->getTerminatorOrNull()->setSuccessor(0, loop);
         ir.SetInsertPoint(loop);
         auto pending = ir.CreatePHI(ir.getInt1Ty(), 2);
         pending->addIncoming(first, head);
@@ -3988,12 +4304,30 @@ convert_dxil(
       break;
     }
     case BufferUpdateCounter: {
-      // IncrementCounter returns the value before, DecrementCounter the value after
+      // IncrementCounter returns the value before, DecrementCounter the value after.
+      // Guard against null counter pointers (e.g. UAV created without a counter resource): return 0 without faulting.
       auto &h = handles[a(1)];
+      if (!h.counter) {
+        ret = ir.getInt32(0);
+        break;
+      }
       bool increment = cast<ConstantInt>(a(2))->getSExtValue() > 0;
-      auto old =
-          air.CreateAtomicRMW(increment ? AtomicRMWInst::Add : AtomicRMWInst::Sub, h.counter->Pointer, ir.getInt32(1));
-      ret = increment ? old : ir.CreateSub(old, ir.getInt32(1));
+      auto *ptr = h.counter->Pointer;
+      auto *orig_bb = ir.GetInsertBlock();
+      auto *merge_bb = SplitBlock(orig_bb, call);
+      auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
+      orig_bb->getTerminator()->eraseFromParent();
+      ir.SetInsertPoint(orig_bb);
+      ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
+      ir.SetInsertPoint(then_bb);
+      auto *old =
+          air.CreateAtomicRMW(increment ? AtomicRMWInst::Add : AtomicRMWInst::Sub, ptr, ir.getInt32(1));
+      auto *updated = increment ? old : ir.CreateSub(old, ir.getInt32(1));
+      ir.CreateBr(merge_bb);
+      auto *phi = PHINode::Create(ir.getInt32Ty(), 2, "", &merge_bb->front());
+      phi->addIncoming(ir.getInt32(0), orig_bb);
+      phi->addIncoming(updated, then_bb);
+      ret = phi;
       break;
     }
     case ThreadId:
@@ -4148,7 +4482,8 @@ convert_dxil(
       ret = dxbc.Fraction(a(1));
       break;
     case Sqrt:
-      ret = fp_unary(llvm::air::AIRBuilder::sqrt, a(1));
+      // exact where precise, as the DXBC front end's (Converter::operator()(const InstFloatUnaryOp &))
+      ret = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, a(1), !(precise || call->getMetadata("dx.precise")));
       break;
     case Rsqrt:
       ret = fp_unary(llvm::air::AIRBuilder::rsqrt, a(1));
@@ -4272,8 +4607,9 @@ convert_dxil(
       break;
     }
     case Dot2AddHalf: {
+      // Complete the dot product before accumulating into acc (SM 6.4 dot2add: acc + (a.x * b.x + a.y * b.y)).
       auto f = [&](unsigned i) { return ir.CreateFPExt(a(i), ir.getFloatTy()); };
-      ret = air.CreateFMA(f(3), f(5), air.CreateFMA(f(2), f(4), a(1)));
+      ret = ir.CreateFAdd(a(1), air.CreateFMA(f(3), f(5), ir.CreateFMul(f(2), f(4))));
       break;
     }
     case Dot4AddI8Packed:
@@ -4290,13 +4626,11 @@ convert_dxil(
       // two bytes fits 16 bits
       ret = a(1);
       for (unsigned shift : {0u, 8u}) {
-        auto x = halves(a(2), shift), y = halves(a(3), shift);
+        auto prod = ir.CreateMul(halves(a(2), shift), halves(a(3), shift), "", !is_signed, true);
         for (unsigned i = 0; i < 2; i++) {
-          auto wide = [&](Value *h) {
-            auto e = ir.CreateExtractElement(h, i);
-            return is_signed ? ir.CreateSExt(e, ir.getInt32Ty()) : ir.CreateZExt(e, ir.getInt32Ty());
-          };
-          ret = ir.CreateAdd(ret, ir.CreateMul(wide(x), wide(y), "", !is_signed, true));
+          auto e = ir.CreateExtractElement(prod, i);
+          auto w = is_signed ? ir.CreateSExt(e, ir.getInt32Ty()) : ir.CreateZExt(e, ir.getInt32Ty());
+          ret = ir.CreateAdd(ret, w);
         }
       }
       break;
@@ -4306,7 +4640,7 @@ convert_dxil(
       auto mode = constant(a(1));
       auto vty = a(2)->getType();
       auto clamp = [&](Value *v, int64_t low, int64_t high) {
-        auto lo = ConstantInt::get(vty, low), hi = ConstantInt::get(vty, high);
+        auto lo = ConstantInt::getSigned(vty, low), hi = ConstantInt::getSigned(vty, high);
         return ir.CreateSelect(ir.CreateICmpSLT(v, lo), lo, ir.CreateSelect(ir.CreateICmpSGT(v, hi), hi, v));
       };
       Value *packed = ir.getInt32(0);
@@ -4466,11 +4800,11 @@ convert_dxil(
       ray_verdict(call, SM50_RAY_VERDICT_END_SEARCH);
       break;
     case ReportHit: {
-      auto attributes = cast<PointerType>(a(3)->getType())->getNonOpaquePointerElementType();
+      auto attributes = dxil_pointee(a(3));
       ir.CreateStore(a(1), ray_field(RayReportedT));
       ir.CreateStore(a(2), ray_field(RayReportedKind));
       ir.CreateStore(
-          ir.getInt32(ctx.module.getDataLayout().getTypeStoreSize(attributes).getFixedSize()),
+          ir.getInt32(ctx.module.getDataLayout().getTypeStoreSize(attributes).getFixedValue()),
           ray_field(RayReportedSize)
       );
       ray_call(SM50_RAY_FUNCTION_REPORT_HIT, a(3), nullptr);
@@ -4530,7 +4864,7 @@ convert_dxil(
       auto header = ir.CreateIntToPtr(
           ir.CreateSelect(ir.CreateICmpEQ(address, ir.getInt64(0)), nothing, address), i64->getPointerTo(1)
       );
-      auto structure = ir.CreateLoad(structure_ty, ir.CreateBitCast(header, structure_ty->getPointerTo(1)));
+      auto structure = ir.CreateLoad(structure_ty, mullion::air::typed::Cast(ir, header, structure_ty, 1));
       ir.CreateStore(ir.CreateLoad(i64, ir.CreateConstGEP1_32(i64, header, 1)), ray_query(a(1), &RayQuery::instances));
       auto flags = ir.CreateOr(a(3), ray_query(a(1), &RayQuery::constant_flags));
       ir.CreateStore(flags, ray_query(a(1), &RayQuery::flags));
@@ -4872,7 +5206,7 @@ convert_dxil(
   for (auto &[value, _] : handles)
     cast<llvm::Instruction>(value)->eraseFromParent();
   for (auto &F : make_early_inc_range(ctx.module))
-    if (F.getName().startswith("dx.op.") && F.use_empty())
+    if (F.getName().starts_with("dx.op.") && F.use_empty())
       F.eraseFromParent();
   // the caller continues in the entry block
   ir.SetInsertPoint(&entry_bb);
@@ -5083,18 +5417,13 @@ convert_dxil_mesh_stage(
       cm.slice = x;
       group = builder.CreateLoad(
           FixedVectorType::get(builder.getInt32Ty(), 3),
-          builder.CreateBitCast(
-              function->getArg(payload_idx),
-              FixedVectorType::get(builder.getInt32Ty(), 3)->getPointerTo(
-                  function->getArg(payload_idx)->getType()->getPointerAddressSpace()
-              )
-          )
+          mullion::air::typed::Cast(builder, function->getArg(payload_idx), FixedVectorType::get(builder.getInt32Ty(), 3), function->getArg(payload_idx)->getType()->getPointerAddressSpace())
       );
     }
   }
   if (origin) {
     auto i32 = builder.getInt32Ty();
-    auto words = builder.CreateBitCast(function->getArg(raster_scale), i32->getPointerTo((unsigned)air::AddressSpace::constant));
+    auto words = mullion::air::typed::Cast(builder, function->getArg(raster_scale), i32, (unsigned)air::AddressSpace::constant);
     for (unsigned i = 0; i < 3; i++) {
       auto first = builder.CreateLoad(i32, builder.CreateConstGEP1_32(i32, words, SM50_RASTER_SCALE_MESH_ORIGIN + i));
       group = builder.CreateInsertElement(group, builder.CreateAdd(builder.CreateExtractElement(group, i), first), i);
@@ -5199,7 +5528,7 @@ convert_dxil_ray_shader(
   io_binding_map resource_map;
   air::AirType types(context);
   auto context_ty = ray_context_type(context);
-  auto i8p = llvm::Type::getInt8PtrTy(context);
+  auto i8p = llvm::PointerType::get(context, 0);
   auto function = llvm::Function::Create(
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {context_ty->getPointerTo(), i8p, i8p}, false),
       llvm::GlobalValue::ExternalLinkage, name, module
@@ -5296,7 +5625,7 @@ convert_ray_dispatcher(
     return llvm::make_error<UnsupportedFeature>("a ray tracing pipeline has no such dispatcher");
   setup_metal_version(module, metal_version);
   auto context_ty = ray_context_type(context);
-  llvm::Type *i8p = llvm::Type::getInt8PtrTy(context), *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i8p = llvm::PointerType::get(context, 0), *i32 = llvm::Type::getInt32Ty(context);
   auto void_ty = llvm::Type::getVoidTy(context);
   auto shader_ty = llvm::FunctionType::get(void_ty, {context_ty->getPointerTo(), i8p, i8p}, false);
   auto function = llvm::Function::Create(
@@ -5337,7 +5666,7 @@ convert_ray_dispatcher(
         "air.get_function_pointer_visible_function_table", llvm::FunctionType::get(i8p, {table_ty, i32}, false)
     );
     auto shaders_table = builder.CreateLoad(table_ty, builder.CreateStructGEP(context_ty, ray_context, RayShaders));
-    auto shader = builder.CreateBitCast(builder.CreateCall(lookup, {shaders_table, slot}), shader_ty->getPointerTo());
+    auto shader = mullion::air::typed::Cast(builder, builder.CreateCall(lookup, {shaders_table, slot}), shader_ty, 0);
     builder.CreateCall(shader_ty, shader, {ray_context, function->getArg(2), function->getArg(3)});
   }
   builder.CreateRetVoid();

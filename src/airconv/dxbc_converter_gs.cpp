@@ -1,4 +1,5 @@
 #include "air_operations.hpp"
+#include "air_typed.hpp"
 #include "air_signature.hpp"
 #include "airconv_error.hpp"
 #include "dxbc_converter.hpp"
@@ -235,6 +236,138 @@ stream_output_input(air::FunctionSignatureBuilder &signature, llvm::LLVMContext 
   });
 }
 
+// the pixels whose squares the polygon `window` touches: the polygon grown by the square (its Minkowski sum), whose
+// corners are the polygon's, each moved to the square's corners between its edges' outward normals. a 256th of a
+// pixel more than half, the uncertainty tier 2 has room for, takes the squares that only touch it; as the corners
+// are snapped to a 256th, so are the hull's. walked with the polygon's area positive, the normals turn through
+// the square's quadrants once, so the polygon's n corners and the square's 4 make n + 4 points, some repeated: a
+// corner repeated, or an edge along an axis, adds a point of its own again. a segment's two ends turn half a
+// turn each, and a point all of it at its first corner
+static std::vector<std::array<pvalue, 2>>
+conservative_hull_points(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, const pvalue (&window)[SM50_CONSERVATIVE_CORNERS][2],
+    pvalue polygon_area, pvalue clockwise
+) {
+  auto f = [&](double v) { return air.getFloat(v); };
+  auto add = [&](pvalue a, pvalue b) { return builder.CreateFAdd(a, b); };
+  auto sub = [&](pvalue a, pvalue b) { return builder.CreateFSub(a, b); };
+  std::vector<std::array<pvalue, 2>> points;
+  const double half = 0.5 + 1.0 / 256;
+  const uint32_t n = SM50_CONSERVATIVE_CORNERS;
+  auto positive = builder.CreateFCmpOGE(polygon_area, f(0));
+  std::array<pvalue, 2> corner[n];
+  for (uint32_t k = 0; k < n; k++)
+    for (uint32_t axis = 0; axis < 2; axis++)
+      corner[k][axis] = builder.CreateSelect(positive, window[k][axis], window[(n - k) % n][axis]);
+  // the square's corners by quadrant of the normals they lie along, turning as the normals do
+  const double square[4][2] = {{half, half}, {-half, half}, {-half, -half}, {half, -half}};
+  // each edge's quadrant; an edge of no length (a repeated corner) takes the one before it with a length, so its
+  // corner adds no turn
+  auto i32 = [&](uint32_t v) { return builder.getInt32(v); };
+  pvalue own[n], none[n], quadrant[n], carried = i32(0);
+  for (uint32_t k = 0; k < n; k++) {
+    auto &a = corner[k], &b = corner[(k + 1) % n];
+    auto dx = sub(b[0], a[0]), dy = sub(b[1], a[1]);
+    // the outward normal (dy, -dx)
+    auto right = builder.CreateFCmpOGE(dy, f(0)), up = builder.CreateFCmpOGE(builder.CreateFNeg(dx), f(0));
+    own[k] = builder.CreateSelect(right, builder.CreateSelect(up, i32(0), i32(3)), builder.CreateSelect(up, i32(1), i32(2)));
+    none[k] = builder.CreateAnd(builder.CreateFCmpOEQ(dx, f(0)), builder.CreateFCmpOEQ(dy, f(0)));
+    carried = builder.CreateSelect(none[k], carried, own[k]);
+  }
+  for (uint32_t k = 0; k < n; k++)
+    carried = quadrant[k] = builder.CreateSelect(none[k], carried, own[k]);
+  // corner k (between edges k - 1 and k) takes the square's corners from its incoming edge's quadrant on: one more
+  // than the quadrants the normal turns there
+  pvalue first[n], start[n + 1], turned = i32(0);
+  start[0] = i32(0);
+  for (uint32_t k = 0; k < n; k++) {
+    first[k] = quadrant[(k + n - 1) % n];
+    auto turns = builder.CreateAnd(builder.CreateSub(quadrant[k], first[k]), i32(3));
+    turned = builder.CreateAdd(turned, turns);
+    start[k + 1] = builder.CreateAdd(start[k], builder.CreateAdd(turns, i32(1)));
+  }
+  // a point (or a polygon of no edges' turn) takes the whole square at its first corner
+  auto whole = builder.CreateICmpEQ(turned, i32(0));
+  for (uint32_t k = 1; k <= n; k++)
+    start[k] = builder.CreateSelect(whole, builder.CreateAdd(start[k], i32(4)), start[k]);
+  for (uint32_t v = 0; v < SM50_CONSERVATIVE_HULL_POINTS; v++) {
+    // the corner whose points v is among, and which of them
+    pvalue at[2] = {corner[0][0], corner[0][1]}, from = first[0], begin = i32(0);
+    for (uint32_t k = 1; k < n; k++) {
+      auto past = builder.CreateICmpUGE(i32(v), start[k]);
+      at[0] = builder.CreateSelect(past, corner[k][0], at[0]), at[1] = builder.CreateSelect(past, corner[k][1], at[1]);
+      from = builder.CreateSelect(past, first[k], from), begin = builder.CreateSelect(past, start[k], begin);
+    }
+    auto q = builder.CreateAnd(builder.CreateAdd(from, builder.CreateSub(i32(v), begin)), i32(3));
+    pvalue offset[2] = {f(square[0][0]), f(square[0][1])};
+    for (uint32_t c = 1; c < 4; c++) {
+      auto is = builder.CreateICmpEQ(q, i32(c));
+      offset[0] = builder.CreateSelect(is, f(square[c][0]), offset[0]);
+      offset[1] = builder.CreateSelect(is, f(square[c][1]), offset[1]);
+    }
+    points.push_back({add(at[0], offset[0]), add(at[1], offset[1])});
+  }
+  // turning as the polygon does, or back where it is degenerate: the other way round from the first point
+  auto turned_points = points;
+  for (uint32_t v = 1; v < SM50_CONSERVATIVE_HULL_POINTS; v++)
+    for (uint32_t axis = 0; axis < 2; axis++)
+      points[v][axis] = builder.CreateSelect(
+          clockwise, turned_points[v][axis], turned_points[SM50_CONSERVATIVE_HULL_POINTS - v][axis]
+      );
+  return points;
+}
+
+// a point of a target-independent rasterizer (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples): its square, a pixel
+// wide around its position snapped to a 256th of a pixel (D3D11.3 3.4.6), as the polygon the pixel shader tests
+// samples against, and the hull of the pixels it touches as Metal's triangles, front facing as a point is. it is culled
+// where its position is outside the view volume, or a NaN. what it interpolates is its own (conservative_weigh)
+ConservativeTriangle
+conservative_square(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue clip, pvalue viewports,
+    pvalue viewport_index
+) {
+  ConservativeTriangle out;
+  out.point = true;
+  auto f = [&](double v) { return air.getFloat(v); };
+  auto at = [&](pvalue v, uint32_t i) { return builder.CreateExtractElement(v, i); };
+  auto add = [&](pvalue a, pvalue b) { return builder.CreateFAdd(a, b); };
+  auto sub = [&](pvalue a, pvalue b) { return builder.CreateFSub(a, b); };
+  auto mul = [&](pvalue a, pvalue b) { return builder.CreateFMul(a, b); };
+  auto div = [&](pvalue a, pvalue b) { return builder.CreateFDiv(a, b); };
+  viewport_index = builder.CreateSelect(
+      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
+  );
+  auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
+  auto state = builder.CreateLoad(
+      types._float4,
+      builder.CreateGEP(types._float4, viewports, {builder.getInt32(offsetof(SM50_CONSERVATIVE_VIEWPORTS, state) / sizeof(float[4]))})
+  );
+  auto clips_depth = builder.CreateFCmpONE(at(state, 0), f(0)), counterclockwise = builder.CreateFCmpONE(at(state, 1), f(0));
+  auto x = at(clip, 0), y = at(clip, 1), z = at(clip, 2), w = at(clip, 3);
+  // inside -w <= x, y <= w with w above 0, and 0 <= z <= w where depth clips; a NaN compares false
+  auto inside = builder.CreateFCmpOGT(w, f(0));
+  for (auto c : {x, y})
+    inside = builder.CreateAnd(inside, builder.CreateAnd(builder.CreateFCmpOLE(c, w), builder.CreateFCmpOGE(c, builder.CreateFNeg(w))));
+  auto depth_in = builder.CreateAnd(builder.CreateFCmpOGE(z, f(0)), builder.CreateFCmpOLE(z, w));
+  inside = builder.CreateAnd(inside, builder.CreateOr(builder.CreateNot(clips_depth), depth_in));
+  out.culled = builder.CreateNot(inside);
+  pvalue center[2] = {add(at(viewport, 0), mul(add(div(x, w), f(1)), mul(at(viewport, 2), f(0.5)))),
+                      add(at(viewport, 1), mul(sub(f(1), div(y, w)), mul(at(viewport, 3), f(0.5))))};
+  for (auto &c : center)
+    c = div(air.CreateFPUnOp(llvm::air::AIRBuilder::rint, mul(c, f(256)), false), f(256));
+  // the square turning clockwise in the window, its area positive; the last corner repeated
+  const double square[SM50_CONSERVATIVE_CORNERS][2] = {{-0.5, -0.5}, {0.5, -0.5}, {0.5, 0.5}, {-0.5, 0.5}, {-0.5, 0.5}};
+  for (uint32_t k = 0; k < SM50_CONSERVATIVE_CORNERS; k++)
+    for (uint32_t axis = 0; axis < 2; axis++)
+      out.window[k][axis] = add(center[axis], f(square[k][axis]));
+  // a front face turns clockwise unless front faces turn counterclockwise (D3D11.3 15.12)
+  out.hull_points =
+      conservative_hull_points(builder, air, out.window, f(1), builder.CreateNot(counterclockwise));
+  out.first_depth = div(z, w), out.viewport = viewport, out.degenerate = builder.getFalse();
+  out.points = 0;
+  return out;
+}
+
 // conservative rasterization of a triangle with corners at `clip`, through the viewport `viewport_index` of
 // `viewports` (SM50_CONSERVATIVE_VIEWPORTS). the rasterizer takes the triangle as clipped, to the depth range when the
 // pipeline clips depth (D3D11.3 15.5) and to before the eye when not: a polygon in the window of at most
@@ -351,75 +484,7 @@ conservative_triangle(
   auto clockwise = builder.CreateSelect(degenerate, counterclockwise, builder.CreateFCmpOGT(polygon_area, f(0)));
   std::vector<std::array<pvalue, 2>> points;
   if (hull) {
-    // the pixels whose squares the polygon touches: the polygon grown by the square (its Minkowski sum), whose
-    // corners are the polygon's, each moved to the square's corners between its edges' outward normals. a 256th of a
-    // pixel more than half, the uncertainty tier 2 has room for, takes the squares that only touch it; as the corners
-    // are snapped to a 256th, so are the hull's. walked with the polygon's area positive, the normals turn through
-    // the square's quadrants once, so the polygon's n corners and the square's 4 make n + 4 points, some repeated: a
-    // corner repeated, or an edge along an axis, adds a point of its own again. a segment's two ends turn half a
-    // turn each, and a point all of it at its first corner
-    const double half = 0.5 + 1.0 / 256;
-    const uint32_t n = SM50_CONSERVATIVE_CORNERS;
-    auto positive = builder.CreateFCmpOGE(polygon_area, f(0));
-    std::array<pvalue, 2> corner[n];
-    for (uint32_t k = 0; k < n; k++)
-      for (uint32_t axis = 0; axis < 2; axis++)
-        corner[k][axis] = builder.CreateSelect(positive, out.window[k][axis], out.window[(n - k) % n][axis]);
-    // the square's corners by quadrant of the normals they lie along, turning as the normals do
-    const double square[4][2] = {{half, half}, {-half, half}, {-half, -half}, {half, -half}};
-    // each edge's quadrant; an edge of no length (a repeated corner) takes the one before it with a length, so its
-    // corner adds no turn
-    auto i32 = [&](uint32_t v) { return builder.getInt32(v); };
-    pvalue own[n], none[n], quadrant[n], carried = i32(0);
-    for (uint32_t k = 0; k < n; k++) {
-      auto &a = corner[k], &b = corner[(k + 1) % n];
-      auto dx = sub(b[0], a[0]), dy = sub(b[1], a[1]);
-      // the outward normal (dy, -dx)
-      auto right = builder.CreateFCmpOGE(dy, f(0)), up = builder.CreateFCmpOGE(builder.CreateFNeg(dx), f(0));
-      own[k] = builder.CreateSelect(right, builder.CreateSelect(up, i32(0), i32(3)), builder.CreateSelect(up, i32(1), i32(2)));
-      none[k] = builder.CreateAnd(builder.CreateFCmpOEQ(dx, f(0)), builder.CreateFCmpOEQ(dy, f(0)));
-      carried = builder.CreateSelect(none[k], carried, own[k]);
-    }
-    for (uint32_t k = 0; k < n; k++)
-      carried = quadrant[k] = builder.CreateSelect(none[k], carried, own[k]);
-    // corner k (between edges k - 1 and k) takes the square's corners from its incoming edge's quadrant on: one more
-    // than the quadrants the normal turns there
-    pvalue first[n], start[n + 1], turned = i32(0);
-    start[0] = i32(0);
-    for (uint32_t k = 0; k < n; k++) {
-      first[k] = quadrant[(k + n - 1) % n];
-      auto turns = builder.CreateAnd(builder.CreateSub(quadrant[k], first[k]), i32(3));
-      turned = builder.CreateAdd(turned, turns);
-      start[k + 1] = builder.CreateAdd(start[k], builder.CreateAdd(turns, i32(1)));
-    }
-    // a point (or a polygon of no edges' turn) takes the whole square at its first corner
-    auto whole = builder.CreateICmpEQ(turned, i32(0));
-    for (uint32_t k = 1; k <= n; k++)
-      start[k] = builder.CreateSelect(whole, builder.CreateAdd(start[k], i32(4)), start[k]);
-    for (uint32_t v = 0; v < SM50_CONSERVATIVE_HULL_POINTS; v++) {
-      // the corner whose points v is among, and which of them
-      pvalue at[2] = {corner[0][0], corner[0][1]}, from = first[0], begin = i32(0);
-      for (uint32_t k = 1; k < n; k++) {
-        auto past = builder.CreateICmpUGE(i32(v), start[k]);
-        at[0] = builder.CreateSelect(past, corner[k][0], at[0]), at[1] = builder.CreateSelect(past, corner[k][1], at[1]);
-        from = builder.CreateSelect(past, first[k], from), begin = builder.CreateSelect(past, start[k], begin);
-      }
-      auto q = builder.CreateAnd(builder.CreateAdd(from, builder.CreateSub(i32(v), begin)), i32(3));
-      pvalue offset[2] = {f(square[0][0]), f(square[0][1])};
-      for (uint32_t c = 1; c < 4; c++) {
-        auto is = builder.CreateICmpEQ(q, i32(c));
-        offset[0] = builder.CreateSelect(is, f(square[c][0]), offset[0]);
-        offset[1] = builder.CreateSelect(is, f(square[c][1]), offset[1]);
-      }
-      points.push_back({add(at[0], offset[0]), add(at[1], offset[1])});
-    }
-    // turning as the polygon does, or back where it is degenerate: the other way round from the first point
-    auto turned_points = points;
-    for (uint32_t v = 1; v < SM50_CONSERVATIVE_HULL_POINTS; v++)
-      for (uint32_t axis = 0; axis < 2; axis++)
-        points[v][axis] = builder.CreateSelect(
-            clockwise, turned_points[v][axis], turned_points[SM50_CONSERVATIVE_HULL_POINTS - v][axis]
-        );
+    points = conservative_hull_points(builder, air, out.window, polygon_area, clockwise);
   } else {
     // the triangle's edges moved out by the square, where its corners are before the eye
     const double grow = 1 + 1.0 / 64;
@@ -504,6 +569,17 @@ conservative_weigh(
   };
   uint32_t u = out.points++;
   auto [x, y] = ndc(point[0], point[1]);
+  if (out.point) {
+    for (uint32_t j = 0; j < 3; j++)
+      out.over_w[u][j] = out.linear[u][j] = f(j == 0 ? 1.0 : 0.0);
+    out.sum[u] = out.rcp_w[u] = f(1);
+    pvalue position = llvm::UndefValue::get(llvm::FixedVectorType::get(builder.getFloatTy(), 4));
+    position = builder.CreateInsertElement(position, x, uint64_t(0));
+    position = builder.CreateInsertElement(position, y, uint64_t(1));
+    position = builder.CreateInsertElement(position, first_depth, uint64_t(2));
+    out.position[u] = builder.CreateInsertElement(position, f(1), uint64_t(3));
+    return;
+  }
   // in floats the window barycentrics sum to about 1, so what is blended is divided by their sum: a constant
   // input stays exact
   pvalue weight[3], linear[3], rcp_w = f(0), z = f(0), sum = f(0);
@@ -836,7 +912,7 @@ convert_dxbc_geometry_shader(
       return builder.CreateLoad(
           types._int, builder.CreateGEP(
                           tessellation_payload,
-                          builder.CreateBitCast(function->getArg(payload_idx), tessellation_payload->getPointerTo(6)),
+                          mullion::air::typed::Cast(builder, function->getArg(payload_idx), tessellation_payload, 6),
                           {builder.getInt32(0), builder.getInt32(field)}
                       )
       );
@@ -1104,7 +1180,7 @@ convert_dxbc_geometry_shader(
       auto after = llvm::BasicBlock::Create(context, "conservative_after", function);
       if (builder.GetInsertPoint() != head->end()) {
         auto rest = llvm::SplitBlock(head, &*builder.GetInsertPoint());
-        head->getTerminator()->eraseFromParent();
+        head->getTerminatorOrNull()->eraseFromParent();
         builder.SetInsertPoint(after);
         builder.CreateBr(rest);
         builder.SetInsertPoint(head);
@@ -1204,7 +1280,7 @@ convert_dxbc_geometry_shader(
       merge = llvm::BasicBlock::Create(context, "so_merge", block->getParent());
     } else {
       merge = llvm::SplitBlock(block, &*builder.GetInsertPoint());
-      block->getTerminator()->eraseFromParent();
+      block->getTerminatorOrNull()->eraseFromParent();
       builder.SetInsertPoint(block);
     }
     builder.CreateCondBr(cond, then, merge);
@@ -1345,19 +1421,14 @@ convert_dxbc_geometry_shader(
 
   auto input_ptr_int4_type = llvm::ArrayType::get(input_per_vertex_type,  vertex_per_primitive);
   resource_map.input.ptr_int4 = builder.CreateAlloca(input_ptr_int4_type);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4,
-      llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive)->getPointerTo()
-  );
+  resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive), 0);
   resource_map.input_element_count = pVertexStage->max_output_register;
 
   resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
   // as a vertex shader's (convert_dxbc_vertex_shader)
   builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
                       resource_map.output.ptr_int4);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
-  );
+  resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register), 0);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1387,7 +1458,7 @@ convert_dxbc_geometry_shader(
     );
     so_groups = builder.CreateMul(warps, instances);
     so_counts = stream_output_counts(builder, so_groups);
-    auto snapshots = builder.CreateBitCast(so_scratch, types._long->getPointerTo((uint32_t)air::AddressSpace::device));
+    auto snapshots = mullion::air::typed::Cast(builder, so_scratch, types._long, (uint32_t)air::AddressSpace::device);
     for (uint32_t b = 0; b < 4; b++) {
       so_address[b] = field(0, b);
       so_snapshot[b] = so->counting ? nullptr : builder.CreateLoad(types._long, builder.CreateConstInBoundsGEP1_32(types._long, snapshots, b));
@@ -1416,12 +1487,9 @@ convert_dxbc_geometry_shader(
       // its first primitive: those of the object threadgroups before (the object stage summed them) and of this
       // group's invocations before this one
       auto before = builder.CreateLoad(
-          types._long, builder.CreateBitCast(
-                           builder.CreateConstInBoundsGEP1_32(
+          types._long, mullion::air::typed::Cast(builder, builder.CreateConstInBoundsGEP1_32(
                                types._int, payload, payload_stream_output_base(pVertexStage->max_output_register) + 2 * s
-                           ),
-                           types._long->getPointerTo(payload->getType()->getPointerAddressSpace())
-                       )
+                           ), types._long, payload->getType()->getPointerAddressSpace())
       );
       // in one pass every invocation of the group's whole primitives, the first ones, completes the same
       if (so->single_pass) {
@@ -1513,10 +1581,7 @@ convert_dxbc_geometry_shader(
   builder.CreateCondBr(active, active_, epilogue_bb);
   builder.SetInsertPoint(active_);
 
-  auto vertices_ptr = builder.CreateBitCast(
-      builder.CreateConstInBoundsGEP1_32(types._int, function->getArg(payload_idx), 4),
-      types._int4->getPointerTo((uint32_t)air::AddressSpace::object_data)
-  );
+  auto vertices_ptr = mullion::air::typed::Cast(builder, builder.CreateConstInBoundsGEP1_32(types._int, function->getArg(payload_idx), 4), types._int4, (uint32_t)air::AddressSpace::object_data);
 
   auto load_vertex = [&](pvalue vertex_index, uint32_t vid) {
     for (unsigned reg = 0; reg < pVertexStage->max_output_register; reg++) {
@@ -1759,7 +1824,7 @@ convert_dxbc_geometry_shader(
     auto once = llvm::BasicBlock::Create(context, "so_once", function), end = llvm::BasicBlock::Create(context, "so_end", function);
     builder.CreateCondBr(last, once, end);
     builder.SetInsertPoint(once);
-    auto snapshots = builder.CreateBitCast(so_scratch, types._long->getPointerTo((uint32_t)air::AddressSpace::device));
+    auto snapshots = mullion::air::typed::Cast(builder, so_scratch, types._long, (uint32_t)air::AddressSpace::device);
     for (uint32_t b = 0; b < 4; b++) {
       uint32_t stream = 4;
       for (uint32_t s = 0; s < 4; s++)
@@ -1901,14 +1966,16 @@ convert_pass_through_geometry_shader(
   // a quadrilateral line is a rectangle 1.4 pixels wide, two triangles whose corners take their end's attributes
   // (D3D11.3 3.4.5): what Metal's own lines are not. conservative rasterization of triangles: each the triangle
   // conservative_triangle makes of it
-  bool quads = pso_data->quad_lines && own.count == 2, conservative = pso_data->conservative && own.count == 3;
-  // or of one raster sample, the fan of its hull, whose vertices all take the first corner's flat inputs
+  bool quads = pso_data->quad_lines && own.count == 2,
+       conservative = pso_data->conservative && (own.count == 3 || (own.count == 1 && pso_data->conservative_hull));
+  // or of one raster sample, the fan of its hull, whose vertices all take the first corner's flat inputs; a point's
+  // the hull of its square (conservative_square)
   bool hull = conservative && pso_data->conservative_hull;
   uint32_t corners = quads ? 4 : hull ? SM50_CONSERVATIVE_HULL_POINTS : own.count,
            primitives = quads ? 2 : hull ? SM50_CONSERVATIVE_HULL_POINTS - 2 : 1;
   func_signature.DefineInput(air::InputMesh{
       corners, primitives,
-      quads || own.count == 3 ? air::MeshOutputTopology::Triangle
+      quads || hull || own.count == 3 ? air::MeshOutputTopology::Triangle
       : own.count == 2        ? air::MeshOutputTopology::Line
                               : air::MeshOutputTopology::Point
   });
@@ -1983,7 +2050,7 @@ convert_pass_through_geometry_shader(
   if (pVertexStage->cull_distance_scalars.size() || conservative)
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
   // Metal's points have a size to be given, Direct3D's are a pixel wide (D3D11.3 3.4.6)
-  if (own.count == 1)
+  if (own.count == 1 && !hull)
     func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
   // and the viewports, and the window coordinates the pixel shader tests against
   uint32_t viewports_idx = 0, conservative_at = varyings.size();
@@ -2103,7 +2170,9 @@ convert_pass_through_geometry_shader(
       over_w[u][k] = window_linear[u][k] = air.getFloat(u == k ? 1.0 : 0.0);
   std::optional<ConservativeTriangle> triangle;
   if (conservative && clip[0]) {
-    triangle = conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport(), hull, !hull);
+    triangle = own.count == 1
+                   ? conservative_square(builder, air, types, clip[0], function->getArg(viewports_idx), viewport())
+                   : conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport(), hull, !hull);
     for (uint32_t u = 0; u < triangle->points; u++) {
       for (uint32_t k = 0; k < 3; k++)
         over_w[u][k] = triangle->over_w[u][k], window_linear[u][k] = triangle->linear[u][k];
@@ -2135,7 +2204,7 @@ convert_pass_through_geometry_shader(
       bool flat = integer || (pso_data->flat_inputs >> v.reg & 1);
       // a flat varying is its own corner's, as conservative_point's
       auto value = component(corner, v.reg, v.component);
-      if (triangle && !flat) {
+      if (triangle && !triangle->point && !flat) {
         bool screen = pso_data->noperspective_inputs >> v.reg & 1;
         air.CreateSetMeshVertexData(
             vertex, builder.getInt32(v.index),
@@ -2147,7 +2216,7 @@ convert_pass_through_geometry_shader(
     }
     for (auto distance : llvm::enumerate(pVertexStage->clip_distance_scalars)) {
       auto &d = distance.value();
-      auto value = triangle ? blend(over_w, u, [&](uint32_t k) { return component(k, d.reg, d.component); })
+      auto value = triangle && !triangle->point ? blend(over_w, u, [&](uint32_t k) { return component(k, d.reg, d.component); })
                             : real(component(corner, d.reg, d.component));
       if (clip_varyings)
         air.CreateSetMeshVertexData(vertex, varyings.size() + distance.index(), value);
@@ -2170,7 +2239,7 @@ convert_pass_through_geometry_shader(
           vertex, builder.getInt32(culls_at + i), builder.CreateSelect(in_front, air.getFloat(1), air.getFloat(0))
       );
     }
-    if (own.count == 1)
+    if (own.count == 1 && !hull)
       air.CreateSetMeshPointSize(vertex, air.getFloat(1.0));
   };
   for (uint32_t u = 0; !hull && u < corners; u++)
@@ -2743,7 +2812,7 @@ convert_dxbc_vertex_for_geometry_shader(
   llvm::Value *indexed = builder.getInt1(is_indexed_draw), *view = nullptr, *format = nullptr;
   if (index_view) {
     view = function->getArg(index_buffer_idx);
-    format = builder.CreateLoad(types._int, builder.CreateStructGEP(view->getType()->getNonOpaquePointerElementType(), view, 2));
+    format = builder.CreateLoad(types._int, builder.CreateStructGEP(mullion::air::typed::PointeeIR(view), view, 2));
     indexed = builder.CreateICmpNE(format, builder.getInt32(0));
   }
   auto shifted = [&](unsigned field) {
@@ -2753,9 +2822,7 @@ convert_dxbc_vertex_for_geometry_shader(
   };
 
   resource_map.input.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
+  resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register), 0);
   resource_map.input_element_count = max_input_register;
 
   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
@@ -2777,10 +2844,7 @@ convert_dxbc_vertex_for_geometry_shader(
     resource_map.output.ptr_int4 = builder.CreateGEP(
         mesh_vertices->getValueType(), mesh_vertices, {builder.getInt32(0), warp_vertex_id}
     );
-    resource_map.output.ptr_float4 = builder.CreateBitCast(
-        resource_map.output.ptr_int4,
-        llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
-    );
+    resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register), (uint32_t)air::AddressSpace::threadgroup);
   }
   auto payload_output_ptr = mesh_only ? nullptr : builder.CreateConstInBoundsGEP1_32(
       types._int, payload, 4
@@ -2792,24 +2856,16 @@ convert_dxbc_vertex_for_geometry_shader(
     direct_outputs = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
     builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)), direct_outputs);
     resource_map.output.ptr_int4 = direct_outputs;
-    resource_map.output.ptr_float4 = builder.CreateBitCast(
-        direct_outputs, llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
-    );
+    resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, direct_outputs, llvm::ArrayType::get(types._float4, max_output_register), 0);
   } else if (!mesh_only) {
-    resource_map.output.ptr_int4 = builder.CreateBitCast(
-        payload_output_ptr,
-        llvm::ArrayType::get(types._int4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::object_data)
-    );
+    resource_map.output.ptr_int4 = mullion::air::typed::Cast(builder, payload_output_ptr, llvm::ArrayType::get(types._int4, max_output_register), (uint32_t)air::AddressSpace::object_data);
     resource_map.output.ptr_int4 = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
+        mullion::air::typed::PointeeIR(resource_map.output.ptr_int4), resource_map.output.ptr_int4,
         {warp_vertex_id}
     );
-    resource_map.output.ptr_float4 = builder.CreateBitCast(
-        payload_output_ptr,
-        llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::object_data)
-    );
+    resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, payload_output_ptr, llvm::ArrayType::get(types._float4, max_output_register), (uint32_t)air::AddressSpace::object_data);
     resource_map.output.ptr_float4 = builder.CreateGEP(
-        resource_map.output.ptr_float4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_float4,
+        mullion::air::typed::PointeeIR(resource_map.output.ptr_float4), resource_map.output.ptr_float4,
         {warp_vertex_id}
     );
   }
@@ -2855,7 +2911,7 @@ convert_dxbc_vertex_for_geometry_shader(
     if (index_buffer_idx == ~0u)
       return {position, builder.getFalse()};
     auto index_buffer = function->getArg(index_buffer_idx);
-    auto type = index_buffer->getType()->getNonOpaquePointerElementType();
+    auto type = mullion::air::typed::PointeeIR(index_buffer);
     auto index = builder.CreateLoad(
         type, builder.CreateGEP(type, index_buffer, {builder.CreateAdd(builder.CreateExtractValue(draw_arguments, 2), position)})
     );
@@ -3341,12 +3397,9 @@ convert_dxbc_vertex_for_geometry_shader(
   builder.SetInsertPoint(dispatch);
   for (uint32_t s = 0; so_base && s < 4; s++)
     builder.CreateStore(
-        so_before[s], builder.CreateBitCast(
-                          builder.CreateConstInBoundsGEP1_32(
+        so_before[s], mullion::air::typed::Cast(builder, builder.CreateConstInBoundsGEP1_32(
                               types._int, payload, payload_stream_output_base(max_output_register) + 2 * s
-                          ),
-                          types._long->getPointerTo(payload->getType()->getPointerAddressSpace())
-                      )
+                          ), types._long, payload->getType()->getPointerAddressSpace())
     );
 
   builder.CreateStore(instance_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));

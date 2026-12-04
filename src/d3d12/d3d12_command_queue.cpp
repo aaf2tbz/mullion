@@ -820,9 +820,6 @@ private:
   std::string queue_events_;
 
   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
-  // the last sparse buffer mapping table Commit made, and what it holds (only Commit, under the committing scope)
-  WMT::Reference<WMT::Buffer> sparse_table_;
-  std::vector<uint64_t> sparse_table_mappings_;
   mullion::thread inflight_cmdbuf_wait_thread_;
   // MULLION_D3D12_UPLOAD_CHECK's submissions that no Signal has followed yet
   mullion::mutex unsignaled_checks_mutex_;
@@ -1601,26 +1598,15 @@ public:
       if (!scope.inflight->cmdbuf)
         return;
     WMT::Reference<WMT::Buffer> sparse_mappings;
-    auto mappings = device_->SparseBufferMappings();
-    // another queue's mappings change the table, and a Wait may be for them: it is read past the Wait's fence
-    if (!mappings.empty() && gate_->closed) {
-      wait_while(gate_->closed, true);
-      mappings = device_->SparseBufferMappings();
-    }
-    // the GPU only reads a table, and nothing writes it once made: the queue's last one goes on while the mappings
-    // are the same, which they are from one frame to the next (making one each time is a late object creation)
-    if (!mappings.empty() && mappings == sparse_table_mappings_) {
-      sparse_mappings = sparse_table_;
-    } else if (!mappings.empty()) {
-      WMTBufferInfo info{mappings.size() * sizeof(mappings[0]), WMTResourceStorageModeShared};
-      sparse_mappings = device_->GetMTLDevice().newBuffer(info);
-      if (!sparse_mappings) {
+    if (device_->HasSparseBuffers()) {
+      // another queue's mappings change the table, and a Wait may be for them: it is read past the Wait's fence
+      if (gate_->closed)
+        wait_while(gate_->closed, true);
+      sparse_mappings = device_->SparseBufferMappingsBuffer();
+      if (!sparse_mappings && device_->HasSparseBuffers()) {
         device_->LoseDevice();
         return;
       }
-      sparse_mappings.updateContents(0, mappings.data(), info.length);
-      sparse_table_ = sparse_mappings;
-      sparse_table_mappings_ = std::move(mappings);
     }
     static const bool isolate = !env::getEnvVar("MULLION_D3D12_ISOLATE").empty();
     MetalCommandBuffer cmdbuf = scope.inflight->cmdbuf;
@@ -2778,6 +2764,7 @@ public:
       device_->first_present.compare_exchange_strong(unset, std::chrono::steady_clock::now());
     }
     auto state = presenter->synchronizeLayerProperties();
+    state.layer_props.display_sync_enabled = after > 0;
     if (Holding() &&
         Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
@@ -2937,7 +2924,7 @@ public:
         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),
         diag::trace_encoders ? &present_encoders : nullptr
     );
-    if (diag::trace_encoders) {
+    if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;
       scope.inflight->physical[WMTMetal4Blit] += present_encoders - 1;
     }

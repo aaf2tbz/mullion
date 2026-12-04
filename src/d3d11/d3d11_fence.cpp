@@ -45,7 +45,7 @@ public:
     if (!pHandle || !shared || Access != GENERIC_ALL)
       return DXGI_ERROR_INVALID_CALL;
 #ifdef _WIN32
-    return shareHandle(mach_port_name, pAttributes, Name, pHandle);
+    return shareHandle(event, mach_port_name, pAttributes, Name, pHandle);
 #else
     // a fence's handle is a Win32 file mapping, which there are none of natively
     return E_NOTIMPL;

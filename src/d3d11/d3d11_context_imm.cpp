@@ -364,6 +364,7 @@ public:
       static_cast<MTLD3D11OcclusionQuery *>(pAsync)->begun = pipeline_counts_;
       auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->Begin();
       VisibilityQueryBoundary(active_visibility_queries_++ != 0);
+      active_occlusion_queries_ += desc.Query != D3D11_QUERY_PIPELINE_STATISTICS;
       EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
         enc.beginVisibilityResultQuery(std::move(query));
       });
@@ -437,6 +438,7 @@ public:
       occlusion->counts = PipelineCountsSince(occlusion->begun);
       auto query = occlusion->End();
       VisibilityQueryBoundary(active_visibility_queries_-- != 0);
+      active_occlusion_queries_ -= desc.Query != D3D11_QUERY_PIPELINE_STATISTICS;
       EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
         enc.endVisibilityResultQuery(std::move(query));
       });
@@ -785,7 +787,9 @@ public:
     return SignalEvent(static_cast<MTLD3D11Fence *>(pFence)->event, Value);
   }
 
+  // the fence calls record into the context as a draw does, under its lock (which a caller may hold already)
   HRESULT SignalEvent(WMT::SharedEvent Event, UINT64 Value) {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
     InvalidateCurrentPass();
     EmitOP([event = WMT::Reference<WMT::SharedEvent>(Event), Value](ArgumentEncodingContext &enc) mutable {
       enc.signalEvent(std::move(event), Value);
@@ -809,6 +813,7 @@ public:
   }
 
   HRESULT WaitEvent(WMT::SharedEvent Event, UINT64 Value, ID3D12Fence *Fence) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
     Flush();
     ctx_state.acquired_seq = cmd_queue.CurrentSeqId();
     EmitOP([event = WMT::Reference<WMT::SharedEvent>(Event), Value, fence = Com<ID3D12Fence>(Fence)](
@@ -829,7 +834,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE Wait(ID3D11Fence *pFence, UINT64 Value) override {
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
-
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
     Flush();
     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
       enc.waitEvent(std::move(event), Value);

@@ -17,7 +17,7 @@
  */
 
 #pragma once
-#include "llvm/ADT/Optional.h"
+#include <optional>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/FMF.h"
 #include "llvm/IR/IRBuilder.h"
@@ -150,49 +150,49 @@ public:
 
   llvm::Value *ApplySrcModifier(SrcOperandCommon C, llvm::Value *Value, mask_t Mask);
 
-  llvm::Optional<TextureResourceHandle> LoadTexture(const SrcOperandResource &SrcOp);
-  llvm::Optional<TextureResourceHandle> LoadTexture(const SrcOperandUAV &SrcOp);
-  llvm::Optional<TextureResourceHandle> LoadTexture(const AtomicDstOperandUAV &DstOp);
-  llvm::Optional<TextureResourceHandle>
+  std::optional<TextureResourceHandle> LoadTexture(const SrcOperandResource &SrcOp);
+  std::optional<TextureResourceHandle> LoadTexture(const SrcOperandUAV &SrcOp);
+  std::optional<TextureResourceHandle> LoadTexture(const AtomicDstOperandUAV &DstOp);
+  std::optional<TextureResourceHandle>
   LoadTexture(const std::variant<SrcOperandResource, SrcOperandUAV> &SrcOp) {
     return std::visit([this](auto &SrcOp) { return this->LoadTexture(SrcOp); }, SrcOp);
   }
-  llvm::Optional<TextureResourceHandle>
+  std::optional<TextureResourceHandle>
   LoadTexture(const std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> &SrcOp) {
     return std::visit(
         patterns{
-            [](AtomicOperandTGSM &) { return llvm::Optional<TextureResourceHandle>(); },
+            [](AtomicOperandTGSM &) { return std::optional<TextureResourceHandle>(); },
             [this](auto &DstOp) { return this->LoadTexture(DstOp); }
         },
         SrcOp
     );
   }
 
-  llvm::Optional<SamplerHandle> LoadSampler(const SrcOperandSampler &SrcOp);
+  std::optional<SamplerHandle> LoadSampler(const SrcOperandSampler &SrcOp);
 
-  llvm::Optional<BufferResourceHandle> LoadBuffer(const SrcOperandResource &SrcOp);
-  llvm::Optional<BufferResourceHandle> LoadBuffer(const SrcOperandUAV &SrcOp);
-  llvm::Optional<AtomicBufferResourceHandle> LoadBuffer(const AtomicDstOperandUAV &DstOp);
-  llvm::Optional<BufferResourceHandle> LoadBuffer(const SrcOperandTGSM &SrcOp);
-  llvm::Optional<AtomicBufferResourceHandle> LoadBuffer(const AtomicOperandTGSM &DstOp);
-  llvm::Optional<BufferResourceHandle>
+  std::optional<BufferResourceHandle> LoadBuffer(const SrcOperandResource &SrcOp);
+  std::optional<BufferResourceHandle> LoadBuffer(const SrcOperandUAV &SrcOp);
+  std::optional<AtomicBufferResourceHandle> LoadBuffer(const AtomicDstOperandUAV &DstOp);
+  std::optional<BufferResourceHandle> LoadBuffer(const SrcOperandTGSM &SrcOp);
+  std::optional<AtomicBufferResourceHandle> LoadBuffer(const AtomicOperandTGSM &DstOp);
+  std::optional<BufferResourceHandle>
   LoadBuffer(const std::variant<SrcOperandResource, SrcOperandUAV> &SrcOp) {
     return std::visit([this](auto &SrcOp) { return this->LoadBuffer(SrcOp); }, SrcOp);
   }
-  llvm::Optional<BufferResourceHandle>
+  std::optional<BufferResourceHandle>
   LoadBuffer(const std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> &SrcOp) {
     return std::visit([this](auto &SrcOp) { return this->LoadBuffer(SrcOp); }, SrcOp);
   }
-  llvm::Optional<AtomicBufferResourceHandle>
+  std::optional<AtomicBufferResourceHandle>
   LoadBuffer(const std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> &SrcOp) {
     return std::visit([this](auto &DstOp) { return this->LoadBuffer(DstOp); }, SrcOp);
   }
 
-  llvm::Optional<UAVCounterHandle> LoadCounter(const AtomicDstOperandUAV &SrcOp);
+  std::optional<UAVCounterHandle> LoadCounter(const AtomicDstOperandUAV &SrcOp);
 
   llvm::Value *LoadAtomicOpAddress(const AtomicBufferResourceHandle &Handle, const SrcOperand &Address);
 
-  llvm::Optional<InterpolantHandle> LoadInterpolant(uint32_t Index);
+  std::optional<InterpolantHandle> LoadInterpolant(uint32_t Index);
 
   /* Store Operands */
 
@@ -623,6 +623,11 @@ public:
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex,
       llvm::Value *Level, mask_t Used = kMaskAll
   );
+  void WriteTexel(
+      const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
+  );
+  llvm::Value *ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address);
+  void WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *Value);
   llvm::Value *ExtractBits(llvm::Value *Width, llvm::Value *Offset, llvm::Value *Src, bool Signed);
   llvm::Value *InsertBits(llvm::Value *Width, llvm::Value *Offset, llvm::Value *Src, llvm::Value *Dst);
   llvm::Value *MaskedSumOfAbsDiff(llvm::Value *Ref, llvm::Value *Src, llvm::Value *Accum);
@@ -727,6 +732,11 @@ public:
     return ir.CreateICmpNE(ir.CreateAnd(Metadata, uint64_t(SM50_TEXEL_BUFFER_METADATA_RGB32) << 32), ir.getInt64(0));
   }
 
+  llvm::Value *
+  DecodeTextureBufferSparse(llvm::Value *Metadata) {
+    return ir.CreateICmpNE(ir.CreateAnd(Metadata, uint64_t(SM50_TEXEL_BUFFER_METADATA_SPARSE)), ir.getInt64(0));
+  }
+
   llvm::Value *ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata);
 
 
@@ -804,7 +814,10 @@ public:
 
   bool
   IsConstantZero(llvm::Value *Value) const {
-    return llvm::isa<llvm::Constant>(Value) && llvm::cast<llvm::Constant>(Value)->isZeroValue();
+    // null, or a floating-point zero of either sign
+    auto Constant = llvm::dyn_cast<llvm::Constant>(Value);
+    auto FP = llvm::dyn_cast_or_null<llvm::ConstantFP>(Value);
+    return Constant && (Constant->isNullValue() || (FP && FP->isZero()));
   }
 
   bool

@@ -68,7 +68,7 @@ main() {
     ComPtr<ID3D11GeometryShader> stream;
     CHECK(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs));
     CHECK(device->CreateGeometryShaderWithStreamOutput(code->GetBufferPointer(), code->GetBufferSize(), entries,
-        std::size(entries), &record_stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &stream));
+        std::size(entries), &record_stride, 1, api == 11 ? D3D11_SO_NO_RASTERIZED_STREAM : 0, nullptr, &stream));
     ComPtr<ID3D10VertexShader> vs10;
     ComPtr<ID3D10GeometryShader> stream10;
     if (device10) {
@@ -180,6 +180,16 @@ main() {
             context->IAGetVertexBuffers(slot, 1, nullptr, &stride, nullptr);
             context->IAGetVertexBuffers(slot, 1, nullptr, nullptr, &offset);
             context->IAGetVertexBuffers(slot, 0, nullptr, nullptr, nullptr);
+          }
+          if (!device10 && selected) {
+            // a set gives the same state whether the slot has its buffer already or not: null arrays bind 0 to both
+            ID3D11Buffer *same = bound[slot];
+            const UINT nonzero = 16;
+            context->IASetVertexBuffers(slot, 1, &same, &nonzero, &nonzero);
+            context->IASetVertexBuffers(slot, 1, &same, nullptr, nullptr);
+            context->IAGetVertexBuffers(slot, 1, nullptr, &stride, &offset);
+            expect(!stride && !offset, "slot %u set again with null arrays kept stride/offset %u/%u", slot, stride, offset);
+            context->IASetVertexBuffers(slot, 1, &same, &strides[slot], &offsets[slot]);
           }
         }
         for (UINT call = 0; call < calls; call++) {

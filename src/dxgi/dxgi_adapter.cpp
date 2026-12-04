@@ -269,12 +269,13 @@ public:
         guid == __uuidof(ID3D10Device1))
       hr = S_OK;
 
-    // Metal has no Windows driver version; applications parse this one as a WDDM driver's, 32.0.xxxxx.yyyy (the
-    // NVIDIA driver number being the last five digits), so it is the newest such version: all ones would read as
-    // driver 65535.65535, which version gates turn down
+    // Metal has no Windows driver version; applications parse this one as a WDDM driver's, a.b.c.d of 16 bits each,
+    // and gate features on it: all ones reads as driver 65535, which they turn down. a high one of today's major (35),
+    // as DXVK gives. NVIDIA's public number is the last five decimal digits of c and d ((c % 10) * 10000 + d,
+    // 32.0.15.7628 is 576.28), where all ones would be 155.35: 35.0.19.9999 is 999.99
     if (SUCCEEDED(hr) && umd_version) {
-      umd_version->HighPart = 0x00200000;
-      umd_version->LowPart = 0xffffffffu;
+      umd_version->HighPart = 0x00230000u;
+      umd_version->LowPart = desc_.VendorId == 0x10DE ? 0x0013270fu : 0xffffffffu;
     }
 
     if (FAILED(hr)) {

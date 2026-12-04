@@ -2,7 +2,7 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1177,7 +1177,6 @@
+@@ -1174,7 +1174,6 @@
  
    DrawCallStatus
    PreDraw(bool SkipResourceBinding = false) {
