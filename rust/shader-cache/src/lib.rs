@@ -24,6 +24,8 @@ use std::thread;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+pub mod metal_cache;
+
 /// How many connections a reader keeps open between lookups. Lookups of more threads than that at once open and close
 /// a connection around themselves.
 pub const READER_CONNECTIONS: usize = 8;

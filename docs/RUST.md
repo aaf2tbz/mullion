@@ -87,10 +87,12 @@ in. `cache.c` keeps the Objective-C objects the Windows side holds and calls the
 
 Left before merging: a game run with a cold and a warm cache, the full x86_64 build, and CI.
 
-### 1b. Metal cache folder upkeep (Mac side)
+### 1b. Metal cache folder upkeep (Mac side, done)
 
-`remove_archive_folders` and `limit_cache_folders` in `cache.c` walk folders, take `flock`s and delete files, on
-background queues. They move into the same crate. Tests use temporary folders with lock files held by a child process.
+`rust/shader-cache/src/metal_cache.rs` holds what `remove_archive_folders` and `limit_cache_folders` did in `cache.c`:
+the folder's lock, the working folders of ended processes, and the daily limit on all programs' folders. Its tests
+build folder trees and hold locks as a running process does. `d3d12_archive_folders` skips itself where Metal leaves
+no working folder (macOS 27.3 here), so that test did not exercise it.
 
 ### 1c. Record formats (Windows side, after Phase 0)
 
@@ -209,7 +211,7 @@ The plan ports only the bookkeeping. The storage (Metal buffers, address space) 
 |---|---|---|---|---|
 | 1a shader store | Mac | | done | concurrency checked by the compiler and tests |
 | 0 Windows toolchain | Windows | | done | unblocks 1c, 2 (Windows callers), 3, 4 |
-| 1b cache folder upkeep | Mac | 1a | S | small |
+| 1b cache folder upkeep | Mac | 1a | done | small |
 | 2a container and signatures | both | 0 for Windows callers | M | untrusted input |
 | 2b token decoder | both | 2a | L | untrusted input, the largest part |
 | 1c record formats | Windows | 0 | M | damaged records dropped, not made |

@@ -36,6 +36,12 @@ void mullion_cache_flush(void);
 /* removes the stores beside stem ("…/shaders_400.") of versions older than kept's */
 void mullion_cache_remove_other_versions(const char *stem, const char *kept);
 
+/* Metal's own cache folder (an absolute path that exists), once Metal uses it: holds its lock ("mullion.lock") shared
+ * for the process's life, removes the working folders ("gpuarchiver-*") ended processes left in it, and at most once
+ * a day holds all programs' folders to MULLION_METAL_CACHE_LIMIT MB, emptying those launched longest ago
+ * (rust/shader-cache/src/metal_cache.rs) */
+void mullion_metal_cache_upkeep(const char *cache);
+
 #ifdef __cplusplus
 }
 #endif
