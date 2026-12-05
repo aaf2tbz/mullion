@@ -44,6 +44,7 @@
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 #include "mullion_qos.hpp"
+#include "util_hotpatch.h"
 #include <chrono>
 #include <unordered_map>
 
@@ -1605,6 +1606,11 @@ public:
     });
   };
 
+  // overlays hook ExecuteCommandLists and Signal to find the queue they draw with and to follow its frames: the Social
+  // Club overlay of GTA V Enhanced (SocialClubD3D12Renderer.dll) detours both with MinHook, writing an x86 jump over their
+  // start. In an x86_64 process on ARM64EC that lands on ARM64 code, and GTA crashed at its first frames; a hybrid
+  // patchable function gives it an x64 entry to patch.
+  MULLION_HOTPATCHABLE
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
     device_->AgeTexturePool();
@@ -2707,6 +2713,8 @@ public:
       opener.open(event, seq);
   }
 
+  // patched by overlays, as ExecuteCommandLists is
+  MULLION_HOTPATCHABLE
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
     // the submissions MULLION_D3D12_UPLOAD_CHECK checks that no Signal has followed yet: this one tells the
