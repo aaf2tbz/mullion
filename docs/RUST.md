@@ -94,26 +94,16 @@ the folder's lock, the working folders of ended processes, and the daily limit o
 build folder trees and hold locks as a running process does. `d3d12_archive_folders` skips itself where Metal leaves
 no working folder (macOS 27.3 here), so that test did not exercise it.
 
-### 1c. Record formats (Windows side, after Phase 0)
+### 1c. Record formats (not ported)
 
-Two record formats are written and read with `memcpy`:
+Two record formats are written and read with `memcpy`: pipeline replay records (`d3d12_pipeline_replay.cpp`,
+`Serialize` and `Make`) and reflection records (`mullion_shader_cache.cpp`).
 
-- **Pipeline replay records** (`d3d12_pipeline_replay.cpp`, `Serialize` and `Make`): whole
-  `D3D12_*_PIPELINE_STATE_DESC` structures with their pointers cleared, plus blobs. The reader checks lengths, but
-  nothing checks the record itself: a record damaged on disk is made into a pipeline with whatever enum values it holds.
-- **Reflection records** (`mullion_shader_cache.cpp`): a header, a layout signature and a SHA-1 of the body.
-
-The plan:
-
-- A crate owns both byte formats: it encodes from, and decodes into, flat `#[repr(C)]` structures. C++ builds the
-  D3D12 descriptions from those, so COM and Direct3D types stay on the C++ side.
-- Replay records gain a checksum and a format version bump (`kFormat` 2). Decoding checks every enum against its
-  range, so a damaged record is dropped instead of made.
-- **Differential test:** every record in a real game's store is decoded by both readers and compared before the C++
-  reader goes. Both decoders are fuzzed (`cargo fuzz`), seeded from those records.
-
-**Done when** a replay run of a D3D12 game makes the same number of pipelines with no failures before and after, and
-the fuzzers run clean for an hour each.
+This step was planned on the reading that nothing checked a replay record. That was wrong. Both formats end in a
+SHA-1 of the record, checked before anything is read (`Prebuild`, `getReflection`), both readers check every length,
+and reflection records carry a layout signature. A record damaged on disk is already dropped, not made. What a Rust
+codec would add is a second description of `D3D12_GRAPHICS_PIPELINE_STATE_DESC` to keep in step with the first, and
+enum range checks on values this build wrote itself. Not worth it; nothing was changed.
 
 ## Phase 2: the DXBC front end
 
@@ -241,7 +231,7 @@ The plan ports only the bookkeeping. The storage (Metal buffers, address space) 
 | 1b cache folder upkeep | Mac | 1a | done | small |
 | 2a container and signatures | both | 0 for Windows callers | done | untrusted input |
 | 2b token decoder | both | 2a | done | untrusted input, the largest part |
-| 1c record formats | Windows | 0 | M | damaged records dropped, not made |
+| 1c record formats | Windows | 0 | not ported | already checked by a SHA-1 and lengths |
 | 3 compile pools | Windows | 0 | M | one pool, model-checked |
 | 4a recording arena | Windows | 0 | S | small |
 | 4b ring allocator core | Windows | 0, 4a | M | only if it costs nothing per frame |
