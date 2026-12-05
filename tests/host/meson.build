@@ -101,8 +101,9 @@ test('host_dxbc_hash', executable('host_dxbc_hash', ['dxbchash.cpp'], override_o
      suite : 'host')
 # the bridge's shader store, which is Objective-C built as the bridge builds it
 test('host_shader_store',
-     executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c'],
-                include_directories : [mullion_include_path, include_directories('../../src/winemetal', '../../src/airconv')],
+     executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c', mullion_unix_rs],
+                include_directories : [mullion_include_path, rust_inc,
+                                       include_directories('../../src/winemetal', '../../src/airconv')],
                 c_args : ['-ObjC', '-w'],
                 # the native architecture reaches only C++ links (the project's link arguments)
                 link_args : ['-arch', native_compiler_arch, '-framework', 'Foundation', '-framework', 'Metal',

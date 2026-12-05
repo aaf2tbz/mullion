@@ -6,6 +6,7 @@
 
 #include "winemetal_thunks.h"
 #include <wineunixlib.h>
+#include "mullion_pe.h"
 #include "assert.h"
 #include "string.h"
 
@@ -1522,6 +1523,16 @@ WMTRemoveOtherVersions(const char *stem, const char *kept) {
   WMT_MEMPTR_SET(params.stem, stem);
   WMT_MEMPTR_SET(params.kept, kept);
   UNIX_CALL(WMTUnixRemoveOtherVersions, &params);
+}
+
+WINEMETAL_API uint32_t
+WMTRustSelfTest(void) {
+  return mullion_rs_selftest();
+}
+
+WINEMETAL_API void
+WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length)) {
+  mullion_rs_set_log(function);
 }
 
 WINEMETAL_API obj_handle_t

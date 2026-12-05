@@ -133,11 +133,7 @@ runs:
         } >> "$GITHUB_ENV"
         ccache -z
 
-    # the shader cache (src/winemetal/unix/shader-cache) is Rust, built for the native side's architecture
+    # Mullion's Rust (rust/, docs/RUST.md): the toolchain and targets rust/rust-toolchain.toml pins
     - shell: bash
-      env:
-        ARCH: ${{ inputs.arch }}
-      run: |
-        case "$ARCH" in x86_64) target=x86_64-apple-darwin ;; *) target=aarch64-apple-darwin ;; esac
-        rustup target add "$target"
-        rustup show active-toolchain
+      working-directory: rust
+      run: rustup toolchain install && rustup show active-toolchain

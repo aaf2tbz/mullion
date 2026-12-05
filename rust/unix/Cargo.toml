@@ -1,0 +1,17 @@
+[package]
+name = "mullion-unix"
+description = "The Mac side's Rust, one static library: linked into winemetal.so and the native build"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+mullion-shader-cache = { path = "../shader-cache" }
+# the native build has no Windows side of its own: what is winemetal.dll's Rust in a cross build is linked here
+mullion-pe = { path = "../pe", optional = true }
+
+[features]
+windows-side = ["dep:mullion-pe"]

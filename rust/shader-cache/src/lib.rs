@@ -172,10 +172,10 @@ impl Reader {
                 None
             }
         };
-        if let Ok(mut idle) = self.idle.lock() {
-            if idle.len() < READER_CONNECTIONS {
-                idle.push(connection);
-            }
+        if let Ok(mut idle) = self.idle.lock()
+            && idle.len() < READER_CONNECTIONS
+        {
+            idle.push(connection);
         }
         value
     }
@@ -382,13 +382,13 @@ fn write_thread() -> bool {
 /// Queues a write on the write thread, in the order asked for: the queue keeps the writer until it has run. Without
 /// the thread (it could not start) the write is made now.
 pub fn set(writer: &Arc<Writer>, key: &[u8], value: Option<&[u8]>) {
-    if write_thread() {
-        if let Ok(mut queue) = WRITES.queue.lock() {
-            queue.jobs.push_back(Job { writer: Arc::clone(writer), key: key.into(), value: value.map(Box::from) });
-            queue.queued += 1;
-            WRITES.work.notify_one();
-            return;
-        }
+    if write_thread()
+        && let Ok(mut queue) = WRITES.queue.lock()
+    {
+        queue.jobs.push_back(Job { writer: Arc::clone(writer), key: key.into(), value: value.map(Box::from) });
+        queue.queued += 1;
+        WRITES.work.notify_one();
+        return;
     }
     writer.write(key, value);
 }

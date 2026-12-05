@@ -23,7 +23,7 @@ Mullion has two halves, and each gets Rust its own way.
 - **One home per half.** Every Windows module (`d3d11`, `d3d12`, `dxgi`, `mullion`) already links `winemetal.dll`, so
   all Windows-side Rust goes into it and is exported as C functions. One copy of Rust's standard library per process,
   not one per DLL.
-- **C interfaces only.** Each crate has a hand-written C header beside it, as `shader-cache/include` does. No C++ or
+- **C interfaces only.** Each crate has a hand-written C header beside it, in `rust/include`. No C++ or
   Rust types cross the line; structures that do are `#[repr(C)]` with size asserts on both sides.
 - **`panic = "abort"`.** Nothing unwinds across the line.
 - **No thread-locals or `std::thread::current` on exit paths.** At process exit the exiting thread's Rust
@@ -32,41 +32,55 @@ Mullion has two halves, and each gets Rust its own way.
 - **Logging** goes through Mullion's logger: the C side passes a log function at start, so Rust's messages land in the
   same log with the same levels.
 
-## Phase 0: the Windows side's toolchain
+## Phase 0: the Windows side's toolchain (done)
 
-Phases 1 to 3 each need some Rust in `winemetal.dll`, so this comes first.
+Phases 1 to 4 each need Rust in `winemetal.dll`, so this came first.
 
-1. **Generalise `cargo-build.sh`** to take the meson cross file's triple(s) and write one static library per half.
-   The ARM64X build runs cargo twice and passes both libraries to the link, which `-marm64x` already sorts by half.
-2. **ARM64X specifics**, found with a probe DLL (Rust's standard library, threads and a mutex, run under Wine from an
-   x86_64 and an arm64 program, both correct):
-   - The `arm64ec-pc-windows-msvc` standard library names MSVC's C++ `type_info` vtable, which MinGW lacks. A
-     one-line stub satisfies it: only C++ exception catching reads it, and `panic = "abort"` never catches. It must
-     be rechecked with each Rust release.
-   - The arm64 half needs `libunwind` linked statically (`-static`), as Mullion links its DLLs already, or the DLL
-     does not load in arm64 programs.
-3. **Open question: Rust's standard library in a Wine builtin DLL.** `winemetal.dll` is linked against `winecrt0`
-   and post-processed with `winebuild --builtin`; the probe was an ordinary MinGW DLL. Rust's thread-local
-   destructors on Windows hang off the image's TLS callbacks. Before anything else in this phase lands, a trivial Rust
-   export in `winemetal.dll` must be called from a thread that exits, in all three Windows builds, under Wine.
-4. **CI and MetalSharp:** `rustup target add` for each job's targets (the setup action already does the Mac one), the
-   same in MetalSharp Wine's Mullion build, and Rust in `README.md`'s build requirements.
-5. **Dependencies:** decide between fetching crates at build time (fine in CI) and `cargo vendor` (needed if release
-   builds must work offline). Every dependency's licence must be compatible with the LGPL.
+- **One workspace, `rust/`.** An image links one Rust static library: `rust/unix` is the Mac side's and `rust/pe`
+  the Windows side's. The other crates are their parts. The native build has no `winemetal.dll`, so there the
+  Windows side's Rust is linked with the Mac side's (the `windows-side` feature).
+- **`rust/meson.build`** builds them with cargo: one library for the Mac side, and one for the Windows side per half
+  (two for ARM64X, which `-marm64x` sorts by half at the link).
+- **`rust/rust-toolchain.toml`** pins the Rust release and lists every target, so `rustup toolchain install` in
+  `rust/` sets up any build, in CI too.
+- **`rust/pe/toolchain_stubs.c`** gives what Rust's prebuilt standard libraries name of toolchains Mullion isn't
+  built with. Neither is reached with `panic = "abort"`:
+  - ARM64EC: MSVC's C++ `type_info` vtable (the `arm64ec-pc-windows-msvc` library is built for Microsoft's toolchain).
+  - x86: `_Unwind_Resume` (the library unwinds with DWARF tables; Homebrew's MinGW-w64 GCC uses setjmp/longjmp).
+- **`WMTRustSelfTest`** (`rust/pe/src/selftest.rs`) checks what the rest relies on inside `winemetal.dll`: the
+  heap, threads, locks, and thread-local destructors, which run from the image's TLS callbacks. The test
+  `d3d11_bridge_rust` runs it from the main thread and from threads that end.
+- **`WMTRustSetLog`** sends Rust's messages to a function the C++ side gives.
+- **CI:** a `test-rust` job (format, clippy, the crates' tests), and the toolchain in the setup action.
 
-**Done when** each Windows build's `winemetal.dll` exports a Rust function that `d3d11.dll` calls in a test, and
-CI builds all four flavours.
+What was checked, and how:
+
+| Build | Links | Self-test under Wine |
+|---|---|---|
+| ARM64X (llvm-mingw) | yes | `d3d11_bridge_rust` passes in the real builtin `winemetal.dll` (MetalSharp Wine, FEX) |
+| x86_64 (GCC) | yes | passes in a plain DLL of the same libraries (x86_64 Wine); the full test needs CI's x86_64 LLVM |
+| x86 (GCC) | yes | the same |
+| native | yes | the crates' own tests |
+
+Still open:
+
+- **MetalSharp Wine's Mullion build** needs `rustup toolchain install` in `rust/` before it builds.
+- **Dependencies** are fetched by cargo at build time. If a release build must work offline, vendor them
+  (`cargo vendor`). Every dependency's licence must be compatible with the LGPL.
+- **`winemetal.dll` now imports `ws2_32`, `userenv` and `bcryptprimitives`**, which Rust's standard library names
+  whether or not Mullion uses them. Linking with `--gc-sections` would drop the unused ones; not tried yet.
 
 ## Phase 1: caches and their records
 
 The lowest-risk part, and partly done.
 
-### 1a. The shader store (done, on branch `rust/shader-cache`)
+### 1a. The shader store (done)
 
-`src/winemetal/unix/shader-cache` holds the SQLite store that converted shaders, reflection and replay records live
+`rust/shader-cache` holds the SQLite store that converted shaders, reflection and replay records live
 in. `cache.c` keeps the Objective-C objects the Windows side holds and calls the crate. Checked so far:
 
 - 8 Rust tests, including 24 threads reading while writes queue, and a clean exit.
+- `host_shader_store`, the store's existing contract test, passes unchanged.
 - Real stores written by the C version read back byte for byte, through the real Objective-C classes.
 - `winemetal.so` (ARM64EC cross build) and `libmullion-native.dylib` (native build) both link it, with Rust's own
   symbols kept private.
@@ -194,7 +208,7 @@ The plan ports only the bookkeeping. The storage (Metal buffers, address space) 
 | Step | Half | Needs | Size | Payoff |
 |---|---|---|---|---|
 | 1a shader store | Mac | | done | concurrency checked by the compiler and tests |
-| 0 Windows toolchain | Windows | | M | unblocks 1c, 2 (Windows callers), 3, 4 |
+| 0 Windows toolchain | Windows | | done | unblocks 1c, 2 (Windows callers), 3, 4 |
 | 1b cache folder upkeep | Mac | 1a | S | small |
 | 2a container and signatures | both | 0 for Windows callers | M | untrusted input |
 | 2b token decoder | both | 2a | L | untrusted input, the largest part |
@@ -203,15 +217,11 @@ The plan ports only the bookkeeping. The storage (Metal buffers, address space) 
 | 4a recording arena | Windows | 0 | S | small |
 | 4b ring allocator core | Windows | 0, 4a | M | only if it costs nothing per frame |
 
-The Mac-side steps (1a, 1b, and 2a/2b for airconv) can proceed while Phase 0 is worked out.
-
 ## Risks
 
-- **Rust in a Wine builtin DLL** is unproven (Phase 0, step 3). If thread-local destructors don't run, the
-  Windows-side phases need a different home, such as a separate ordinary DLL.
 - **The ARM64EC standard library is built for Microsoft's toolchain.** The `type_info` stub works today; a Rust
-  release that needs more of MSVC's runtime would break the ARM64X build. Pin the Rust version in CI, and build the
-  probe DLL as a CI check.
+  release that needs more of MSVC's runtime would break the ARM64X build. The Rust version is pinned, and
+  `d3d11_bridge_rust` is the check to pass before raising it.
 - **Binary size:** each Windows half carries Rust's standard library, about 0.5 to 1.5 MB per half stripped. That is
   one copy per DLL, since everything goes into `winemetal.dll`.
 - **Two implementations at once** during each switch-over. Each phase ends by deleting the C++ it replaces, or it

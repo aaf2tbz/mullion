@@ -26,7 +26,7 @@ winemetal_unix_link_depends = []
 
 # a custom target is the host machine's to meson, and winemetal.so the build machine's (native), so not link_with: a
 # source that is a static library is linked
-winemetal_unix_src += [ shader_cache_lib ]
+winemetal_unix_src += [ mullion_unix_rs ]
 # Rust's own symbols (its standard library's) stay inside winemetal.so: only the store's C functions are its
 winemetal_unix_ld_args += [ '-Wl,-unexported_symbol,__R*', '-Wl,-unexported_symbol,_rust_*',
                             '-Wl,-unexported_symbol,__rust_*' ]
@@ -34,7 +34,7 @@ winemetal_unix_ld_args += [ '-Wl,-unexported_symbol,__R*', '-Wl,-unexported_symb
 shared_library('winemetal', winemetal_unix_src,
   name_prefix         : '',
   dependencies        : [ airconv_dep_darwin ],
-  include_directories : [ mullion_include_path, shader_cache_inc ],
+  include_directories : [ mullion_include_path, rust_inc ],
   c_args              : ['-ObjC'],
   link_args           : winemetal_unix_ld_args,
   native              : true,

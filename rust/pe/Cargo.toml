@@ -1,0 +1,9 @@
+[package]
+name = "mullion-pe"
+description = "The Windows side's Rust, one static library: linked into winemetal.dll, which every module links"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]

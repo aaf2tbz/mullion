@@ -2,10 +2,12 @@
 #define _WINEMETAL_H
 
 #ifdef __cplusplus
+#include <cstddef>
 #include <cstdint>
 #include <cassert>
 #define STATIC_ASSERT(x) static_assert(x)
 #else
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #define STATIC_ASSERT(x)
@@ -2376,6 +2378,13 @@ WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
 // removes the files in `stem`'s folder whose names start with its last part and not with `kept`'s: what other
 // versions of a store wrote. both are paths as CacheWriter_alloc_init takes them, in one folder
 WINEMETAL_API void WMTRemoveOtherVersions(const char *stem, const char *kept);
+
+// the Windows side's Rust (rust/pe, docs/RUST.md)
+// the parts of Rust's standard library it relies on that work inside this library, of WMT_RUST_SELFTEST_ALL
+#define WMT_RUST_SELFTEST_ALL 15u
+WINEMETAL_API uint32_t WMTRustSelfTest(void);
+// where its messages go: `function` gets Mullion's log level and `length` bytes of UTF-8; NULL is stderr
+WINEMETAL_API void WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length));
 
 WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
 

@@ -1,12 +1,9 @@
 [package]
 name = "mullion-shader-cache"
-version = "0.1.0"
-edition = "2024"
-publish = false
 description = "Mullion's store of converted shaders (SQLite), behind winemetal.so's CacheReader and CacheWriter"
-
-[lib]
-crate-type = ["staticlib", "rlib"]
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
 libc = "0.2"
@@ -15,12 +12,3 @@ rusqlite = { version = "0.37", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
-
-[profile.release]
-# a panic must not unwind into C or Objective-C frames
-panic = "abort"
-lto = true
-codegen-units = 1
-
-[profile.dev]
-panic = "abort"
