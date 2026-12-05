@@ -245,7 +245,7 @@ The plan ports only the bookkeeping. The storage (Metal buffers, address space) 
 | 1c record formats | Windows | 0 | not ported | already checked by a SHA-1 and lengths |
 | 3 compile pools | Windows | 0 | done | one implementation, model-checked |
 | 4a recording arena | Windows | 0 | done | small |
-| 4b ring allocator core | Windows | 0, 4a | M | only if it costs nothing per frame |
+| 4b ring allocator core | Windows | 0, 4a | not started | waits on a frame-time A/B in two games |
 
 ## Risks
 
