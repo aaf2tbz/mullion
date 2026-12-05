@@ -2386,6 +2386,16 @@ WINEMETAL_API uint32_t WMTRustSelfTest(void);
 // where its messages go: `function` gets Mullion's log level and `length` bytes of UTF-8; NULL is stderr
 WINEMETAL_API void WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length));
 
+// which blocks of a recording arena are handed out (rust/pe/src/arena.rs, mullion_pe.h's mullion_arena functions):
+// RecordingArena's bookkeeping. any thread
+struct mullion_arena;
+WINEMETAL_API struct mullion_arena *WMTArenaNew(size_t blocks, size_t usable);
+WINEMETAL_API void WMTArenaFree(struct mullion_arena *arena);
+WINEMETAL_API size_t WMTArenaUsable(const struct mullion_arena *arena);
+WINEMETAL_API void WMTArenaGrow(const struct mullion_arena *arena, size_t usable);
+WINEMETAL_API int32_t WMTArenaAcquire(const struct mullion_arena *arena, size_t count, size_t *first);
+WINEMETAL_API int32_t WMTArenaRelease(const struct mullion_arena *arena, size_t first, size_t count);
+
 // its reader of DXBC containers and signatures (rust/dxbc), which libs/DXBCParser's classes are over: mullion_dxbc.h's
 // functions, there for the Windows modules
 struct mullion_dxbc_signature_info;

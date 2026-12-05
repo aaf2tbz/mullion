@@ -4,5 +4,6 @@
 
 pub use mullion_dxbc;
 
+pub mod arena;
 pub mod log;
 pub mod selftest;

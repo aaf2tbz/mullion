@@ -212,8 +212,12 @@ What exists:
 
 The plan ports only the bookkeeping. The storage (Metal buffers, address space) stays in C++.
 
-- **4a. `RecordingArena`** becomes a Rust bitmap allocator. It is called once per command list, not per draw.
-  Property tests check that runs never overlap and that a release frees exactly what was acquired.
+- **4a. `RecordingArena` (done).** Which blocks are handed out is kept by `rust/pe/src/arena.rs`, under its own
+  lock, and reached through `WMTArena*`. The class keeps the address space and turns bytes into blocks. It is called
+  once per command list, not per draw. A run is now given back only whole and only if the arena gave it: anything
+  else is refused and logged, where the C++ cleared whatever bits it was told to. The crate's tests check random
+  acquires, releases and grows against the first-fit algorithm it replaced: the same runs, none overlapping, and an
+  empty arena once all are released.
 - **4b. `RingBumpState`'s core** becomes a Rust state machine over block numbers, sizes and submission numbers.
   C++ keeps the blocks themselves in a table indexed by those numbers. Property tests check that no block is reused
   before the GPU has passed its last use. It is called per upload and per argument-buffer chunk, so it merges only if
@@ -233,7 +237,7 @@ The plan ports only the bookkeeping. The storage (Metal buffers, address space) 
 | 2b token decoder | both | 2a | done | untrusted input, the largest part |
 | 1c record formats | Windows | 0 | not ported | already checked by a SHA-1 and lengths |
 | 3 compile pools | Windows | 0 | M | one pool, model-checked |
-| 4a recording arena | Windows | 0 | S | small |
+| 4a recording arena | Windows | 0 | done | small |
 | 4b ring allocator core | Windows | 0, 4a | M | only if it costs nothing per frame |
 
 ## Risks

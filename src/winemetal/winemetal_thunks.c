@@ -1531,6 +1531,36 @@ WMTRustSelfTest(void) {
   return mullion_rs_selftest();
 }
 
+WINEMETAL_API struct mullion_arena *
+WMTArenaNew(size_t blocks, size_t usable) {
+  return mullion_arena_new(blocks, usable);
+}
+
+WINEMETAL_API void
+WMTArenaFree(struct mullion_arena *arena) {
+  mullion_arena_free(arena);
+}
+
+WINEMETAL_API size_t
+WMTArenaUsable(const struct mullion_arena *arena) {
+  return mullion_arena_usable(arena);
+}
+
+WINEMETAL_API void
+WMTArenaGrow(const struct mullion_arena *arena, size_t usable) {
+  mullion_arena_grow(arena, usable);
+}
+
+WINEMETAL_API int32_t
+WMTArenaAcquire(const struct mullion_arena *arena, size_t count, size_t *first) {
+  return mullion_arena_acquire(arena, count, first);
+}
+
+WINEMETAL_API int32_t
+WMTArenaRelease(const struct mullion_arena *arena, size_t first, size_t count) {
+  return mullion_arena_release(arena, first, count);
+}
+
 WINEMETAL_API void
 WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length)) {
   mullion_rs_set_log(function);
