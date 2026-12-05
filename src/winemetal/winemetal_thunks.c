@@ -1561,6 +1561,58 @@ WMTArenaRelease(const struct mullion_arena *arena, size_t first, size_t count) {
   return mullion_arena_release(arena, first, count);
 }
 
+WINEMETAL_API const struct mullion_task *
+WMTTaskNew(void (*run)(void *context, uint32_t lane), void (*drop)(void *context), void *context) {
+  return mullion_task_new(run, drop, context);
+}
+
+WINEMETAL_API void
+WMTTaskRelease(const struct mullion_task *task) {
+  mullion_task_release(task);
+}
+
+WINEMETAL_API void
+WMTTaskWait(const struct mullion_task *task) {
+  mullion_task_wait(task);
+}
+
+WINEMETAL_API int32_t
+WMTTaskCancel(const struct mullion_task *task) {
+  return mullion_task_cancel(task);
+}
+
+WINEMETAL_API const struct mullion_pool *
+WMTPoolNew(uint32_t threads, uint32_t background_threads, void (*start)(void)) {
+  return mullion_pool_new(threads, background_threads, start);
+}
+
+WINEMETAL_API void
+WMTPoolSubmit(const struct mullion_pool *pool, const struct mullion_task *task, uint32_t lane) {
+  mullion_pool_submit(pool, task, lane);
+}
+
+WINEMETAL_API struct mullion_scheduler *
+WMTSchedulerNew(void *(*run)(void *task), int32_t (*is_done)(void *task), void (*set_done)(void *task),
+                void (*thread_start)(void), uint32_t threads, uint32_t max_threads) {
+  struct mullion_scheduler_fns functions = {run, is_done, set_done, thread_start};
+  return mullion_scheduler_new(&functions, threads, max_threads);
+}
+
+WINEMETAL_API void
+WMTSchedulerFree(struct mullion_scheduler *scheduler) {
+  mullion_scheduler_free(scheduler);
+}
+
+WINEMETAL_API void
+WMTSchedulerSubmit(const struct mullion_scheduler *scheduler, void *task) {
+  mullion_scheduler_submit(scheduler, task);
+}
+
+WINEMETAL_API uint64_t
+WMTSchedulerRunningThreads(const struct mullion_scheduler *scheduler) {
+  return mullion_scheduler_running_threads(scheduler);
+}
+
 WINEMETAL_API void
 WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length)) {
   mullion_rs_set_log(function);

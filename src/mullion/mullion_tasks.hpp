@@ -2,10 +2,9 @@
 
 #include "thread.hpp"
 #include "util_win32_compat.h"
-#include <atomic>
-#include <queue>
-#include <unordered_map>
+#include <type_traits>
 #include "mullion_qos.hpp"
+#include "winemetal.h"
 
 namespace mullion {
 
@@ -15,140 +14,52 @@ template <typename Task> struct task_trait {
   void set_done(Task task);
 };
 
+// Threads that run tasks which may wait on one another: run_task gives the task back when it is done, or another it
+// must wait for, after which it is run again. Two threads, and one more whenever all are busy as a task comes, up to
+// twice the CPUs. Who runs what is kept in Rust (rust/pe/src/pool.rs, Scheduler)
 template <typename Task> class task_scheduler {
-public:
-  void submit(Task task);
+  static_assert(std::is_pointer_v<Task>, "a task is a pointer");
 
-  task_scheduler();
-  ~task_scheduler();
+public:
+  void
+  submit(Task task) {
+    WMTSchedulerSubmit(scheduler_, task);
+  }
+
+  task_scheduler()
+      : scheduler_(WMTSchedulerNew(&Run, &Done, &SetDone, &ThreadStart, 2,
+                                   mullion::thread::hardware_concurrency() * 2)) {}
+  // its threads end, each after the task it is running; what is queued is left
+  ~task_scheduler() { WMTSchedulerFree(scheduler_); }
+  task_scheduler(const task_scheduler &) = delete;
+  task_scheduler &operator=(const task_scheduler &) = delete;
 
   uint64_t
   get_running_threads() {
-    return running.load(std::memory_order_relaxed);
+    return WMTSchedulerRunningThreads(scheduler_);
   }
 
 private:
-  void worker_func();
+  static void *
+  Run(void *task) {
+    return task_trait<Task>().run_task(static_cast<Task>(task));
+  }
+  static int32_t
+  Done(void *task) {
+    return task_trait<Task>().get_done(static_cast<Task>(task));
+  }
+  static void
+  SetDone(void *task) {
+    task_trait<Task>().set_done(static_cast<Task>(task));
+  }
+  static void
+  ThreadStart() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
+    qos::Compile();
+  }
 
-  mullion::mutex worker_mutex_;
-  mullion::condition_variable worker_cond_;
-  std::queue<Task> task_queue_;
-  std::queue<Task> task_continuation_queue_;
-
-  mullion::mutex deps_mutex_;
-  std::unordered_multimap<Task, Task> task_continuation_;
-
-  std::vector<mullion::thread> workers_;
-
-  std::atomic_bool destroyed = false;
-  std::atomic_uint64_t running = 0;
-  uint64_t threads;
-  uint64_t max_threads;
+  mullion_scheduler *scheduler_;
 };
-
-template <typename Task> task_scheduler<Task>::task_scheduler() {
-  max_threads = mullion::thread::hardware_concurrency() * 2;
-  workers_.reserve(max_threads);
-  threads = 2;
-
-  for (unsigned i = 0; i < threads; i++) {
-    workers_.emplace_back([this]() { worker_func(); });
-  }
-}
-
-template <typename Task> task_scheduler<Task>::~task_scheduler() {
-  {
-    std::lock_guard<mullion::mutex> lock(worker_mutex_);
-    destroyed.store(true);
-    // a running task can submit a dependency while the workers are being joined
-    max_threads = threads;
-  }
-  worker_cond_.notify_all();
-
-  for (auto &worker : workers_) {
-    if (worker.joinable())
-      worker.join();
-  }
-
-  workers_.clear();
-}
-
-template <typename Task>
-void
-task_scheduler<Task>::worker_func() {
-  struct task_trait<Task> task_trait;
-  std::vector<Task> continuation_buffer;
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-  // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
-  qos::Compile();
-  while (!destroyed.load()) {
-    Task task;
-    {
-      std::unique_lock<mullion::mutex> lock(worker_mutex_);
-
-      if (task_queue_.empty() && task_continuation_queue_.empty()) {
-        worker_cond_.wait(lock, [this]() {
-          return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
-        });
-      }
-
-      if (!task_continuation_queue_.empty()) {
-        task = task_continuation_queue_.front();
-        task_continuation_queue_.pop();
-      } else if (!task_queue_.empty()) {
-        task = task_queue_.front();
-        task_queue_.pop();
-      } else {
-        break;
-      }
-    }
-    running.fetch_add(1, std::memory_order_relaxed);
-    while (true) {
-      Task continuation = task_trait.run_task(task);
-      if (continuation == task) {
-        {
-          std::unique_lock<mullion::mutex> lock(deps_mutex_);
-          auto range = task_continuation_.equal_range(continuation);
-          for (auto itr = range.first; itr != range.second; ++itr) {
-            continuation_buffer.push_back(itr->second);
-          }
-          task_continuation_.erase(range.first, range.second);
-          task_trait.set_done(continuation);
-        }
-        {
-          std::unique_lock<mullion::mutex> lock(worker_mutex_);
-          for (auto &task : continuation_buffer) {
-            task_continuation_queue_.push(task);
-          }
-        }
-        worker_cond_.notify_all();
-        continuation_buffer.clear();
-      } else {
-        std::unique_lock<mullion::mutex> lock(deps_mutex_);
-        // spurious dependency
-        if (task_trait.get_done(continuation)) {
-          continue;
-        }
-        task_continuation_.insert({continuation, task});
-      }
-      break;
-    }
-    running.fetch_sub(1, std::memory_order_relaxed);
-  }
-};
-
-template <typename Task>
-void
-task_scheduler<Task>::submit(Task task) {
-  std::unique_lock<mullion::mutex> lock(worker_mutex_);
-  task_queue_.push(task);
-
-  if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
-    workers_.emplace_back([this]() { worker_func(); });
-    threads++;
-  }
-
-  worker_cond_.notify_one();
-}
 
 }; // namespace mullion

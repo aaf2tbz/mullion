@@ -423,6 +423,12 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace --all-features
 
+      # the compile pools under every interleaving of their threads (rust/pe/src/pool/tests.rs)
+      - name: Model check
+        run: cargo test --locked -p mullion-pe --release pool
+        env:
+          RUSTFLAGS: --cfg loom
+
   # x86_64 and the x86 WoW64 half, with GCC
   build-gcc-release-windows-cross:
     # on a schedule or by hand the toolchains are made in this run: the build waits for them (a pull request skips them

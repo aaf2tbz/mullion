@@ -2396,6 +2396,29 @@ WINEMETAL_API void WMTArenaGrow(const struct mullion_arena *arena, size_t usable
 WINEMETAL_API int32_t WMTArenaAcquire(const struct mullion_arena *arena, size_t count, size_t *first);
 WINEMETAL_API int32_t WMTArenaRelease(const struct mullion_arena *arena, size_t first, size_t count);
 
+// the compile threads (rust/pe/src/pool.rs, mullion_pe.h's task, pool and scheduler functions, which say what each
+// does): Direct3D 12's deferred pipelines (DeferredPipeline) and Direct3D 11's task scheduler (task_scheduler). any
+// thread
+#define WMT_LANE_NORMAL 0u
+#define WMT_LANE_BACKGROUND 1u
+struct mullion_task;
+struct mullion_pool;
+struct mullion_scheduler;
+WINEMETAL_API const struct mullion_task *WMTTaskNew(void (*run)(void *context, uint32_t lane),
+                                                    void (*drop)(void *context), void *context);
+WINEMETAL_API void WMTTaskRelease(const struct mullion_task *task);
+WINEMETAL_API void WMTTaskWait(const struct mullion_task *task);
+WINEMETAL_API int32_t WMTTaskCancel(const struct mullion_task *task);
+WINEMETAL_API const struct mullion_pool *WMTPoolNew(uint32_t threads, uint32_t background_threads,
+                                                    void (*start)(void));
+WINEMETAL_API void WMTPoolSubmit(const struct mullion_pool *pool, const struct mullion_task *task, uint32_t lane);
+WINEMETAL_API struct mullion_scheduler *WMTSchedulerNew(void *(*run)(void *task), int32_t (*is_done)(void *task),
+                                                        void (*set_done)(void *task), void (*thread_start)(void),
+                                                        uint32_t threads, uint32_t max_threads);
+WINEMETAL_API void WMTSchedulerFree(struct mullion_scheduler *scheduler);
+WINEMETAL_API void WMTSchedulerSubmit(const struct mullion_scheduler *scheduler, void *task);
+WINEMETAL_API uint64_t WMTSchedulerRunningThreads(const struct mullion_scheduler *scheduler);
+
 // its reader of DXBC containers and signatures (rust/dxbc), which libs/DXBCParser's classes are over: mullion_dxbc.h's
 // functions, there for the Windows modules
 struct mullion_dxbc_signature_info;

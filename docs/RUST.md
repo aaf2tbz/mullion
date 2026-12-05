@@ -178,24 +178,31 @@ Two pools, built separately, with different rules:
 | Priority | `THREAD_PRIORITY_TIME_CRITICAL` | below normal; a background lane at lowest |
 | Model | tasks with continuations (a task returns another to wait for) | queued pipelines; the first draw runs one itself if no thread has started it, or waits |
 
-The plan:
+Done: both run on `rust/pe/src/pool.rs`, reached through `WMTTask*`, `WMTPool*` and `WMTScheduler*`.
 
-- **One scheduler crate in `winemetal.dll`.** Its C interface:
-  - submit a function and context with a priority and a lane
-  - add a dependency between tasks (D3D11's continuations)
-  - wait on a task, running it on the waiting thread if it hasn't started (D3D12's `Wait`)
-  - cancel a task that hasn't started
-- **Thread priority and QoS** are set through a function the C++ side passes, since `qos::Compile` and
-  `qos::Background` go through the Wine bridge.
-- **Model checking with `loom`:**
-  - a wait racing a worker for the same task
-  - cancelling queued and running tasks
-  - the background lane's thread cap
-  - a process exiting with work still queued (the D3D12 pool is never destroyed)
-- **A decision to make before porting:** which priorities the merged pool uses. Direct3D 11's compile threads run
-  time-critical, above the game's own render thread; Direct3D 12's run below normal.
-- **Measure** pipeline waits (`MULLION_PIPELINE_WAITS=1`) and load times on one Direct3D 11 and one Direct3D 12 game,
-  before and after. The pool must be no slower.
+- **`DeferredPipeline`** is a `Task` and Direct3D 12's threads a `Pool`. A task's work runs once, on a pool thread or
+  on the first thread that waits; cancelling drops work that has not begun and waits for work under way. The task
+  holds the function it runs, so a job nobody keeps is still made. The class keeps its `done_` flag, so a draw of a
+  pipeline already made calls nothing.
+- **`task_scheduler`** is a `Scheduler`: tasks whose run returns another task to wait for, with the same growth from
+  2 threads to twice the CPUs.
+- **The priorities did not change.** This was the decision to make, and it was made for no change: Direct3D 12's
+  threads are below normal, lowest for the background lane, and Direct3D 11's are time-critical, as before. Each
+  pool sets them through a function the C++ side gives, since `qos::Compile` and `qos::Background` go through the
+  Wine bridge. So there are two pools of one implementation, not one pool. Merging them, or lowering Direct3D 11's
+  priority, changes how games pace and needs the measurement below first.
+- **Model checking with `loom`** (`rust/pe/src/pool/tests.rs`, run in CI with `--cfg loom`), under every interleaving
+  of up to 3 preemptions:
+  - a wait racing a pool thread, and two waits, for one task: run once, done when the wait returns
+  - a cancel racing a pool thread: dropped once, and nothing of it under way afterwards
+  - a task its owner let go, made by the pool
+  - the background lane's cap, with the normal lane queued beside it
+  - a Direct3D 11 task run again when what it needs is done, whichever was submitted first, with one thread and two
+  - A lost wakeup put into the scheduler on purpose was found by the last of these.
+- **Not measured:** pipeline waits (`MULLION_PIPELINE_WAITS=1`) and load times in a Direct3D 11 and a Direct3D 12
+  game, before and after. The scheduling is the same; what is new is one call into `winemetal.dll` per queued
+  pipeline and per first wait.
+- A process may still end with work queued: Direct3D 12's pool is never destroyed.
 
 ## Phase 4: the sub-allocators' bookkeeping
 
@@ -236,7 +243,7 @@ The plan ports only the bookkeeping. The storage (Metal buffers, address space) 
 | 2a container and signatures | both | 0 for Windows callers | done | untrusted input |
 | 2b token decoder | both | 2a | done | untrusted input, the largest part |
 | 1c record formats | Windows | 0 | not ported | already checked by a SHA-1 and lengths |
-| 3 compile pools | Windows | 0 | M | one pool, model-checked |
+| 3 compile pools | Windows | 0 | done | one implementation, model-checked |
 | 4a recording arena | Windows | 0 | done | small |
 | 4b ring allocator core | Windows | 0, 4a | M | only if it costs nothing per frame |
 
