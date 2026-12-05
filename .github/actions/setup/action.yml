@@ -132,3 +132,12 @@ runs:
           echo "CCACHE_KEY=$CCACHE_KEY"
         } >> "$GITHUB_ENV"
         ccache -z
+
+    # the shader cache (src/winemetal/unix/shader-cache) is Rust, built for the native side's architecture
+    - shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        case "$ARCH" in x86_64) target=x86_64-apple-darwin ;; *) target=aarch64-apple-darwin ;; esac
+        rustup target add "$target"
+        rustup show active-toolchain

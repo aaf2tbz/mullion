@@ -1,5 +1,7 @@
 subdir('util')
 subdir('airconv')
+# the Mac side's Rust, for nativemetal or winemetal.so
+subdir('winemetal/unix/shader-cache')
 
 if not mullion_crossbuild
 subdir('nativemetal')

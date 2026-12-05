@@ -16,13 +16,13 @@ winemetal_ld_args = [
 
 winemetal_lib = static_library('winemetal', winemetal_src,
   dependencies        : [ airconv_dep_darwin ],
-  include_directories : [ mullion_include_path, include_directories('.') ],
+  include_directories : [ mullion_include_path, include_directories('.'), shader_cache_inc ],
   c_args              : ['-ObjC'],
 )
 
 # The frameworks ride along to whatever links this, i.e. the single dylib.
 winemetal_dep = declare_dependency(
-  link_with           : [ winemetal_lib ],
+  link_with           : [ winemetal_lib, shader_cache_lib ],
   include_directories : [ include_directories('../winemetal') ],
   link_args           : winemetal_ld_args,
 )

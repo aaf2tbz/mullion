@@ -1,12 +1,12 @@
 #import <Foundation/Foundation.h>
-#include <os/lock.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include "sqlite3.h"
+#include <sys/file.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
+#include "mullion_shader_cache.h"
 
+// the objects the Windows side holds (obj_handle_t): the store itself is shader-cache's (Rust)
 @interface CacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
 - (dispatch_data_t)get:(NSData *)key;
@@ -16,52 +16,6 @@
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
 - (void)set:(NSData *)key value:(dispatch_data_t)value;
 @end
-
-// a connection to the store with the lookup prepared on it. connections are opened without SQLite's own mutexes, so
-// each is used by one thread at a time
-struct reader_connection {
-  sqlite3 *db;
-  sqlite3_stmt *stmt;
-};
-
-// how many connections a reader keeps open between lookups: those of more threads than that looking up at once are
-// opened and closed around their lookups
-enum { kReaderConnections = 8 };
-
-@interface CacheReader () {
-  NSString *_dbPath;
-  NSString *_sqlGet;
-  // the connections no lookup is using. a lookup takes one, or opens another when all are taken, so the lookups of
-  // different threads do not wait for each other
-  os_unfair_lock _lock;
-  struct reader_connection _idle[kReaderConnections];
-  unsigned _idle_count;
-}
-@end
-
-static bool
-reader_open(NSString *path, NSString *sql, struct reader_connection *connection) {
-  connection->db = NULL;
-  connection->stmt = NULL;
-  if (sqlite3_open_v2([path fileSystemRepresentation], &connection->db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) !=
-      SQLITE_OK) {
-    NSLog(@"[CacheReader] Failed to open DB: %s", sqlite3_errmsg(connection->db));
-    sqlite3_close(connection->db);
-    return false;
-  }
-  if (sqlite3_prepare_v2(connection->db, sql.UTF8String, -1, &connection->stmt, NULL) != SQLITE_OK) {
-    NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(connection->db));
-    sqlite3_close(connection->db);
-    return false;
-  }
-  return true;
-}
-
-static void
-reader_close(struct reader_connection connection) {
-  sqlite3_finalize(connection.stmt);
-  sqlite3_close(connection.db);
-}
 
 NSString *
 resolve_cache_dir(NSString *path, bool path_is_file) {
@@ -83,218 +37,66 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
   return path;
 }
 
-// what one converter version stored is a file of its own beside the name asked for: "shaders.db" at version 7 is
-// "shaders.v7.db"
-static NSString *
-versioned(NSString *path, uint64_t version) {
-  return [[[path stringByDeletingPathExtension] stringByAppendingFormat:@".v%llu", version]
-      stringByAppendingPathExtension:path.pathExtension];
+@interface CacheReader () {
+  MullionCacheReader *_reader;
 }
-
-// the version a cache file's name gives right after its stem ("v130" of "shaders_400.v130.db" after "shaders_400."),
-// 0 for one from before versions (the stem's name itself)
-static uint64_t
-name_version(NSString *name, NSString *stem) {
-  const char *rest = [name UTF8String] + [stem lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-  return rest[0] == 'v' ? strtoull(rest + 1, NULL, 10) : 0;
-}
-
-// no version reads what another stored, so a store that kept each grew by a whole version's conversions at every new
-// one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. a newer
-// version's stay: two runtimes of different Mullions can share a game's cache (MetalSharp's FEX and x86_64 builds),
-// and the older one would otherwise remove the newer one's at every switch between them. a process that still has
-// one open keeps it until it ends
-static void
-remove_other_versions(NSString *stem, NSString *kept) {
-  NSString *directory = [stem stringByDeletingLastPathComponent];
-  NSString *stem_name = [stem lastPathComponent], *kept_name = [kept lastPathComponent];
-  uint64_t version = name_version(kept_name, stem_name);
-  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil])
-    if ([name hasPrefix:stem_name] && ![name hasPrefix:kept_name] && name_version(name, stem_name) < version)
-      unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
-}
+@end
 
 @implementation CacheReader
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
-    _lock = OS_UNFAIR_LOCK_INIT;
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
       NSLog(@"[CacheReader] Failed to resolve cache path");
       [self release];
       return nil;
     }
-    _dbPath = [versioned(dbPath, version) copy];
-    _sqlGet = [[NSString alloc] initWithFormat:@"SELECT value FROM cache_%llu WHERE key = ?;", version];
-    // the first connection tells whether the store can be read at all
-    if (!reader_open(_dbPath, _sqlGet, &_idle[0])) {
+    _reader = mullion_cache_reader_open([dbPath fileSystemRepresentation], version);
+    if (!_reader) {
       [self release];
       return nil;
     }
-    _idle_count = 1;
   }
   return self;
 }
 
 - (dispatch_data_t)get:(NSData *)key {
-  struct reader_connection connection;
-  os_unfair_lock_lock(&_lock);
-  bool taken = _idle_count > 0;
-  if (taken)
-    connection = _idle[--_idle_count];
-  os_unfair_lock_unlock(&_lock);
-  if (!taken && !reader_open(_dbPath, _sqlGet, &connection))
+  uint8_t *bytes = NULL;
+  size_t length = 0;
+  if (!mullion_cache_reader_get(_reader, key.bytes, key.length, &bytes, &length))
     return nil;
-
-  int rc = sqlite3_bind_blob64(connection.stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-  if (rc == SQLITE_OK)
-    rc = sqlite3_step(connection.stmt);
-  dispatch_data_t result = nil;
-  if (rc == SQLITE_ROW) {
-    // the value is SQLite's until the statement is reset, and the caller keeps it for as long as the function made
-    // of it lives: it is copied out, and the connection given back
-    const void *bytes = sqlite3_column_blob(connection.stmt, 0);
-    if (!bytes && sqlite3_errcode(connection.db) == SQLITE_NOMEM)
-      rc = SQLITE_NOMEM;
-    else
-      result = dispatch_data_create(bytes, sqlite3_column_bytes(connection.stmt, 0), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  }
-  if (rc != SQLITE_ROW && rc != SQLITE_DONE)
-    NSLog(@"[CacheReader] Lookup failed (%d): %s", rc, sqlite3_errmsg(connection.db));
-  // the reset ends the read, so the next lookup on the connection sees what was written since
-  sqlite3_reset(connection.stmt);
-  sqlite3_clear_bindings(connection.stmt);
-
-  os_unfair_lock_lock(&_lock);
-  bool kept = _idle_count < kReaderConnections;
-  if (kept)
-    _idle[_idle_count++] = connection;
-  os_unfair_lock_unlock(&_lock);
-  if (!kept)
-    reader_close(connection);
-  return result;
+  // the caller keeps the value for as long as the function made of it lives: the store's copy is handed over, and
+  // freed with the data
+  return dispatch_data_create(bytes, length, NULL, ^{
+    mullion_cache_free(bytes, length);
+  });
 }
 
 - (void)dealloc {
-  for (unsigned i = 0; i < _idle_count; i++)
-    reader_close(_idle[i]);
-  [_dbPath release];
-  [_sqlGet release];
+  mullion_cache_reader_close(_reader);
   [super dealloc];
 }
 
 @end
 
 @interface CacheWriter () {
-  sqlite3 *_db;
-  sqlite3_stmt *_stmt, *_delete_stmt;
-  int _lock_fd;
+  const MullionCacheWriter *_writer;
 }
-- (void)write:(NSData *)key value:(dispatch_data_t)value;
 @end
-
-static dispatch_queue_t write_queue;
-
-// a process that ends in order writes what it still has queued; one that is killed loses that, and converts it again
-static void
-finish_writes(void) {
-  dispatch_sync(write_queue, ^{
-  });
-}
-
-// the queue every writer's writes go through, one after another in the order they were asked for, so that the thread
-// that converted a shader does not wait for the store
-static dispatch_queue_t
-writes(void) {
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    write_queue = dispatch_queue_create(
-        "mullion.shader-cache.writes", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)
-    );
-    atexit(finish_writes);
-  });
-  return write_queue;
-}
 
 @implementation CacheWriter
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
-    _lock_fd = -1;
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
-      NSLog(@"[CacheReader] Failed to resolve cache path");
+      NSLog(@"[CacheWriter] Failed to resolve cache path");
       [self release];
       return nil;
     }
-
-    // those of the name itself among them: a store from before a version had its own
-    remove_other_versions([[dbPath stringByDeletingPathExtension] stringByAppendingString:@"."],
-                          versioned(dbPath, version));
-    dbPath = versioned(dbPath, version);
-    NSString *lockPath = [dbPath stringByAppendingString:@"-lock"];
-    _lock_fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
-    if (_lock_fd < 0) {
-      NSLog(@"[CacheWriter] Failed to open file for locking %@", lockPath);
-      [self release];
-      return nil;
-    }
-    while (flock(_lock_fd, LOCK_EX)) {
-      if (errno == EINTR)
-        continue;
-      NSLog(@"[CacheWriter] Failed to lock DB: %s", strerror(errno));
-      [self release];
-      return nil;
-    }
-
-    if (sqlite3_open_v2(
-            [dbPath fileSystemRepresentation], &_db, //
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL
-        ) != SQLITE_OK) {
-      NSLog(@"[CacheWriter] Failed to open DB: %s", sqlite3_errmsg(_db));
-      [self release];
-      return nil;
-    }
-
-    sqlite3_stmt *mode = NULL;
-    int rc = sqlite3_prepare_v2(_db, "PRAGMA journal_mode=WAL;", -1, &mode, NULL);
-    if (rc == SQLITE_OK)
-      rc = sqlite3_step(mode);
-    const char *journal = rc == SQLITE_ROW ? (const char *)sqlite3_column_text(mode, 0) : NULL;
-    bool wal = journal && sqlite3_stricmp(journal, "wal") == 0;
-    if (!wal)
-      NSLog(@"[CacheWriter] Failed to enable WAL: %s", journal ? journal : sqlite3_errmsg(_db));
-    sqlite3_finalize(mode);
-    if (!wal) {
-      [self release];
-      return nil;
-    }
-    if (sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL) != SQLITE_OK) {
-      NSLog(@"[CacheWriter] Failed to set synchronous=NORMAL: %s", sqlite3_errmsg(_db));
-      [self release];
-      return nil;
-    }
-
-    NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
-    NSString *sqlCreate = [NSString stringWithFormat:@"CREATE TABLE IF NOT EXISTS %@ ("
-                                                      "key BLOB PRIMARY KEY, "
-                                                      "value BLOB NOT NULL);",
-                                                     tableName];
-
-    char *errMsg = NULL;
-    if (sqlite3_exec(_db, sqlCreate.UTF8String, NULL, NULL, &errMsg) != SQLITE_OK) {
-      NSLog(@"[CacheWriter] Failed to create table: %s", errMsg);
-      sqlite3_free(errMsg);
-    }
-
-    flock(_lock_fd, LOCK_UN);
-
-    NSString *sqlSet = [NSString stringWithFormat:@"INSERT OR REPLACE INTO %@ (key, value) VALUES (?, ?);", tableName];
-    NSString *sqlDelete = [NSString stringWithFormat:@"DELETE FROM %@ WHERE key = ?;", tableName];
-    if (sqlite3_prepare_v2(_db, sqlSet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(_db, sqlDelete.UTF8String, -1, &_delete_stmt, NULL) != SQLITE_OK) {
-      NSLog(@"[CacheWriter] Failed to prepare write: %s", sqlite3_errmsg(_db));
+    _writer = mullion_cache_writer_open([dbPath fileSystemRepresentation], version);
+    if (!_writer) {
       [self release];
       return nil;
     }
@@ -302,58 +104,18 @@ writes(void) {
   return self;
 }
 
+// queued on the store's write thread, so that the thread that converted a shader does not wait for the store
 - (void)set:(NSData *)key value:(dispatch_data_t)value {
-  [key retain];
-  if (value)
-    dispatch_retain(value);
-  // the queue can outlive its caller: keep the writer until the block has run
-  CacheWriter *writer = [self retain];
-  dispatch_async(writes(), ^{
-    [writer write:key value:value];
-    [key release];
-    if (value)
-      dispatch_release(value);
-    [writer release];
-  });
-}
-
-- (void)write:(NSData *)key value:(dispatch_data_t)value {
-  while (flock(_lock_fd, LOCK_EX)) {
-    if (errno == EINTR)
-      continue;
-    NSLog(@"[CacheWriter] Failed to lock DB: %s", strerror(errno));
-    return;
-  }
-  sqlite3_stmt *stmt = value ? _stmt : _delete_stmt;
-  sqlite3_reset(stmt);
-  sqlite3_clear_bindings(stmt);
-  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-
   const void *bytes = NULL;
   size_t length = 0;
   dispatch_data_t flat = value ? dispatch_data_create_map(value, &bytes, &length) : NULL;
-  if (value)
-    sqlite3_bind_blob64(stmt, 2, bytes, length, SQLITE_STATIC);
-
-  if (sqlite3_step(stmt) != SQLITE_DONE)
-    NSLog(@"[CacheWriter] Failed to write: %s", sqlite3_errmsg(_db));
-
-  // SQLITE_STATIC borrows both blobs: reset finishes the statement before either is released
-  sqlite3_reset(stmt);
+  mullion_cache_writer_set(_writer, key.bytes, key.length, value ? bytes : NULL, length);
   if (flat)
     dispatch_release(flat);
-  flock(_lock_fd, LOCK_UN);
 }
 
 - (void)dealloc {
-  if (_stmt)
-    sqlite3_finalize(_stmt);
-  if (_delete_stmt)
-    sqlite3_finalize(_delete_stmt);
-  if (_db)
-    sqlite3_close(_db);
-  if (_lock_fd >= 0)
-    close(_lock_fd);
+  mullion_cache_writer_close(_writer);
   [super dealloc];
 }
 
@@ -419,7 +181,7 @@ _WMTRemoveOtherVersions(void *obj) {
   @autoreleasepool {
     NSString *stem = resolve_cache_dir([NSString stringWithUTF8String:params->stem.ptr], true);
     if (stem)
-      remove_other_versions(stem, [NSString stringWithUTF8String:params->kept.ptr]);
+      mullion_cache_remove_other_versions([stem fileSystemRepresentation], params->kept.ptr);
   }
   return 0;
 }

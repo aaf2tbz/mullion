@@ -1,0 +1,218 @@
+# Porting parts of Mullion to Rust
+
+This is the plan for moving four parts of Mullion from C and C++ to Rust: the shader bytecode front end, the caches
+and their record formats, the compile thread pools, and the sub-allocators' bookkeeping. It says what each part is
+today, where the line between Rust and C++ falls, the order of the work, and what has to be true before each step's
+C++ goes.
+
+Rust goes where Mullion reads bytes it did not write (game bytecode, files on disk) or coordinates threads. C++ stays
+where the code is built on LLVM's C++ API, on COM, or on hot paths that live by inlining. Nothing here changes what a
+game sees.
+
+## Where Rust code lives
+
+Mullion has two halves, and each gets Rust its own way.
+
+| Half | Built for | Rust targets | Rust code linked into |
+|---|---|---|---|
+| Mac | the Mac side of the cross build, and the native build | `aarch64-apple-darwin`, `x86_64-apple-darwin` | `winemetal.so`; `libmullion-native.dylib` |
+| Windows, x86_64 | `build-win64.txt` (MinGW-w64 GCC) | `x86_64-pc-windows-gnu` | `winemetal.dll` |
+| Windows, x86 | `build-win32.txt` (MinGW-w64 GCC) | `i686-pc-windows-gnu` | `winemetal.dll` |
+| Windows, ARM64X | `build-arm64ec.txt` (llvm-mingw, `-marm64x`) | `arm64ec-pc-windows-msvc` and `aarch64-pc-windows-gnullvm`, one per half | `winemetal.dll` |
+
+- **One home per half.** Every Windows module (`d3d11`, `d3d12`, `dxgi`, `mullion`) already links `winemetal.dll`, so
+  all Windows-side Rust goes into it and is exported as C functions. One copy of Rust's standard library per process,
+  not one per DLL.
+- **C interfaces only.** Each crate has a hand-written C header beside it, as `shader-cache/include` does. No C++ or
+  Rust types cross the line; structures that do are `#[repr(C)]` with size asserts on both sides.
+- **`panic = "abort"`.** Nothing unwinds across the line.
+- **No thread-locals or `std::thread::current` on exit paths.** At process exit the exiting thread's Rust
+  thread-locals are gone, and std's channels and `thread::current` need them. The shader store's first write queue
+  aborted every process at exit this way; its tests caught it, its types did not.
+- **Logging** goes through Mullion's logger: the C side passes a log function at start, so Rust's messages land in the
+  same log with the same levels.
+
+## Phase 0: the Windows side's toolchain
+
+Phases 1 to 3 each need some Rust in `winemetal.dll`, so this comes first.
+
+1. **Generalise `cargo-build.sh`** to take the meson cross file's triple(s) and write one static library per half.
+   The ARM64X build runs cargo twice and passes both libraries to the link, which `-marm64x` already sorts by half.
+2. **ARM64X specifics**, found with a probe DLL (Rust's standard library, threads and a mutex, run under Wine from an
+   x86_64 and an arm64 program, both correct):
+   - The `arm64ec-pc-windows-msvc` standard library names MSVC's C++ `type_info` vtable, which MinGW lacks. A
+     one-line stub satisfies it: only C++ exception catching reads it, and `panic = "abort"` never catches. It must
+     be rechecked with each Rust release.
+   - The arm64 half needs `libunwind` linked statically (`-static`), as Mullion links its DLLs already, or the DLL
+     does not load in arm64 programs.
+3. **Open question: Rust's standard library in a Wine builtin DLL.** `winemetal.dll` is linked against `winecrt0`
+   and post-processed with `winebuild --builtin`; the probe was an ordinary MinGW DLL. Rust's thread-local
+   destructors on Windows hang off the image's TLS callbacks. Before anything else in this phase lands, a trivial Rust
+   export in `winemetal.dll` must be called from a thread that exits, in all three Windows builds, under Wine.
+4. **CI and MetalSharp:** `rustup target add` for each job's targets (the setup action already does the Mac one), the
+   same in MetalSharp Wine's Mullion build, and Rust in `README.md`'s build requirements.
+5. **Dependencies:** decide between fetching crates at build time (fine in CI) and `cargo vendor` (needed if release
+   builds must work offline). Every dependency's licence must be compatible with the LGPL.
+
+**Done when** each Windows build's `winemetal.dll` exports a Rust function that `d3d11.dll` calls in a test, and
+CI builds all four flavours.
+
+## Phase 1: caches and their records
+
+The lowest-risk part, and partly done.
+
+### 1a. The shader store (done, on branch `rust/shader-cache`)
+
+`src/winemetal/unix/shader-cache` holds the SQLite store that converted shaders, reflection and replay records live
+in. `cache.c` keeps the Objective-C objects the Windows side holds and calls the crate. Checked so far:
+
+- 8 Rust tests, including 24 threads reading while writes queue, and a clean exit.
+- Real stores written by the C version read back byte for byte, through the real Objective-C classes.
+- `winemetal.so` (ARM64EC cross build) and `libmullion-native.dylib` (native build) both link it, with Rust's own
+  symbols kept private.
+
+Left before merging: a game run with a cold and a warm cache, the full x86_64 build, and CI.
+
+### 1b. Metal cache folder upkeep (Mac side)
+
+`remove_archive_folders` and `limit_cache_folders` in `cache.c` walk folders, take `flock`s and delete files, on
+background queues. They move into the same crate. Tests use temporary folders with lock files held by a child process.
+
+### 1c. Record formats (Windows side, after Phase 0)
+
+Two record formats are written and read with `memcpy`:
+
+- **Pipeline replay records** (`d3d12_pipeline_replay.cpp`, `Serialize` and `Make`): whole
+  `D3D12_*_PIPELINE_STATE_DESC` structures with their pointers cleared, plus blobs. The reader checks lengths, but
+  nothing checks the record itself: a record damaged on disk is made into a pipeline with whatever enum values it holds.
+- **Reflection records** (`mullion_shader_cache.cpp`): a header, a layout signature and a SHA-1 of the body.
+
+The plan:
+
+- A crate owns both byte formats: it encodes from, and decodes into, flat `#[repr(C)]` structures. C++ builds the
+  D3D12 descriptions from those, so COM and Direct3D types stay on the C++ side.
+- Replay records gain a checksum and a format version bump (`kFormat` 2). Decoding checks every enum against its
+  range, so a damaged record is dropped instead of made.
+- **Differential test:** every record in a real game's store is decoded by both readers and compared before the C++
+  reader goes. Both decoders are fuzzed (`cargo fuzz`), seeded from those records.
+
+**Done when** a replay run of a D3D12 game makes the same number of pipelines with no failures before and after, and
+the fuzzers run clean for an hour each.
+
+## Phase 2: the DXBC front end
+
+The largest safety gain: this code reads bytecode that ships with games.
+
+Today a DXBC shader goes through four layers:
+
+1. `CDXBCParser` (`libs/DXBCParser/BlobContainer.cpp`): the container and its parts.
+2. `CSignatureParser` and `CSignatureParser5` (`DXBCUtils.cpp`): input, output and patch signatures.
+3. `CShaderCodeParser` and `CInstruction` (`ShaderBinary.cpp`): the token stream, decoded.
+4. `readInstruction` (`airconv/dxbc_instructions.cpp`) and `read_control_flow` (`airconv/dxbc_converter_cfg.cpp`):
+   Mullion's own instruction form and basic blocks, which the LLVM side builds IR from.
+
+Layers 1 to 3 are a 7,100-line library from Microsoft. It is used on both halves: by airconv on the Mac, and by
+Direct3D 11 and 12 on Windows (input layouts, pipeline creation, root signatures, state objects, stream output).
+
+- **2a. Container and signatures.** A `dxbc` crate replaces layers 1 and 2 behind C++ wrappers with today's class
+  names and methods, so call sites barely change. It is built for both halves: Mac callers link it directly, Windows
+  callers through `winemetal.dll`.
+- **2b. The token decoder.** The crate decodes the token stream into an array of `#[repr(C)]` instructions mirroring
+  what `CInstruction` and `COperand` give `readInstruction` today. Only `readInstruction`'s input changes; its
+  2,200 lines of mapping do not.
+- **Tests, at each step:**
+  - The test corpus and a dumped game corpus (3,439 shaders from one Unreal Engine 5 game exist from the LLVM 23 port)
+    are decoded by both implementations and compared field by field.
+  - The converter's AIR output must be byte-identical with either front end. That is the strongest check, and it means
+    `AIRCONV_VERSION` does not change.
+  - `cargo fuzz` on the container, signature and token decoders, seeded from the corpus, with limits on nesting and
+    instruction counts.
+- **Switch-over:** both front ends ship for one release behind `MULLION_DXBC_RUST` (default on, `0` for the old one),
+  then `libs/DXBCParser` goes.
+- **2c, later and optional:** move `readInstruction`'s mapping into Rust as well.
+- **Not in this plan: DXIL.** LLVM reads DXIL itself (`dxil_converter.cpp`, `parseBitcodeFile`), and the converter
+  rewrites LLVM's IR in place. Replacing that would mean a new bitcode reader and IR. The real DXIL problem, malformed
+  input reaching `report_fatal_error` and ending the game (`dxil_converter.cpp`, `dxil_pointee`), is fixed in C++ by
+  returning errors.
+
+## Phase 3: the compile thread pools
+
+Two pools, built separately, with different rules:
+
+| | Direct3D 11 (`mullion_tasks.hpp`) | Direct3D 12 (`d3d12_deferred_pipeline.hpp`) |
+|---|---|---|
+| Threads | 2, growing to 2× the CPUs | the CPUs minus one, fixed |
+| Priority | `THREAD_PRIORITY_TIME_CRITICAL` | below normal; a background lane at lowest |
+| Model | tasks with continuations (a task returns another to wait for) | queued pipelines; the first draw runs one itself if no thread has started it, or waits |
+
+The plan:
+
+- **One scheduler crate in `winemetal.dll`.** Its C interface:
+  - submit a function and context with a priority and a lane
+  - add a dependency between tasks (D3D11's continuations)
+  - wait on a task, running it on the waiting thread if it hasn't started (D3D12's `Wait`)
+  - cancel a task that hasn't started
+- **Thread priority and QoS** are set through a function the C++ side passes, since `qos::Compile` and
+  `qos::Background` go through the Wine bridge.
+- **Model checking with `loom`:**
+  - a wait racing a worker for the same task
+  - cancelling queued and running tasks
+  - the background lane's thread cap
+  - a process exiting with work still queued (the D3D12 pool is never destroyed)
+- **A decision to make before porting:** which priorities the merged pool uses. Direct3D 11's compile threads run
+  time-critical, above the game's own render thread; Direct3D 12's run below normal.
+- **Measure** pipeline waits (`MULLION_PIPELINE_WAITS=1`) and load times on one Direct3D 11 and one Direct3D 12 game,
+  before and after. The pool must be no slower.
+
+## Phase 4: the sub-allocators' bookkeeping
+
+What exists:
+
+- **`RingBumpState`** (`mullion_ring_bump_allocator.hpp`): 8 instances, in the command queue (staging, temporary
+  copies, argument buffers, CPU commands, reference tracking), the resource initializer and Direct3D 11 deferred
+  contexts. A FIFO of blocks, reused once the GPU has passed their last use, and freed after 300 submissions unused.
+- **`RecordingArena`** (`d3d12_recording_arena.hpp`): first-fit over a bitmap of blocks of reserved address space,
+  for Direct3D 12 command recording.
+- **`Allocation` reference counting** and `AllocationRefTracking`: per resource use, on the encoding path.
+- **Descriptor heaps:** no allocator. The application places descriptors itself, and handles carry the heap's
+  address in their bits, as Direct3D 12's handle model requires.
+
+The plan ports only the bookkeeping. The storage (Metal buffers, address space) stays in C++.
+
+- **4a. `RecordingArena`** becomes a Rust bitmap allocator. It is called once per command list, not per draw.
+  Property tests check that runs never overlap and that a release frees exactly what was acquired.
+- **4b. `RingBumpState`'s core** becomes a Rust state machine over block numbers, sizes and submission numbers.
+  C++ keeps the blocks themselves in a table indexed by those numbers. Property tests check that no block is reused
+  before the GPU has passed its last use. It is called per upload and per argument-buffer chunk, so it merges only if
+  a frame-time A/B on two games shows no difference beyond noise; otherwise it stays in C++.
+- **Not ported:** descriptor heaps and `Allocation` reference counting. They are the hottest paths. A call across
+  the C/Rust line can't be inlined, and CI builds the x86_64 and x86 Windows halves with GCC, so cross-language
+  link-time optimisation isn't available there.
+
+## Order and size
+
+| Step | Half | Needs | Size | Payoff |
+|---|---|---|---|---|
+| 1a shader store | Mac | | done | concurrency checked by the compiler and tests |
+| 0 Windows toolchain | Windows | | M | unblocks 1c, 2 (Windows callers), 3, 4 |
+| 1b cache folder upkeep | Mac | 1a | S | small |
+| 2a container and signatures | both | 0 for Windows callers | M | untrusted input |
+| 2b token decoder | both | 2a | L | untrusted input, the largest part |
+| 1c record formats | Windows | 0 | M | damaged records dropped, not made |
+| 3 compile pools | Windows | 0 | M | one pool, model-checked |
+| 4a recording arena | Windows | 0 | S | small |
+| 4b ring allocator core | Windows | 0, 4a | M | only if it costs nothing per frame |
+
+The Mac-side steps (1a, 1b, and 2a/2b for airconv) can proceed while Phase 0 is worked out.
+
+## Risks
+
+- **Rust in a Wine builtin DLL** is unproven (Phase 0, step 3). If thread-local destructors don't run, the
+  Windows-side phases need a different home, such as a separate ordinary DLL.
+- **The ARM64EC standard library is built for Microsoft's toolchain.** The `type_info` stub works today; a Rust
+  release that needs more of MSVC's runtime would break the ARM64X build. Pin the Rust version in CI, and build the
+  probe DLL as a CI check.
+- **Binary size:** each Windows half carries Rust's standard library, about 0.5 to 1.5 MB per half stripped. That is
+  one copy per DLL, since everything goes into `winemetal.dll`.
+- **Two implementations at once** during each switch-over. Each phase ends by deleting the C++ it replaces, or it
+  doesn't count as done.
