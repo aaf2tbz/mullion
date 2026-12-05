@@ -7,6 +7,7 @@
 #include "winemetal_thunks.h"
 #include <wineunixlib.h>
 #include "mullion_pe.h"
+#include "mullion_dxbc.h"
 #include "assert.h"
 #include "string.h"
 
@@ -1533,6 +1534,28 @@ WMTRustSelfTest(void) {
 WINEMETAL_API void
 WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length)) {
   mullion_rs_set_log(function);
+}
+
+WINEMETAL_API int32_t
+WMTDxbcContainerValid(const uint8_t *container, uint32_t size) {
+  return mullion_dxbc_container_valid(container, size);
+}
+
+WINEMETAL_API int32_t
+WMTDxbcReadSignature(const uint8_t *blob, uint32_t size, uint32_t format, uint32_t by_stream, uint8_t *block,
+                     size_t block_size, struct mullion_dxbc_signature_info *info) {
+  return mullion_dxbc_read_signature(blob, size, format, by_stream, block, block_size, info);
+}
+
+WINEMETAL_API uint32_t
+WMTDxbcProgramTokens(const uint8_t *blob, uint32_t size) {
+  return mullion_dxbc_program_tokens(blob, size);
+}
+
+WINEMETAL_API int32_t
+WMTDxbcDecodeInstruction(const uint8_t *program, uint32_t tokens, uint32_t offset,
+                         struct mullion_dxbc_instruction *instruction) {
+  return mullion_dxbc_decode_instruction(program, tokens, offset, instruction);
 }
 
 WINEMETAL_API obj_handle_t

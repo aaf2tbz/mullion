@@ -100,8 +100,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "mullion-dxbc"
+version = "0.1.0"
+
+[[package]]
 name = "mullion-pe"
 version = "0.1.0"
+dependencies = [
+ "mullion-dxbc",
+]
 
 [[package]]
 name = "mullion-shader-cache"
@@ -116,6 +123,7 @@ dependencies = [
 name = "mullion-unix"
 version = "0.1.0"
 dependencies = [
+ "mullion-dxbc",
  "mullion-pe",
  "mullion-shader-cache",
 ]

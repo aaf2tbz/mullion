@@ -7,3 +7,7 @@ publish.workspace = true
 
 [lib]
 crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# the Windows modules read shaders too: winemetal.dll exports its C functions for them (WMTDxbc*)
+mullion-dxbc = { path = "../dxbc" }

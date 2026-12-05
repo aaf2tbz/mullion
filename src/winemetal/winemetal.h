@@ -2386,6 +2386,19 @@ WINEMETAL_API uint32_t WMTRustSelfTest(void);
 // where its messages go: `function` gets Mullion's log level and `length` bytes of UTF-8; NULL is stderr
 WINEMETAL_API void WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length));
 
+// its reader of DXBC containers and signatures (rust/dxbc), which libs/DXBCParser's classes are over: mullion_dxbc.h's
+// functions, there for the Windows modules
+struct mullion_dxbc_signature_info;
+WINEMETAL_API int32_t WMTDxbcContainerValid(const uint8_t *container, uint32_t size);
+WINEMETAL_API int32_t WMTDxbcReadSignature(const uint8_t *blob, uint32_t size, uint32_t format, uint32_t by_stream,
+                                           uint8_t *block, size_t block_size,
+                                           struct mullion_dxbc_signature_info *info);
+
+struct mullion_dxbc_instruction;
+WINEMETAL_API uint32_t WMTDxbcProgramTokens(const uint8_t *blob, uint32_t size);
+WINEMETAL_API int32_t WMTDxbcDecodeInstruction(const uint8_t *program, uint32_t tokens, uint32_t offset,
+                                               struct mullion_dxbc_instruction *instruction);
+
 WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
 
 // registers `mach_port`, the port of `object` (an MTLSharedEvent or MTLTexture), under `name` for other processes to

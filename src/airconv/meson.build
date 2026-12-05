@@ -99,7 +99,7 @@ llvm_include_path = include_directories('../../toolchains/llvm/include') # FIXME
 airconv_lib = static_library('airconv', airconv_src,
   include_directories : [ mullion_include_path, llvm_include_path ],
   cpp_args            : [ airconv_args, '-DWIN_EXPORT' ],
-  dependencies        : [ dxbc_parser_dep ],
+  dependencies        : [ dxbc_parser_direct_dep ],
   link_args           : llvm_ld_flags
 )
 
@@ -111,11 +111,12 @@ airconv_dep = declare_dependency(
 
 lib_d3dcompiler = cpp.find_library('d3dcompiler_47')
 
-executable('airconv', airconv_src + airconv_cli_src,
+# the parser's Rust (rust/dxbc), which the modules reach in winemetal.dll, is linked into the program itself
+executable('airconv', airconv_src + airconv_cli_src + mullion_pe_rs + mullion_pe_rs_stubs,
   include_directories : [ mullion_include_path, llvm_include_path ],
   cpp_args            : [ airconv_args, '-DWIN_EXPORT' ],
-  dependencies        : [ dxbc_parser_dep, lib_d3dcompiler ],
-  link_args           : [ llvm_ld_flags, llvm_deps ]
+  dependencies        : [ dxbc_parser_direct_dep, lib_d3dcompiler ],
+  link_args           : [ llvm_ld_flags, llvm_deps, mullion_pe_rs_link_args ]
 )
 
 endif

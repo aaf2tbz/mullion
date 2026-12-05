@@ -130,21 +130,48 @@ Today a DXBC shader goes through four layers:
 Layers 1 to 3 are a 7,100-line library from Microsoft. It is used on both halves: by airconv on the Mac, and by
 Direct3D 11 and 12 on Windows (input layouts, pipeline creation, root signatures, state objects, stream output).
 
-- **2a. Container and signatures.** A `dxbc` crate replaces layers 1 and 2 behind C++ wrappers with today's class
-  names and methods, so call sites barely change. It is built for both halves: Mac callers link it directly, Windows
-  callers through `winemetal.dll`.
-- **2b. The token decoder.** The crate decodes the token stream into an array of `#[repr(C)]` instructions mirroring
-  what `CInstruction` and `COperand` give `readInstruction` today. Only `readInstruction`'s input changes; its
-  2,200 lines of mapping do not.
+- **2a. Container and signatures (done).** The `dxbc` crate (`rust/dxbc`) reads layers 1 and 2. `CDXBCParser`,
+  `CSignatureParser` and `CSignatureParser5` keep their names and methods and call it, so no call site changed. Mac
+  callers link it; Windows modules call `winemetal.dll`'s `WMTDxbcContainerValid` and `WMTDxbcReadSignature`
+  (`rust/include/mullion_dxbc.h` maps the names when built with `MULLION_DXBC_THROUGH_WINEMETAL`). The converter built
+  as a Windows program (`build_airconv_for_windows`) links the Windows side's Rust itself.
+  - It refuses what the C++ read out of bounds: a parameter table that starts outside its blob, counts whose size
+    wraps 32 bits, and stream output parameters left over after the four streams.
+  - Semantic names are always copied. `bForceStringReference` had no caller and is ignored.
+  - Checked against the C++ it replaced on 5,687 shaders (the test corpus and a dumped game corpus): same verdict and
+    same fields on every one, and on 4.5 million mutated copies everything the new reader accepts the old one reads
+    identically. There was no switch for this step: the old readers are gone.
+  - Still open: `DXBCGet*Signature` take the container's size from its own header
+    (`ReadDXBCAssumingValidSize`). Their callers know the real length and should pass it.
+- **2b. The token decoder (done).** `rust/dxbc/src/tokens.rs` decodes one instruction at a time into a `#[repr(C)]`
+  `mullion_dxbc_instruction` (`rust/include/mullion_dxbc.h`). `CShaderCodeParser::ParseInstruction` calls it and fills
+  the `CInstruction` it has always given, so `readInstruction` and its 2,200 lines of mapping did not change. Windows
+  modules reach it through `WMTDxbcProgramTokens` and `WMTDxbcDecodeInstruction`.
+  - The field masks and shifts (`rust/dxbc/src/format.rs`) are generated from Microsoft's header by
+    `rust/dxbc/tools/gen_format.cpp`, which probes its `DECODE_` macros. Regenerate it; do not edit it.
+  - The decoder reads nothing outside the program, and the converter gives the parser the code blob's size, so a
+    program's length must be inside its blob. Refused: an opcode the format does not have, an instruction of length
+    0 or one that passes the program's end, a function or interface table that is not what is left of its
+    instruction, custom data past the program, and an index read from a register through more than 4 other indices.
+    The old decoder read all of these out of bounds or looped.
+  - A refused instruction ends the shader: the parser gives a nop, `Failed()` is true, and the converter refuses the
+    shader (`Refuse`), as it does for other input it cannot take.
+  - A shader message's operands (custom data of class `SHADER_MESSAGE`) are not decoded. Nothing read them.
+  - Checked against the old decoder by `tests/host/instructions.cpp`: every instruction decoded by both and compared
+    byte for byte, on programs of all 236 opcodes, and (given shader dumps as arguments) on 129 real DXBC programs
+    with 20,000 mutated copies each: 46.6 million instructions, no difference, under the address sanitizer.
 - **Tests, at each step:**
-  - The test corpus and a dumped game corpus (3,439 shaders from one Unreal Engine 5 game exist from the LLVM 23 port)
-    are decoded by both implementations and compared field by field.
-  - The converter's AIR output must be byte-identical with either front end. That is the strongest check, and it means
-    `AIRCONV_VERSION` does not change.
-  - `cargo fuzz` on the container, signature and token decoders, seeded from the corpus, with limits on nesting and
-    instruction counts.
-- **Switch-over:** both front ends ship for one release behind `MULLION_DXBC_RUST` (default on, `0` for the old one),
-  then `libs/DXBCParser` goes.
+  - Both implementations decode the same input and are compared field by field (above).
+  - The converter's AIR output must be byte-identical with either front end, so `AIRCONV_VERSION` does not change.
+    For 2b: the 60 dumped DXBC shaders the `airconv` program converts alone (vertex, pixel and compute) give the same
+    bytes with `MULLION_DXBC_RUST=0` and without. Hull, domain and geometry shaders are covered by the instruction
+    comparison and by the `_dxbc` tests under Wine.
+  - Random programs in the crate's own tests (`cargo test`): 200,000 of any tokens, read inside the program or
+    refused. `cargo fuzz` targets, seeded from shader dumps, are still to add.
+- **Switch-over for 2b:** both decoders ship for one release. `MULLION_DXBC_RUST=0` in the environment selects the
+  old one (`ParseInstructionOld`), to tell a decoder difference from a converter bug. After that release
+  `ParseInstructionOld`, `host_instructions` and the switch go, and with them the last of `libs/DXBCParser` that reads
+  tokens itself.
 - **2c, later and optional:** move `readInstruction`'s mapping into Rust as well.
 - **Not in this plan: DXIL.** LLVM reads DXIL itself (`dxil_converter.cpp`, `parseBitcodeFile`), and the converter
   rewrites LLVM's IR in place. Replacing that would mean a new bitcode reader and IR. The real DXIL problem, malformed
@@ -212,8 +239,8 @@ The plan ports only the bookkeeping. The storage (Metal buffers, address space) 
 | 1a shader store | Mac | | done | concurrency checked by the compiler and tests |
 | 0 Windows toolchain | Windows | | done | unblocks 1c, 2 (Windows callers), 3, 4 |
 | 1b cache folder upkeep | Mac | 1a | done | small |
-| 2a container and signatures | both | 0 for Windows callers | M | untrusted input |
-| 2b token decoder | both | 2a | L | untrusted input, the largest part |
+| 2a container and signatures | both | 0 for Windows callers | done | untrusted input |
+| 2b token decoder | both | 2a | done | untrusted input, the largest part |
 | 1c record formats | Windows | 0 | M | damaged records dropped, not made |
 | 3 compile pools | Windows | 0 | M | one pool, model-checked |
 | 4a recording arena | Windows | 0 | S | small |

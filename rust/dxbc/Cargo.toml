@@ -1,0 +1,6 @@
+[package]
+name = "mullion-dxbc"
+description = "Reads what shaders arrive in: the DXBC container and its signatures"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

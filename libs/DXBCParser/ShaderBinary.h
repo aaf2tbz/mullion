@@ -1420,12 +1420,27 @@ public:
   CShaderCodeParser()
       : m_pCurrentToken(NULL), m_pShaderCode(NULL), m_pShaderEndToken(NULL) {
   }
+  // a program whose length is taken from its own second token: only for tokens known to hold it
   CShaderCodeParser(CONST CShaderToken *pBuffer)
       : m_pCurrentToken(NULL), m_pShaderCode(NULL), m_pShaderEndToken(NULL) {
     SetShader(pBuffer);
   }
+  // the program in a code blob of SizeInBytes: Failed() when its length is not inside the blob
+  CShaderCodeParser(CONST CShaderToken *pBuffer, UINT SizeInBytes)
+      : m_pCurrentToken(NULL), m_pShaderCode(NULL), m_pShaderEndToken(NULL) {
+    SetShader(pBuffer, SizeInBytes);
+  }
   ~CShaderCodeParser() {}
   void SetShader(CONST CShaderToken *pBuffer);
+  void SetShader(CONST CShaderToken *pBuffer, UINT SizeInBytes);
+  // Instructions are decoded in Rust (rust/dxbc, mullion_dxbc.h), which reads nothing outside the program, and
+  // MULLION_DXBC_RUST=0 in the environment has this class's own decoder read them, which takes every length from the
+  // tokens: kept for a release, to tell a difference between the two from one in the converter. SetDecoder chooses
+  // for one parser.
+  void SetDecoder(bool bRust) { m_bRust = bRust; }
+  // The program or an instruction did not decode: the parser is at the end of the shader, and the instruction it gave
+  // last is a nop.
+  bool Failed() const { return m_bFailed; }
   void ParseInstruction(CInstruction *pInstruction);
   void ParseIndex(COperandIndex *pOperandIndex,
                   D3D10_SB_OPERAND_INDEX_REPRESENTATION IndexType);
@@ -1464,7 +1479,11 @@ protected:
   const CShaderToken *m_pCurrentToken;
   const CShaderToken *m_pShaderCode;
   // Points to the last token of the current shader
-  const CShaderToken *m_pShaderEndToken;
+  const CShaderToken *m_pShaderEndToken;  bool m_bRust = DecodesWithRust();
+  bool m_bFailed = false;
+
+  void ParseInstructionOld(CInstruction *pInstruction);
+  static bool DecodesWithRust();
 };
 
 }; // namespace D3D10ShaderBinary

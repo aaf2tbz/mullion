@@ -3,7 +3,7 @@
 # other crates are their parts.
 [workspace]
 resolver = "3"
-members = ["shader-cache", "unix", "pe"]
+members = ["dxbc", "shader-cache", "unix", "pe"]
 
 [workspace.package]
 version = "0.1.0"
