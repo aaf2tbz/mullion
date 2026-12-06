@@ -51,6 +51,26 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // has no view of is refused. `Layouts`: some format of the list is a color one of another layout, which a GPU before
 // Apple10 reads only through Metal's format view; `Families`: one of them is of another type family, which Apple10's
 // GPUs too read right only through it once the texture is compressed
+// What format lists cost, for a game whose memory they are suspected of: how many textures came with one, how many of
+// those take Metal's format view for it (and with it lose the GPU's lossless compression), and how many twins compressed
+// ones were given, of how many bytes. Logged as each count doubles and at each 256 MB of twins
+struct CastingCounts {
+  std::atomic<uint64_t> lists{0}, views{0}, twins{0}, twin_bytes{0}, told_lists{0}, told_bytes{0};
+  void
+  Report() {
+    uint64_t have = lists.load(), mb = twin_bytes.load() >> 20, said = told_lists.load(), said_mb = told_bytes.load();
+    if (have < std::max<uint64_t>(2 * said, 64) && mb < said_mb + 256)
+      return;
+    told_lists = have;
+    told_bytes = mb;
+    Logger::info(str::format(
+        "format lists: ", have, " textures made with one, ", views.load(), " take Metal's format view for it, ",
+        twins.load(), " twins of ", mb, " MB"
+    ));
+  }
+};
+static CastingCounts casting_counts;
+
 static HRESULT
 CheckCastableFormats(
     WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts, bool &Families
@@ -265,6 +285,12 @@ PopulateWMTTextureInfo(
   // MULLION_D3D12_COMPRESS_SAMPLED=0 makes such textures as before, with the format view their casts would have had,
   // to compare the two in a game
   static const bool compress_sampled = env::getEnvVar("MULLION_D3D12_COMPRESS_SAMPLED") != "0";
+  if (!Castable.empty() && Plane == ~0u) {
+    casting_counts.lists++;
+    casting_counts.views +=
+        (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) || CastableFamilies;
+    casting_counts.Report();
+  }
   const bool sampled_only = !(Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
   if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
@@ -826,6 +852,9 @@ public:
       if (!twin->current()->texture())
         return nullptr;
       device_->RegisterResidency(twin->current()->texture());
+      casting_counts.twins++;
+      casting_counts.twin_bytes += device_->GetMTLDevice().heapTextureSizeAndAlign(info).size;
+      casting_counts.Report();
       return twin;
     };
     if (!uncompressed.empty())

@@ -1240,8 +1240,12 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS12))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12 *>(pFeatureData);
-      // a format list's casts Metal has no view of are views of the texture's blocks and twins (MakeTwins)
-      out->RelaxedFormatCastingSupported = TRUE;
+      // a format list's casts Metal has no view of are views of the texture's blocks and twins (MakeTwins). it is
+      // reported with MULLION_D3D12_FORMAT_CASTING=1 only: a game that sees it makes its textures with lists (Unreal
+      // Engine 5), and Phantom Blade Zero, which ran for hours without, then ran out of memory within minutes on a
+      // 16 GB Mac. a list is taken all the same from an application that gives one without asking
+      static const bool casting = env::getEnvVar("MULLION_D3D12_FORMAT_CASTING") == "1";
+      out->RelaxedFormatCastingSupported = casting;
       // ID3D12Device10's layouts and ID3D12GraphicsCommandList7::Barrier
       out->EnhancedBarriersSupported = TRUE;
       out->MSPrimitivesPipelineStatisticIncludesCulledPrimitives = D3D12_TRI_STATE_FALSE;
