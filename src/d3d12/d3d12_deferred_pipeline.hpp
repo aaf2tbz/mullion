@@ -4,8 +4,8 @@
 #include "thread.hpp"
 #include "util_win32_compat.h"
 #include "util_env.hpp"
-#include "winemetal.h"
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 
@@ -19,14 +19,7 @@ namespace mullion {
 // to the first draw of each, with no compile threads (d3d12_deferred_pipelines)
 class DeferredPipeline {
 public:
-  // who makes it and when is the task's, in Rust (rust/pe/src/pool.rs): once, by a compile thread or the first that
-  // waits, and `make` goes once it has run or the pipeline is cancelled. the task holds `make`, so a job no one keeps
-  // is the compile threads' until it is made
-  explicit DeferredPipeline(std::function<void()> make)
-      : task_(WMTTaskNew(&Run, &Drop, new std::function<void()>(std::move(make)))) {}
-  ~DeferredPipeline() { WMTTaskRelease(task_); }
-  DeferredPipeline(const DeferredPipeline &) = delete;
-  DeferredPipeline &operator=(const DeferredPipeline &) = delete;
+  explicit DeferredPipeline(std::function<void()> make) : make_(std::move(make)) {}
 
   // the Metal pipeline is made: made now on this thread when no compile thread has begun it
   void
@@ -42,12 +35,43 @@ public:
     WaitSlow();
   }
 
+private:
+  void
+  WaitSlow() {
+    std::unique_lock lock(mutex_);
+    if (state_ == State::Queued) {
+      state_ = State::Running;
+      lock.unlock();
+      Make();
+      return;
+    }
+    made_.wait(lock, [&] { return state_ == State::Done; });
+  }
+
 public:
   // the pipeline it makes goes: a compile that has not begun is dropped, and one under way finished
   void
   Cancel() {
-    WMTTaskCancel(task_);
-    done_.store(true, std::memory_order_release);
+    std::unique_lock lock(mutex_);
+    if (state_ == State::Queued) {
+      state_ = State::Done;
+      make_ = nullptr;
+      done_.store(true, std::memory_order_release);
+      return;
+    }
+    made_.wait(lock, [&] { return state_ == State::Done; });
+  }
+
+  // a compile thread's turn: nothing when a draw has taken it already, or the pipeline is gone
+  void
+  Run() {
+    {
+      std::lock_guard lock(mutex_);
+      if (state_ != State::Queued)
+        return;
+      state_ = State::Running;
+    }
+    Make();
   }
 
   static bool
@@ -68,16 +92,16 @@ public:
       return;
     if (InBackground())
       priority = Priority::Background;
-    WMTPoolSubmit(Pool(), pipeline->task_, priority == Priority::Background ? WMT_LANE_BACKGROUND : WMT_LANE_NORMAL);
+    auto &pool = Pool::Get();
+    {
+      std::lock_guard lock(pool.mutex);
+      (priority == Priority::Background ? pool.background : pool.queue).push_back(std::move(pipeline));
+    }
+    pool.queued.notify_one();
   }
 
 private:
-  void
-  WaitSlow() {
-    WMTTaskWait(task_);
-    // the next wait does not ask
-    done_.store(true, std::memory_order_release);
-  }
+  enum class State { Queued, Running, Done };
 
   static const std::string &
   Mode() {
@@ -91,49 +115,90 @@ private:
     return background;
   }
 
-  // the task's work, on a compile thread or the thread that waited. a compile thread that took it from the
-  // background lane makes it at background priority
-  static void
-  Run(void *make, uint32_t lane) {
-    bool background = lane == WMT_LANE_BACKGROUND;
-    if (background) {
-      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-      qos::Background();
-      InBackground() = true;
+  void
+  Make() {
+    make_();
+    // what it holds (the pipeline object it makes the Metal pipeline of) goes with it
+    make_ = nullptr;
+    {
+      std::lock_guard lock(mutex_);
+      state_ = State::Done;
     }
-    (*static_cast<std::function<void()> *>(make))();
-    if (background) {
-      InBackground() = false;
-      CompileThread();
+    done_.store(true, std::memory_order_release);
+    made_.notify_all();
+  }
+
+  struct Pool {
+    mullion::mutex mutex;
+    mullion::condition_variable queued;
+    std::deque<std::shared_ptr<DeferredPipeline>> queue, background;
+    std::vector<mullion::thread> threads;
+    // background compiles under way, and how many may be
+    uint32_t background_running = 0, background_threads = 1;
+
+    bool
+    Ready() const {
+      return !queue.empty() || (!background.empty() && background_running < background_threads);
     }
-  }
 
-  // what `make` holds (the pipeline object it makes the Metal pipeline of) goes with it
-  static void
-  Drop(void *make) {
-    delete static_cast<std::function<void()> *>(make);
-  }
+    // never destroyed: a process may end with pipelines still queued, which nothing waits for then
+    static Pool &
+    Get() {
+      static Pool *pool = [] {
+        auto pool = new Pool();
+        if (auto value = env::getEnvVar("MULLION_BACKGROUND_COMPILE_THREADS"); !value.empty())
+          pool->background_threads = std::max(1, atoi(value.c_str()));
+        uint32_t count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1);
+        for (uint32_t i = 0; i < count; i++) {
+          pool->threads.emplace_back([pool] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            qos::Compile();
+            for (;;) {
+              std::shared_ptr<DeferredPipeline> next;
+              bool background = false;
+              {
+                std::unique_lock lock(pool->mutex);
+                pool->queued.wait(lock, [&] { return pool->Ready(); });
+                // the application's first: a draw may wait for it
+                background = pool->queue.empty();
+                auto &from = background ? pool->background : pool->queue;
+                next = std::move(from.front());
+                from.pop_front();
+                if (background)
+                  pool->background_running++;
+              }
+              if (!background) {
+                next->Run();
+                continue;
+              }
+              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+              qos::Background();
+              InBackground() = true;
+              next->Run();
+              next = nullptr;
+              InBackground() = false;
+              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+              qos::Compile();
+              {
+                std::lock_guard lock(pool->mutex);
+                pool->background_running--;
+              }
+              // another background compile may begin now, on any thread waiting
+              pool->queued.notify_all();
+            }
+          });
+          pool->threads.back().detach();
+        }
+        return pool;
+      }();
+      return *pool;
+    }
+  };
 
-  static void
-  CompileThread() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    qos::Compile();
-  }
-
-  // never destroyed: a process may end with pipelines still queued, which nothing waits for then
-  static const mullion_pool *
-  Pool() {
-    static const mullion_pool *pool = [] {
-      uint32_t background_threads = 1;
-      if (auto value = env::getEnvVar("MULLION_BACKGROUND_COMPILE_THREADS"); !value.empty())
-        background_threads = std::max(1, atoi(value.c_str()));
-      return WMTPoolNew(std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1), background_threads,
-                        &CompileThread);
-    }();
-    return pool;
-  }
-
-  const mullion_task *task_;
+  std::function<void()> make_;
+  mullion::mutex mutex_;
+  mullion::condition_variable made_;
+  State state_ = State::Queued;
   std::atomic_bool done_ = false;
 };
 

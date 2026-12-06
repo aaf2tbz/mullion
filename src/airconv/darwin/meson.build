@@ -57,11 +57,10 @@ airconv_dep_darwin = declare_dependency(
   link_args           : [ llvm_ld_flags_darwin, llvm_deps_darwin ] # meh
 )
 
-# the Mac side's Rust (rust/unix) for the parser's part of it (rust/dxbc); its shader store wants sqlite
-executable('airconv', airconv_src + airconv_cli_src + [ mullion_unix_rs ],
+executable('airconv', airconv_src + airconv_cli_src,
   include_directories : [ mullion_include_path, llvm_include_path_darwin ],
   cpp_args            : [ airconv_args ],
   dependencies        : [ dxbc_parser_native_dep ],
-  link_args           : [ llvm_ld_flags_darwin, llvm_deps_darwin, '-lsqlite3' ],
+  link_args           : [ llvm_ld_flags_darwin, llvm_deps_darwin ],
   native              : mullion_crossbuild
 )

@@ -234,7 +234,6 @@ if mullion_crossbuild
   add_project_link_arguments(macos_min, language: ['c', 'cpp'], native: true)
 endif
 
-subdir('rust')
 subdir('libs')
 subdir('src')
 

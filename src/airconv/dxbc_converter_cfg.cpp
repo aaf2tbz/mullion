@@ -104,11 +104,6 @@ read_control_flow(
   while (!Parser.EndOfShader()) {
     D3D10ShaderBinary::CInstruction Inst;
     Parser.ParseInstruction(&Inst);
-    // tokens that ask for more than the program has, or that the format does not have
-    if (Parser.Failed()) {
-      Refuse("an instruction that does not decode");
-      break;
-    }
 
     // threadgroups work together when one waits for what another does: a loop that reads globally coherent memory,
     // which is every instruction with such a view but the stores (an atomic reads to change)

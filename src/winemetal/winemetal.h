@@ -2,12 +2,10 @@
 #define _WINEMETAL_H
 
 #ifdef __cplusplus
-#include <cstddef>
 #include <cstdint>
 #include <cassert>
 #define STATIC_ASSERT(x) static_assert(x)
 #else
-#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #define STATIC_ASSERT(x)
@@ -2394,59 +2392,6 @@ WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
 // removes the files in `stem`'s folder whose names start with its last part and not with `kept`'s: what other
 // versions of a store wrote. both are paths as CacheWriter_alloc_init takes them, in one folder
 WINEMETAL_API void WMTRemoveOtherVersions(const char *stem, const char *kept);
-
-// the Windows side's Rust (rust/pe, docs/RUST.md)
-// the parts of Rust's standard library it relies on that work inside this library, of WMT_RUST_SELFTEST_ALL
-#define WMT_RUST_SELFTEST_ALL 15u
-WINEMETAL_API uint32_t WMTRustSelfTest(void);
-// where its messages go: `function` gets Mullion's log level and `length` bytes of UTF-8; NULL is stderr
-WINEMETAL_API void WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length));
-
-// which blocks of a recording arena are handed out (rust/pe/src/arena.rs, mullion_pe.h's mullion_arena functions):
-// RecordingArena's bookkeeping. any thread
-struct mullion_arena;
-WINEMETAL_API struct mullion_arena *WMTArenaNew(size_t blocks, size_t usable);
-WINEMETAL_API void WMTArenaFree(struct mullion_arena *arena);
-WINEMETAL_API size_t WMTArenaUsable(const struct mullion_arena *arena);
-WINEMETAL_API void WMTArenaGrow(const struct mullion_arena *arena, size_t usable);
-WINEMETAL_API int32_t WMTArenaAcquire(const struct mullion_arena *arena, size_t count, size_t *first);
-WINEMETAL_API int32_t WMTArenaRelease(const struct mullion_arena *arena, size_t first, size_t count);
-
-// the compile threads (rust/pe/src/pool.rs, mullion_pe.h's task, pool and scheduler functions, which say what each
-// does): Direct3D 12's deferred pipelines (DeferredPipeline) and Direct3D 11's task scheduler (task_scheduler). any
-// thread
-#define WMT_LANE_NORMAL 0u
-#define WMT_LANE_BACKGROUND 1u
-struct mullion_task;
-struct mullion_pool;
-struct mullion_scheduler;
-WINEMETAL_API const struct mullion_task *WMTTaskNew(void (*run)(void *context, uint32_t lane),
-                                                    void (*drop)(void *context), void *context);
-WINEMETAL_API void WMTTaskRelease(const struct mullion_task *task);
-WINEMETAL_API void WMTTaskWait(const struct mullion_task *task);
-WINEMETAL_API int32_t WMTTaskCancel(const struct mullion_task *task);
-WINEMETAL_API const struct mullion_pool *WMTPoolNew(uint32_t threads, uint32_t background_threads,
-                                                    void (*start)(void));
-WINEMETAL_API void WMTPoolSubmit(const struct mullion_pool *pool, const struct mullion_task *task, uint32_t lane);
-WINEMETAL_API struct mullion_scheduler *WMTSchedulerNew(void *(*run)(void *task), int32_t (*is_done)(void *task),
-                                                        void (*set_done)(void *task), void (*thread_start)(void),
-                                                        uint32_t threads, uint32_t max_threads);
-WINEMETAL_API void WMTSchedulerFree(struct mullion_scheduler *scheduler);
-WINEMETAL_API void WMTSchedulerSubmit(const struct mullion_scheduler *scheduler, void *task);
-WINEMETAL_API uint64_t WMTSchedulerRunningThreads(const struct mullion_scheduler *scheduler);
-
-// its reader of DXBC containers and signatures (rust/dxbc), which libs/DXBCParser's classes are over: mullion_dxbc.h's
-// functions, there for the Windows modules
-struct mullion_dxbc_signature_info;
-WINEMETAL_API int32_t WMTDxbcContainerValid(const uint8_t *container, uint32_t size);
-WINEMETAL_API int32_t WMTDxbcReadSignature(const uint8_t *blob, uint32_t size, uint32_t format, uint32_t by_stream,
-                                           uint8_t *block, size_t block_size,
-                                           struct mullion_dxbc_signature_info *info);
-
-struct mullion_dxbc_instruction;
-WINEMETAL_API uint32_t WMTDxbcProgramTokens(const uint8_t *blob, uint32_t size);
-WINEMETAL_API int32_t WMTDxbcDecodeInstruction(const uint8_t *program, uint32_t tokens, uint32_t offset,
-                                               struct mullion_dxbc_instruction *instruction);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
 
