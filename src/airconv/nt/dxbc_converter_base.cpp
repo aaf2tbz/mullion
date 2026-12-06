@@ -4409,6 +4409,16 @@ Converter::DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr)
   return air.AirCall(FnName, air.getIntTy(), Ops, Attrs);
 }
 
+static llvm::StructType *
+GetDomainLocationType(llvm::air::AIRBuilder &air) {
+  auto &Context = air.getContext();
+  if (auto *Ty = llvm::StructType::getTypeByName(Context, "struct.domain_location"))
+    return Ty;
+  return llvm::StructType::create(
+      Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, "struct.domain_location"
+  );
+}
+
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
 Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadIndex, llvm::Value *DataPtr) {
   using namespace llvm;
@@ -4424,7 +4434,7 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
 
   auto Return = air.AirCall(
       "mullion.get_domain_location",
-      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
+      GetDomainLocationType(air), Ops, Attrs
   );
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
@@ -4460,7 +4470,7 @@ Converter::DomainGetGroupLocation(
   };
   auto Return = air.AirCall(
       "mullion.get_group_location",
-      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
+      GetDomainLocationType(air), Ops, Attrs
   );
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
@@ -4509,7 +4519,7 @@ Converter::DomainGetPrimitiveLocation(
 
   auto Return = air.AirCall(
       "mullion.get_domain_primitive_location",
-      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
+      GetDomainLocationType(air), Ops, Attrs
   );
   return {ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1))};
 }
@@ -4534,7 +4544,7 @@ Converter::DomainGetPieceLocation(
   };
   auto Return = air.AirCall(
       "mullion.get_domain_piece_location",
-      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
+      GetDomainLocationType(air), Ops, Attrs
   );
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
