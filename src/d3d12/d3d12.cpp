@@ -102,6 +102,12 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
   return mullion::CreateD3D12Device(dxgi_adapter_mtl.ptr(), MinimumFeatureLevel, riid, ppDevice);
 }
 
+// D3D12Core.dll exports the Agility SDK version it implements (D3D12SDKVersion), as Microsoft's redistributable and
+// VKD3D-Proton's (619) do. GTA V Enhanced, an Agility SDK 611 title, stops with ERR_GFX_D3D_NOD3D12 at startup when the
+// core its device comes from has none. 619 is 1.619, the Agility SDK of Shader Model 6.8, the highest Mullion reports
+// (CheckFeatureSupport, D3D12_FEATURE_SHADER_MODEL)
+extern "C" __declspec(dllexport) const UINT D3D12SDKVersion = 619;
+
 static const GUID CLSID_D3D12SDKConfiguration = {
     0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
 

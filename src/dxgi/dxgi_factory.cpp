@@ -60,7 +60,7 @@ class StatusNotifications {
     UINT message;
   };
   inline static mullion::mutex mutex_;
-  inline static std::unordered_map<DWORD, Target> occlusion_, stereo_;
+  inline static std::unordered_map<DWORD, Target> occlusion_, stereo_, adapters_;
   inline static DWORD cookie_ = 0;
 #ifdef _WIN32
   inline static HWINEVENTHOOK hook_ = nullptr;
@@ -135,9 +135,27 @@ public:
     }
 #endif
   }
+
+  // adapter changes (IDXGIFactory7, which GTA V Enhanced needs: without it, it stops with ERR_GFX_D3D_NOD3D12 at
+  // startup): there is one adapter, the Mac's GPU, and it never changes, so the event is kept and never raised
+  static HRESULT
+  add_adapters(HANDLE event, DWORD *cookie) {
+    if (!event || !cookie)
+      return DXGI_ERROR_INVALID_CALL;
+    std::lock_guard lock(mutex_);
+    *cookie = ++cookie_;
+    adapters_.emplace(*cookie, Target{event, nullptr, 0});
+    return S_OK;
+  }
+
+  static HRESULT
+  remove_adapters(DWORD cookie) {
+    std::lock_guard lock(mutex_);
+    return adapters_.erase(cookie) ? S_OK : DXGI_ERROR_NOT_FOUND;
+  }
 };
 
-class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory6> {
+class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory7> {
 
 public:
   MTLDXGIFactory(UINT Flags, bool Extended) : flags_(Flags), extended_(Extended) {};
@@ -154,7 +172,8 @@ public:
         riid == __uuidof(IDXGIFactory) || (riid == __uuidof(IDXGIFactory1) && extended_) ||
         riid == __uuidof(IDXGIFactory2) || riid == __uuidof(IDXGIFactory2) ||
         riid == __uuidof(IDXGIFactory3) || riid == __uuidof(IDXGIFactory4) ||
-        riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6)) {
+        riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6) ||
+        riid == __uuidof(IDXGIFactory7)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -448,6 +467,14 @@ public:
   }
 
   UINT STDMETHODCALLTYPE GetCreationFlags() override { return flags_; }
+
+  HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE hEvent, DWORD *pdwCookie) final {
+    return StatusNotifications::add_adapters(hEvent, pdwCookie);
+  }
+
+  HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD dwCookie) final {
+    return StatusNotifications::remove_adapters(dwCookie);
+  }
 
   HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID riid,
                                               void **ppAdapter) override {
