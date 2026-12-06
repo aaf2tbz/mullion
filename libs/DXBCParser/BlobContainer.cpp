@@ -17,6 +17,15 @@ CDXBCParser::CDXBCParser()
     m_pIndex = NULL;
 }
 
+// a container is read where the program has it, which need not be on 4 bytes: its words are copied out, not loaded in
+// place
+static UINT32 Word( const void* pBase, size_t Offset )
+{
+    UINT32 Value;
+    memcpy( &Value, (const BYTE*)pBase + Offset, sizeof( Value ) );
+    return Value;
+}
+
 //---------------------------------------------------------------------------------------------------------------------------------
 // CDXBCParser::ReadDXBC()
 HRESULT CDXBCParser::ReadDXBC( const void* pContainer, UINT ContainerSizeInBytes )
@@ -59,10 +68,9 @@ UINT CDXBCParser::FindNextMatchingBlob( DXBCFourCC SearchFourCC, UINT SearchStar
     {
         return (UINT)DXBC_BLOB_NOT_FOUND;
     }
-    for (UINT b = SearchStartBlobIndex; b < m_pHeader->BlobCount; b++)
+    for (UINT b = SearchStartBlobIndex; b < GetBlobCount(); b++)
     {
-        DXBCBlobHeader* pBlob = (DXBCBlobHeader*)((BYTE*)m_pHeader + m_pIndex[b]);
-        if (pBlob->BlobFourCC == SearchFourCC)
+        if (GetBlobFourCC( b ) == (UINT)SearchFourCC)
         {
             return b;
         }
@@ -88,40 +96,40 @@ const DXBCHash* CDXBCParser::GetHash()
 // CDXBCParser::GetBlobCount()
 UINT CDXBCParser::GetBlobCount()
 {
-    return m_pHeader ? m_pHeader->BlobCount : 0;
+    return m_pHeader ? Word( m_pHeader, offsetof( DXBCHeader, BlobCount ) ) : 0;
 }
 
 //---------------------------------------------------------------------------------------------------------------------------------
 // CDXBCParser::GetBlob()
 const void* CDXBCParser::GetBlob( UINT BlobIndex )
 {
-    if (!m_pHeader || !m_pIndex || m_pHeader->BlobCount <= BlobIndex)
+    if (!m_pHeader || !m_pIndex || GetBlobCount() <= BlobIndex)
     {
         return NULL;
     }
-    return (BYTE*)m_pHeader + m_pIndex[BlobIndex] + sizeof( DXBCBlobHeader );
+    return (BYTE*)m_pHeader + Word( m_pIndex, BlobIndex * sizeof( UINT32 ) ) + sizeof( DXBCBlobHeader );
 }
 
 //---------------------------------------------------------------------------------------------------------------------------------
 // CDXBCParser::GetBlobSize()
 UINT CDXBCParser::GetBlobSize( UINT BlobIndex )
 {
-    if (!m_pHeader || !m_pIndex || m_pHeader->BlobCount <= BlobIndex)
+    if (!m_pHeader || !m_pIndex || GetBlobCount() <= BlobIndex)
     {
         return 0;
     }
-    return ((DXBCBlobHeader*)((BYTE*)m_pHeader + m_pIndex[BlobIndex]))->BlobSize;
+    return Word( m_pHeader, Word( m_pIndex, BlobIndex * sizeof( UINT32 ) ) + offsetof( DXBCBlobHeader, BlobSize ) );
 }
 
 //---------------------------------------------------------------------------------------------------------------------------------
 // CDXBCParser::GetBlobFourCC()
 UINT CDXBCParser::GetBlobFourCC( UINT BlobIndex )
 {
-    if (!m_pHeader || !m_pIndex || m_pHeader->BlobCount <= BlobIndex)
+    if (!m_pHeader || !m_pIndex || GetBlobCount() <= BlobIndex)
     {
         return 0;
     }
-    return ((DXBCBlobHeader*)((BYTE*)m_pHeader + m_pIndex[BlobIndex]))->BlobFourCC;
+    return Word( m_pHeader, Word( m_pIndex, BlobIndex * sizeof( UINT32 ) ) + offsetof( DXBCBlobHeader, BlobFourCC ) );
 }
 
 //---------------------------------------------------------------------------------------------------------------------------------
