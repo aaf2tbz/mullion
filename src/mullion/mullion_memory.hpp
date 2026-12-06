@@ -13,12 +13,11 @@ uint64_t Limit(WMT::Device device);
 bool OverLimitPanics();
 
 // the budget an application is told (DXGI's QueryVideoMemoryInfo): Limit while macOS has memory to spare, and less as
-// it runs short, as Windows lowers a budget under memory pressure so a game shrinks its pools before the system pages:
-// at warning pressure three quarters of Limit, and no more than what the device holds plus what macOS can still give
-// without paging; at critical pressure half of Limit. Asked of macOS at most every 250 ms, since a game polls it each
-// frame (MULLION_MEMORY_BUDGET=fixed keeps it at Limit). The budget at normal pressure is 0.7 of
+// it runs short, as Windows lowers a budget under memory pressure so a game shrinks its pools before the system pages
+// (BudgetAt, mullion_budget.hpp). Asked of macOS at most every 250 ms, since a game polls it each frame
+// (MULLION_MEMORY_BUDGET=fixed keeps it at Limit). The budget at normal pressure is 0.7 of
 // recommendedMaxWorkingSetSize, for a game that fills whatever it is told it has; MULLION_BUDGET_FACTOR=f (0.25 to
-// 0.95) makes it f
+// 0.95) makes it f, and the lower budgets of pressure scale from it
 uint64_t Budget(WMT::Device device);
 
 // whether the budget is lowered for memory pressure (Budget), when nothing more is held back for reuse

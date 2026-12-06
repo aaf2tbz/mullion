@@ -224,6 +224,9 @@ is_adjacency_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
 inline D3D_PRIMITIVE
 to_input_primitive(D3D11_PRIMITIVE_TOPOLOGY topo) {
   switch (topo) {
+  // none bound yet (ClearState), which a rasterizer state set before the draw asks about
+  case D3D_PRIMITIVE_TOPOLOGY_UNDEFINED:
+    return D3D_PRIMITIVE_UNDEFINED;
   case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
   case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
     return D3D_PRIMITIVE_LINE_ADJ;
@@ -1724,14 +1727,17 @@ public:
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       enc.encodeTessellationTemplates();
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
-      cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
-      cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
-      cmd.instance_count = InstanceCount;
-      cmd.threads_per_patch = ThreadsPerPatch;
-      cmd.patch_per_group = PatchPerGroup;
-      cmd.patch_per_mesh_instance = PatchPerObjectInstance;
-      cmd.parts = enc.tess_parts;
+      auto draw = [&] {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
+        cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
+        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+        cmd.instance_count = InstanceCount;
+        cmd.threads_per_patch = ThreadsPerPatch;
+        cmd.patch_per_group = PatchPerGroup;
+        cmd.patch_per_mesh_instance = PatchPerObjectInstance;
+        cmd.parts = enc.tess_parts;
+      };
+      TessellationStreamOutput(enc, PatchPerObjectInstance, InstanceCount, draw);
     });
   }
 
@@ -1792,17 +1798,36 @@ public:
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       enc.encodeTessellationTemplates();
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed>();
-      cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexed;
-      cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
-      cmd.instance_count = InstanceCount;
-      cmd.threads_per_patch = ThreadsPerPatch;
-      cmd.patch_per_group = PatchPerGroup;
-      cmd.patch_per_mesh_instance = PatchPerObjectInstance;
-      cmd.parts = enc.tess_parts;
-      cmd.index_buffer = index_buffer;
-      cmd.index_buffer_offset = index_buffer_offset;
+      auto draw = [&] {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed>();
+        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexed;
+        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+        cmd.instance_count = InstanceCount;
+        cmd.threads_per_patch = ThreadsPerPatch;
+        cmd.patch_per_group = PatchPerGroup;
+        cmd.patch_per_mesh_instance = PatchPerObjectInstance;
+        cmd.parts = enc.tess_parts;
+        cmd.index_buffer = index_buffer;
+        cmd.index_buffer_offset = index_buffer_offset;
+      };
+      TessellationStreamOutput(enc, PatchPerObjectInstance, InstanceCount, draw);
     });
+  }
+
+  // a tessellated draw, which with stream output runs twice (encodeStreamOutputDraw): its object threadgroups are
+  // `groups` patch groups of each of `instances`, each with the pipeline's workloads. no `groups` is an indirect draw's,
+  // whose marshal sizes its scratch. returns the stream output targets' address, or 0 for none
+  template <typename Draw>
+  static uint64_t
+  TessellationStreamOutput(ArgumentEncodingContext &enc, uint32_t groups, uint32_t instances, Draw &&draw) {
+    auto encoder = enc.currentRenderEncoder();
+    if (!encoder->so_count_pso) {
+      draw();
+      return 0;
+    }
+    return enc.encodeStreamOutputDraw(
+        groups, instances, encoder->so_workload_invocations, draw, encoder->so_workloads
+    );
   }
 
   void
@@ -2171,22 +2196,23 @@ public:
           enc.countPipelineStatistics(0, 0, std::pair{NumControlPoint, NumControlPoint}, 0, 0, 0,
                                      buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
         enc.bumpVisibilityResultOffset();
-        enc.encodeTSDispatchArgumentsMarshal(
-            buffer->buffer(), buffer->gpuAddress() + buffer_offset,
-            AlignedByteOffsetForArgs, NumControlPoint, PatchPerGroup, enc.tess_parts,
-            dispatch_arg.gpu_buffer, dispatch_arg.gpu_address,
-            dispatch_arg.offset, max_object_threadgroups);
         enc.resolveRenderPassBarrier();
         enc.encodeTessellationTemplates();
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
-        cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-        cmd.dispatch_args_offset = dispatch_arg.offset;
-        cmd.patch_per_group = PatchPerGroup;
-        cmd.threads_per_patch = ThreadsPerPatch;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
-        cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        auto draw = [&] {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
+          cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
+          cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+          cmd.dispatch_args_offset = dispatch_arg.offset;
+          cmd.patch_per_group = PatchPerGroup;
+          cmd.threads_per_patch = ThreadsPerPatch;
+          cmd.indirect_args_buffer = buffer->buffer();
+          cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
+          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        };
+        TessellationDispatchMarshal(
+            enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
+            dispatch_arg, max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
+        );
       });
     }
   }
@@ -2215,26 +2241,49 @@ public:
                                       index_stride, index_buffer_offset, 0,
                                      buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
         enc.bumpVisibilityResultOffset();
-        enc.encodeTSDispatchArgumentsMarshal(
-            buffer->buffer(), buffer->gpuAddress() + buffer_offset,
-            AlignedByteOffsetForArgs, NumControlPoint, PatchPerGroup, enc.tess_parts,
-            dispatch_arg.gpu_buffer, dispatch_arg.gpu_address,
-            dispatch_arg.offset, max_object_threadgroups);
         enc.resolveRenderPassBarrier();
         enc.encodeTessellationTemplates();
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect;
-        cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-        cmd.dispatch_args_offset = dispatch_arg.offset;
-        cmd.patch_per_group = PatchPerGroup;
-        cmd.threads_per_patch = ThreadsPerPatch;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
-        cmd.index_buffer = index_buffer;
-        cmd.index_buffer_offset = index_buffer_offset;
-        cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        auto draw = [&] {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect>();
+          cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect;
+          cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+          cmd.dispatch_args_offset = dispatch_arg.offset;
+          cmd.patch_per_group = PatchPerGroup;
+          cmd.threads_per_patch = ThreadsPerPatch;
+          cmd.indirect_args_buffer = buffer->buffer();
+          cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
+          cmd.index_buffer = index_buffer;
+          cmd.index_buffer_offset = index_buffer_offset;
+          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        };
+        TessellationDispatchMarshal(
+            enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
+            dispatch_arg, max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
+        );
       });
     }
+  }
+
+  // the marshal that makes an indirect tessellated draw's grid from its arguments (`args_va`, `args_offset` past it):
+  // with stream output at `targets`, the one that also gives the targets their scratch
+  static void
+  TessellationDispatchMarshal(
+      ArgumentEncodingContext &enc, WMT::Buffer args, uint64_t args_va, uint32_t args_offset, uint32_t control_points,
+      const auto &dispatch, uint64_t max_object_threadgroups, uint64_t targets
+  ) {
+    auto patch_per_group = 32 / enc.tess_threads_per_patch;
+    auto encoder = enc.currentRenderEncoder();
+    if (targets)
+      enc.encodeGSDispatchArgumentsMarshal(
+          args, args_va, args_offset, 1, dispatch.gpu_buffer, dispatch.gpu_address, dispatch.offset,
+          max_object_threadgroups, enc.tess_parts, 0, targets, encoder->so_workload_invocations, control_points,
+          patch_per_group, encoder->so_workloads
+      );
+    else
+      enc.encodeTSDispatchArgumentsMarshal(
+          args, args_va, args_offset, control_points, patch_per_group, enc.tess_parts, dispatch.gpu_buffer,
+          dispatch.gpu_address, dispatch.offset, max_object_threadgroups
+      );
   }
 
   void
@@ -2339,21 +2388,22 @@ public:
         }
       } else if (status == DrawCallStatus::Tessellation) {
         auto dispatch = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
-        auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-        enc.encodeTSDispatchArgumentsMarshal(
-            arguments.gpu_buffer, arguments.gpu_address, arguments.offset, ControlPointCount, PatchPerGroup, enc.tess_parts,
-            dispatch.gpu_buffer, dispatch.gpu_address, dispatch.offset, max_object_threadgroups
-        );
         enc.encodeTessellationTemplates();
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
-        cmd.dispatch_args_buffer = dispatch.gpu_buffer;
-        cmd.dispatch_args_offset = dispatch.offset;
-        cmd.patch_per_group = PatchPerGroup;
-        cmd.threads_per_patch = enc.tess_threads_per_patch;
-        cmd.indirect_args_buffer = arguments.gpu_buffer;
-        cmd.indirect_args_offset = arguments.offset;
-        cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        auto draw = [&] {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
+          cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
+          cmd.dispatch_args_buffer = dispatch.gpu_buffer;
+          cmd.dispatch_args_offset = dispatch.offset;
+          cmd.patch_per_group = 32 / enc.tess_threads_per_patch;
+          cmd.threads_per_patch = enc.tess_threads_per_patch;
+          cmd.indirect_args_buffer = arguments.gpu_buffer;
+          cmd.indirect_args_offset = arguments.offset;
+          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        };
+        TessellationDispatchMarshal(
+            enc, arguments.gpu_buffer, arguments.gpu_address, arguments.offset, ControlPointCount, dispatch,
+            max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
+        );
       } else {
         ordinary(enc);
       }
@@ -2429,10 +2479,17 @@ public:
 
   }
 
+  bool
+  EmulatesD3D10() const {
+    return context_state_ && context_state_->emulates_d3d10;
+  }
+
   void
   STDMETHODCALLTYPE
   SetPredication(ID3D11Predicate *pPredicate, BOOL PredicateValue) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
 
     // a predicate is a query of ours (CreatePredicate)
@@ -2479,6 +2536,8 @@ public:
   STDMETHODCALLTYPE
   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout);
     // the layout the context has changes no pipeline
@@ -2507,6 +2566,8 @@ public:
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppVertexBuffers, const UINT *pStrides, const UINT *pOffsets
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     SetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
   }
@@ -2524,6 +2585,8 @@ public:
   STDMETHODCALLTYPE
   IASetIndexBuffer(ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     auto pBuffer = GetResourceCommon(pIndexBuffer);
     // the buffer, format and offset the context has are bound already
@@ -2563,6 +2626,8 @@ public:
   STDMETHODCALLTYPE
   IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY Topology) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     if (state_.InputAssembler.Topology != Topology) {
       state_.InputAssembler.Topology = Topology;
@@ -2816,6 +2881,8 @@ public:
   STDMETHODCALLTYPE
   SOSetTargets(UINT NumBuffers, ID3D11Buffer *const *ppSOTargets, const UINT *pOffsets) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     if (!ValidateMultiSOTargets(NumBuffers, ppSOTargets))
       return;
@@ -3055,6 +3122,8 @@ public:
       const UINT *pUAVInitialCounts
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     if (!state_.ComputeStageUAV.UAVs.holds(StartSlot, NumUAVs))
       return;
@@ -3395,6 +3464,8 @@ public:
       const UINT *pUAVInitialCounts
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     // as Wine: more render targets than there are are cut to those, a UAV range that does not fit drops the call
     if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
@@ -3562,6 +3633,8 @@ public:
   STDMETHODCALLTYPE
   OMSetBlendState(ID3D11BlendState *pBlendState, const FLOAT BlendFactor[4], UINT SampleMask) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     bool should_invalidate_pipeline = false;
     if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
@@ -3615,6 +3688,8 @@ public:
   STDMETHODCALLTYPE
   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState);
     // the state and reference the context has are encoded already, as RSSetState's are: every pass starts with them
@@ -3651,6 +3726,8 @@ public:
   STDMETHODCALLTYPE
   RSSetState(ID3D11RasterizerState *pRasterizerState) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     if (pRasterizerState) {
       if (auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState)) {
@@ -3716,6 +3793,8 @@ public:
   STDMETHODCALLTYPE
   RSSetViewports(UINT NumViewports, const D3D11_VIEWPORT *pViewports) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     if (NumViewports > std::size(state_.Rasterizer.viewports))
       return;
@@ -3769,6 +3848,8 @@ public:
   STDMETHODCALLTYPE
   RSSetScissorRects(UINT NumRects, const D3D11_RECT *pRects) override {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     if (NumRects > 16)
       return;
@@ -4434,6 +4515,8 @@ public:
   void
   SetShader(IShader *pShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances) {
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     auto &ShaderStage = state_.ShaderStages[stage];
 
@@ -4513,6 +4596,8 @@ public:
         return;
 
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     auto &ShaderStage = state_.ShaderStages[Stage];
 
@@ -4642,6 +4727,8 @@ public:
     if (!SRVBindingSet::holds(StartSlot, NumViews))
       return;
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
 
     auto &ShaderStage = state_.ShaderStages[Stage];
@@ -4698,6 +4785,8 @@ public:
     if (!SamplerBindingSet::holds(StartSlot, NumSamplers))
       return;
     std::lock_guard<mutex_t> lock(mutex);
+    if (EmulatesD3D10())
+      return;
 
     bool was_minmax = false;
     if constexpr (Stage == PipelineStage::Pixel)
@@ -4732,6 +4821,9 @@ public:
   void
   GetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) {
     std::lock_guard<mutex_t> lock(mutex);
+    if constexpr (Stage == PipelineStage::Pixel)
+      if (EmulatesD3D10())
+        return;
 
     auto &ShaderStage = state_.ShaderStages[Stage];
     if (ppSamplers) {
@@ -6455,6 +6547,9 @@ public:
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
       enc.tess_parts = GraphicsPipeline.Parts;
+      render_encoder->so_count_pso = GraphicsPipeline.StreamOutputCount;
+      render_encoder->so_workloads = GraphicsPipeline.SOWorkloads;
+      render_encoder->so_workload_invocations = GraphicsPipeline.SOInvocations;
       // a pipeline that could not be built is no pipeline: the draws with it are left out
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;

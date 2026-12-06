@@ -331,19 +331,23 @@ flight_exception(EXCEPTION_POINTERS *pointers) {
 #endif
       char reason[1024];
       flight_exception_reason(reason, sizeof(reason), record->ExceptionAddress, callers, called);
-      // which thread of the program's it was, by the name the program gave it (SetThreadDescription)
-      WCHAR *description = NULL;
-      if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &description)) && description && description[0]) {
+      // which thread of the program's it was, by the name the program gave it (SetThreadDescription), read into the
+      // stack: a crash may hold or have broken the heap GetThreadDescription allocates from
+      struct {
+        UNICODE_STRING name;
+        WCHAR text[128];
+      } description;
+      // 38: ThreadNameInformation (Wine's winternl.h), which mingw's THREADINFOCLASS lacks
+      if (!NtQueryInformationThread(GetCurrentThread(), (THREADINFOCLASS)38, &description, sizeof(description), NULL) &&
+          description.name.Length) {
         char name[128];
         int i = 0;
-        for (; description[i] && i < (int)sizeof(name) - 1; i++)
-          name[i] = description[i] < 0x80 ? (char)description[i] : '?';
+        for (; i < description.name.Length / (int)sizeof(WCHAR) && i < (int)sizeof(name) - 1; i++)
+          name[i] = description.name.Buffer[i] < 0x80 ? (char)description.name.Buffer[i] : '?';
         name[i] = 0;
         reason_append(reason, sizeof(reason), ", thread ");
         reason_append(reason, sizeof(reason), name);
       }
-      if (description)
-        LocalFree(description);
       WMTFlightDump(reason);
     }
   }
@@ -1167,6 +1171,25 @@ MetalView_setPlacement(obj_handle_t view, const struct WMTWindowPlacement *place
   params.placement = *placement;
   params.ret = 0;
   UNIX_CALL(165, &params);
+  return params.ret;
+}
+
+WINEMETAL_API bool
+MetalView_isOccluded(obj_handle_t view) {
+  struct unixcall_metal_view_is_occluded params;
+  params.view = view;
+  params.ret = 0;
+  UNIX_CALL(WMTUnixMetalViewIsOccluded, &params);
+  return params.ret;
+}
+
+WINEMETAL_API bool
+MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms) {
+  struct unixcall_metal_view_wait_visible params;
+  params.view = view;
+  params.timeout_ms = timeout_ms;
+  params.ret = 1;
+  UNIX_CALL(WMTUnixMetalViewWaitVisible, &params);
   return params.ret;
 }
 

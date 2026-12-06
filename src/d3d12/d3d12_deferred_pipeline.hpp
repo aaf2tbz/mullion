@@ -42,6 +42,7 @@ public:
     WaitSlow();
   }
 
+public:
   // the pipeline it makes goes: a compile that has not begun is dropped, and one under way finished
   void
   Cancel() {

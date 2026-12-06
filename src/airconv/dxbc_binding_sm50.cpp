@@ -4,6 +4,7 @@
 #include "shader_common.hpp"
 #include "llvm/IR/Function.h"
 #include <memory>
+#include <optional>
 
 namespace mullion::dxbc {
 

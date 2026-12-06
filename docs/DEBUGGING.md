@@ -193,7 +193,7 @@ memory pressure, and `MULLION_RESIDENCY_HEARTBEAT=0` lets macOS take an idle gam
 ([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)). The pressure governor gives memory back while
 macOS is short of it: the texture pools empty at once, and the heartbeat leaves an idle game's memory to macOS
 (`MULLION_PRESSURE_GOVERNOR=0` turns it off). The budget at normal pressure is 0.7 of the working set;
-`MULLION_BUDGET_FACTOR=f` (0.25 to 0.95) sets another share
+`MULLION_BUDGET_FACTOR=f` (0.25 to 0.95) sets another share, and the budgets of pressure scale from it
 ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
 Turning Mullion's cache off therefore does not make every compilation cold. A comparison uses a separate cache
 directory, so that shared caches are not deleted.

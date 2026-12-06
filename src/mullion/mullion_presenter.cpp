@@ -193,6 +193,8 @@ Presenter::encodeCommands(
   layer_.setColorSpace(state.colorspace);
 
   auto drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
+  if (layer_ && !drawable)
+    return {};
   auto number = ++frames_;
   if (drawable)
     drawable.countPresent(statistics_, number);
