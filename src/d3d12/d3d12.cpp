@@ -106,7 +106,12 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
 // VKD3D-Proton's (619) do. GTA V Enhanced, an Agility SDK 611 title, stops with ERR_GFX_D3D_NOD3D12 at startup when the
 // core its device comes from has none. 619 is 1.619, the Agility SDK of Shader Model 6.8, the highest Mullion reports
 // (CheckFeatureSupport, D3D12_FEATURE_SHADER_MODEL)
+// (the native build has no __declspec, and nothing there looks the version up)
+#ifdef _WIN32
 extern "C" __declspec(dllexport) const UINT D3D12SDKVersion = 619;
+#else
+extern "C" const UINT D3D12SDKVersion = 619;
+#endif
 
 static const GUID CLSID_D3D12SDKConfiguration = {
     0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};

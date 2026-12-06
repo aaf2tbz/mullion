@@ -996,7 +996,7 @@ public:
     heap_props_ = {D3D12_HEAP_TYPE_DEFAULT};
     heap_flags_ = D3D12_HEAP_FLAG_SHARED;
     WMTTextureInfo texture_info{};
-    if (FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u)))
+    if (FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u, {})))
       return FAIL(E_INVALIDARG);
     if (!desc_.MipLevels)
       desc_.MipLevels = texture_info.mipmap_level_count;
