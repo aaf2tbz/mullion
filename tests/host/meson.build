@@ -40,8 +40,10 @@ test('host_tessellation_templates',
      suite : 'host', timeout : 600)
 # the converter's own functions, built for the host as the bridge links them, in one library the tests share: macOS
 # scans a new executable for malware at its first launch, about 15 s for each that carried its own copy of LLVM
-airconv_host_lib = shared_library('airconv_host', link_whole : [airconv_lib_darwin, dxbc_parser_native_lib],
-                                  link_args : [llvm_ld_flags_darwin, llvm_deps_darwin], native : true)
+# with the Mac side's Rust, which the parser reads containers and signatures with (rust/dxbc)
+airconv_host_lib = shared_library('airconv_host', mullion_unix_rs,
+                                  link_whole : [airconv_lib_darwin, dxbc_parser_native_lib],
+                                  link_args : [llvm_ld_flags_darwin, llvm_deps_darwin, '-lsqlite3'], native : true)
 airconv_host_dep = declare_dependency(link_with : airconv_host_lib,
                                       include_directories : [mullion_include_path, mullion_native_include_path,
                                                              include_directories('../../src/airconv')])
@@ -82,6 +84,17 @@ test('host_dxil_header',
      executable('host_dxil_header', 'dxil_header.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
+# the container's signatures through the parser's classes, which read them in Rust
+test('host_signatures',
+     executable('host_signatures', 'signatures.cpp', dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
+# the parser's two instruction decoders, the one in Rust and its own, over programs of every opcode (the corpus is
+# DXIL's; the test takes shaders and directories of them as arguments, for dumps of a game's)
+test('host_instructions',
+     executable('host_instructions', 'instructions.cpp', dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
 test('host_position_invariance',
      executable('host_position_invariance', 'position_invariance.cpp',
                 include_directories : llvm_include_path_darwin,
@@ -101,8 +114,9 @@ test('host_dxbc_hash', executable('host_dxbc_hash', ['dxbchash.cpp'], override_o
      suite : 'host')
 # the bridge's shader store, which is Objective-C built as the bridge builds it
 test('host_shader_store',
-     executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c'],
-                include_directories : [mullion_include_path, include_directories('../../src/winemetal', '../../src/airconv')],
+     executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c', mullion_unix_rs],
+                include_directories : [mullion_include_path, rust_inc,
+                                       include_directories('../../src/winemetal', '../../src/airconv')],
                 c_args : ['-ObjC', '-w'],
                 # the native architecture reaches only C++ links (the project's link arguments)
                 link_args : ['-arch', native_compiler_arch, '-framework', 'Foundation', '-framework', 'Metal',

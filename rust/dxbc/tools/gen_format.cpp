@@ -1,0 +1,212 @@
+// Writes rust/dxbc/src/format.rs: the token format's bit fields, values and operand counts, taken from Microsoft's own
+// header and table (libs/DXBCParser) by asking its macros, so none is copied by hand. The format is closed, so this is
+// run once more only if the decoder comes to read a field it does not yet:
+//
+//   c++ -std=c++20 -w -I libs/DXBCParser -I include/native/windows -I include/native/directx \
+//       rust/dxbc/tools/gen_format.cpp libs/DXBCParser/ShaderBinary.cpp -o gen_format && ./gen_format > rust/dxbc/src/format.rs
+#include "ShaderBinary.h"
+#include <cstdio>
+
+using namespace microsoft;
+using namespace microsoft::D3D10ShaderBinary;
+
+// a DECODE_ macro is a field: the bits of the token it reads and how far it shifts them down. found by giving it each
+// bit alone
+template <typename F>
+static void
+field(const char *name, F decode) {
+  unsigned mask = 0, shift = 0;
+  bool found = false;
+  for (unsigned bit = 0; bit < 32; bit++) {
+    unsigned long long out = (unsigned long long)decode(1u << bit);
+    if (!out)
+      continue;
+    unsigned at = 0;
+    while (!(out >> at & 1))
+      at++;
+    if (!found)
+      shift = bit - at, found = true;
+    if (bit - at != shift)
+      fprintf(stderr, "%s is not one field\n", name), exit(1);
+    mask |= 1u << bit;
+  }
+  printf("Field::new(%#010x, %u)", mask, shift);
+}
+
+#define FIELD(name, macro)                                                                                             \
+  printf("pub const %s: Field = ", name);                                                                              \
+  field(name, [](unsigned token) { return macro(token); });                                                            \
+  printf(";\n")
+#define FIELDS(name, count, macro)                                                                                     \
+  printf("pub const %s: [Field; %d] = [", name, count);                                                                \
+  for (int i = 0; i < count; i++) {                                                                                    \
+    field(name, [i](unsigned token) { return macro; });                                                                \
+    printf(", ");                                                                                                      \
+  }                                                                                                                    \
+  printf("];\n")
+#define VALUE(name, value) printf("pub const %s: u32 = %u;\n", name, (unsigned)(value))
+
+int
+main() {
+  printf("//! The token format's bit fields, values and operand counts. Written by rust/dxbc/tools/gen_format.cpp from\n"
+         "//! Microsoft's header (libs/DXBCParser/d3d12tokenizedprogramformat.hpp) and table (ShaderBinary.cpp): not edited\n"
+         "//! by hand.\n\n"
+         "/// The bits of a token a value is in, and how far down they are shifted.\n"
+         "#[derive(Debug, Clone, Copy)]\n"
+         "pub struct Field {\n    mask: u32,\n    shift: u32,\n}\n\n"
+         "impl Field {\n"
+         "    pub const fn new(mask: u32, shift: u32) -> Self {\n        Self { mask, shift }\n    }\n\n"
+         "    pub const fn of(self, token: u32) -> u32 {\n        (token & self.mask) >> self.shift\n    }\n}\n\n");
+
+  printf("// the program's first token\n");
+  FIELD("PROGRAM_TYPE", DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE);
+  FIELD("PROGRAM_MAJOR_VERSION", DECODE_D3D10_SB_TOKENIZED_PROGRAM_MAJOR_VERSION);
+  FIELD("PROGRAM_MINOR_VERSION", DECODE_D3D10_SB_TOKENIZED_PROGRAM_MINOR_VERSION);
+
+  printf("\n// an instruction's first token\n");
+  FIELD("OPCODE_TYPE", DECODE_D3D10_SB_OPCODE_TYPE);
+  FIELD("INSTRUCTION_LENGTH", DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH);
+  FIELD("OPCODE_EXTENDED", DECODE_IS_D3D10_SB_OPCODE_EXTENDED);
+  FIELD("INSTRUCTION_PRECISE_VALUES", DECODE_D3D11_SB_INSTRUCTION_PRECISE_VALUES);
+  FIELD("INSTRUCTION_SATURATE", DECODE_IS_D3D10_SB_INSTRUCTION_SATURATE_ENABLED);
+  FIELD("INSTRUCTION_TEST_BOOLEAN", DECODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN);
+  FIELD("INSTRUCTION_RETURN_TYPE", DECODE_D3D10_SB_INSTRUCTION_RETURN_TYPE);
+  FIELD("RESINFO_RETURN_TYPE", DECODE_D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE);
+  FIELD("SYNC_FLAGS", DECODE_D3D11_SB_SYNC_FLAGS);
+  FIELD("CUSTOMDATA_CLASS", DECODE_D3D10_SB_CUSTOMDATA_CLASS);
+  FIELD("RESOURCE_DIMENSION", DECODE_D3D10_SB_RESOURCE_DIMENSION);
+  FIELD("RESOURCE_SAMPLE_COUNT", DECODE_D3D10_SB_RESOURCE_SAMPLE_COUNT);
+  FIELD("RESOURCE_FLAGS", DECODE_D3D11_SB_RESOURCE_FLAGS);
+  FIELD("SAMPLER_MODE", DECODE_D3D10_SB_SAMPLER_MODE);
+  FIELD("INPUT_INTERPOLATION_MODE", DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE);
+  FIELD("CONSTANT_BUFFER_ACCESS_PATTERN", DECODE_D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN);
+  FIELD("GS_OUTPUT_PRIMITIVE_TOPOLOGY", DECODE_D3D10_SB_GS_OUTPUT_PRIMITIVE_TOPOLOGY);
+  FIELD("GS_INPUT_PRIMITIVE", DECODE_D3D10_SB_GS_INPUT_PRIMITIVE);
+  FIELD("GLOBAL_FLAGS", DECODE_D3D10_SB_GLOBAL_FLAGS);
+  FIELD("INPUT_CONTROL_POINT_COUNT", DECODE_D3D11_SB_INPUT_CONTROL_POINT_COUNT);
+  FIELD("OUTPUT_CONTROL_POINT_COUNT", DECODE_D3D11_SB_OUTPUT_CONTROL_POINT_COUNT);
+  FIELD("TESS_DOMAIN", DECODE_D3D11_SB_TESS_DOMAIN);
+  FIELD("TESS_PARTITIONING", DECODE_D3D11_SB_TESS_PARTITIONING);
+  FIELD("TESS_OUTPUT_PRIMITIVE", DECODE_D3D11_SB_TESS_OUTPUT_PRIMITIVE);
+  FIELD("INTERFACE_INDEXED_BIT", DECODE_D3D11_SB_INTERFACE_INDEXED_BIT);
+
+  printf("\n// tokens after it\n");
+  FIELD("EXTENDED_OPCODE_TYPE", DECODE_D3D10_SB_EXTENDED_OPCODE_TYPE);
+  FIELDS("ADDRESS_OFFSET", 3, DECODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(i, token));
+  FIELD("EXTENDED_RESOURCE_DIMENSION", DECODE_D3D11_SB_EXTENDED_RESOURCE_DIMENSION);
+  FIELD("EXTENDED_RESOURCE_DIMENSION_STRUCTURE_STRIDE", DECODE_D3D11_SB_EXTENDED_RESOURCE_DIMENSION_STRUCTURE_STRIDE);
+  FIELDS("EXTENDED_RESOURCE_RETURN_TYPE", 4, DECODE_D3D11_SB_EXTENDED_RESOURCE_RETURN_TYPE(token, i));
+  FIELDS("RESOURCE_RETURN_TYPE", 4, DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(token, i));
+  FIELD("NAME", DECODE_D3D10_SB_NAME);
+  FIELD("INTERFACE_TABLE_LENGTH", DECODE_D3D11_SB_INTERFACE_TABLE_LENGTH);
+  FIELD("INTERFACE_ARRAY_LENGTH", DECODE_D3D11_SB_INTERFACE_ARRAY_LENGTH);
+
+  printf("\n// an operand's first token\n");
+  FIELD("OPERAND_TYPE", DECODE_D3D10_SB_OPERAND_TYPE);
+  FIELD("OPERAND_NUM_COMPONENTS", DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS);
+  FIELD("OPERAND_EXTENDED", DECODE_IS_D3D10_SB_OPERAND_EXTENDED);
+  FIELD("OPERAND_4_COMPONENT_SELECTION_MODE", DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE);
+  FIELD("OPERAND_4_COMPONENT_MASK", DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK);
+  FIELDS("OPERAND_4_COMPONENT_SWIZZLE_SOURCE", 4, DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(token, i));
+  FIELD("OPERAND_4_COMPONENT_SELECT_1", DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1);
+  FIELD("OPERAND_INDEX_DIMENSION", DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION);
+  FIELDS("OPERAND_INDEX_REPRESENTATION", 3, DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(i, token));
+
+  printf("\n// and its second, when it is extended\n");
+  FIELD("EXTENDED_OPERAND_TYPE", DECODE_D3D10_SB_EXTENDED_OPERAND_TYPE);
+  FIELD("OPERAND_MODIFIER", DECODE_D3D10_SB_OPERAND_MODIFIER);
+  FIELD("OPERAND_MIN_PRECISION", DECODE_D3D11_SB_OPERAND_MIN_PRECISION);
+  FIELD("OPERAND_NON_UNIFORM", DECODE_D3D12_SB_OPERAND_NON_UNIFORM);
+
+  printf("\n// values of those fields\n");
+  VALUE("OPERAND_TYPE_IMMEDIATE32", D3D10_SB_OPERAND_TYPE_IMMEDIATE32);
+  VALUE("OPERAND_TYPE_IMMEDIATE64", D3D10_SB_OPERAND_TYPE_IMMEDIATE64);
+  VALUE("OPERAND_1_COMPONENT", D3D10_SB_OPERAND_1_COMPONENT);
+  VALUE("OPERAND_4_COMPONENT", D3D10_SB_OPERAND_4_COMPONENT);
+  VALUE("OPERAND_4_COMPONENT_MASK_MODE", D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE);
+  VALUE("OPERAND_4_COMPONENT_SWIZZLE_MODE", D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE);
+  VALUE("OPERAND_4_COMPONENT_SELECT_1_MODE", D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE);
+  VALUE("OPERAND_4_COMPONENT_MASK_X", D3D10_SB_OPERAND_4_COMPONENT_MASK_X);
+  VALUE("OPERAND_4_COMPONENT_MASK_Y", D3D10_SB_OPERAND_4_COMPONENT_MASK_Y);
+  VALUE("OPERAND_4_COMPONENT_MASK_Z", D3D10_SB_OPERAND_4_COMPONENT_MASK_Z);
+  VALUE("OPERAND_4_COMPONENT_MASK_ALL", D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL);
+  VALUE("COMPONENT_X", D3D10_SB_4_COMPONENT_X);
+  VALUE("OPERAND_INDEX_0D", D3D10_SB_OPERAND_INDEX_0D);
+  VALUE("OPERAND_INDEX_3D", D3D10_SB_OPERAND_INDEX_3D);
+  VALUE("OPERAND_INDEX_IMMEDIATE32", D3D10_SB_OPERAND_INDEX_IMMEDIATE32);
+  VALUE("OPERAND_INDEX_IMMEDIATE64", D3D10_SB_OPERAND_INDEX_IMMEDIATE64);
+  VALUE("OPERAND_INDEX_RELATIVE", D3D10_SB_OPERAND_INDEX_RELATIVE);
+  VALUE("OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE", D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE);
+  VALUE("EXTENDED_OPERAND_MODIFIER", D3D10_SB_EXTENDED_OPERAND_MODIFIER);
+  VALUE("EXTENDED_OPCODE_SAMPLE_CONTROLS", D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS);
+  VALUE("EXTENDED_OPCODE_RESOURCE_DIM", D3D11_SB_EXTENDED_OPCODE_RESOURCE_DIM);
+  VALUE("EXTENDED_OPCODE_RESOURCE_RETURN_TYPE", D3D11_SB_EXTENDED_OPCODE_RESOURCE_RETURN_TYPE);
+  VALUE("MAX_SIMULTANEOUS_EXTENDED_OPCODES", D3D11_SB_MAX_SIMULTANEOUS_EXTENDED_OPCODES);
+  VALUE("MAX_INSTRUCTION_OPERANDS", D3D10_SB_MAX_INSTRUCTION_OPERANDS);
+
+  printf("\n// the opcodes that are read in a way of their own\n");
+#define OPCODE(name) VALUE("OPCODE_" #name, D3D10_SB_OPCODE_##name)
+#define OPCODE11(name) VALUE("OPCODE_" #name, D3D11_SB_OPCODE_##name)
+  OPCODE(CUSTOMDATA);
+  OPCODE11(DCL_FUNCTION_BODY);
+  OPCODE11(DCL_FUNCTION_TABLE);
+  OPCODE11(DCL_INTERFACE);
+  OPCODE11(INTERFACE_CALL);
+  OPCODE(DCL_RESOURCE);
+  OPCODE(DCL_SAMPLER);
+  OPCODE11(DCL_STREAM);
+  OPCODE(DCL_TEMPS);
+  OPCODE(DCL_INDEXABLE_TEMP);
+  OPCODE(DCL_INPUT);
+  OPCODE(DCL_OUTPUT);
+  OPCODE(DCL_INPUT_SIV);
+  OPCODE(DCL_INPUT_SGV);
+  OPCODE(DCL_INPUT_PS);
+  OPCODE(DCL_INPUT_PS_SIV);
+  OPCODE(DCL_INPUT_PS_SGV);
+  OPCODE(DCL_OUTPUT_SIV);
+  OPCODE(DCL_OUTPUT_SGV);
+  OPCODE(DCL_INDEX_RANGE);
+  OPCODE(DCL_CONSTANT_BUFFER);
+  OPCODE(DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY);
+  OPCODE(DCL_GS_INPUT_PRIMITIVE);
+  OPCODE(DCL_MAX_OUTPUT_VERTEX_COUNT);
+  OPCODE11(DCL_GS_INSTANCE_COUNT);
+  OPCODE(DCL_GLOBAL_FLAGS);
+  OPCODE11(DCL_INPUT_CONTROL_POINT_COUNT);
+  OPCODE11(DCL_OUTPUT_CONTROL_POINT_COUNT);
+  OPCODE11(DCL_TESS_DOMAIN);
+  OPCODE11(DCL_TESS_PARTITIONING);
+  OPCODE11(DCL_TESS_OUTPUT_PRIMITIVE);
+  OPCODE11(DCL_HS_MAX_TESSFACTOR);
+  OPCODE11(DCL_HS_FORK_PHASE_INSTANCE_COUNT);
+  OPCODE11(DCL_HS_JOIN_PHASE_INSTANCE_COUNT);
+  OPCODE11(DCL_THREAD_GROUP);
+  OPCODE11(DCL_UNORDERED_ACCESS_VIEW_TYPED);
+  OPCODE11(DCL_UNORDERED_ACCESS_VIEW_RAW);
+  OPCODE11(DCL_UNORDERED_ACCESS_VIEW_STRUCTURED);
+  OPCODE11(DCL_THREAD_GROUP_SHARED_MEMORY_RAW);
+  OPCODE11(DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED);
+  OPCODE11(DCL_RESOURCE_RAW);
+  OPCODE11(DCL_RESOURCE_STRUCTURED);
+  OPCODE11(SYNC);
+  OPCODE(RESINFO);
+  VALUE("OPCODE_SAMPLE_INFO", D3D10_1_SB_OPCODE_SAMPLE_INFO);
+  OPCODE(IF);
+  OPCODE(BREAKC);
+  OPCODE(CONTINUEC);
+  OPCODE(RETC);
+  OPCODE(DISCARD);
+  OPCODE(CALLC);
+  OPCODE(NOP);
+  OPCODE(ADD);
+  OPCODE(MOV);
+  OPCODE(RET);
+  OPCODE(SAMPLE);
+  VALUE("NUM_OPCODES", D3D10_SB_NUM_OPCODES);
+
+  printf("\n/// How many operands each opcode has, by its number.\npub const OPERAND_COUNTS: [u8; NUM_OPCODES as usize] = [");
+  for (unsigned opcode = 0; opcode < D3D10_SB_NUM_OPCODES; opcode++)
+    printf("%s%u,", opcode % 24 ? " " : "\n    ", g_InstructionInfo[opcode].m_NumOperands);
+  printf("\n];\n");
+}

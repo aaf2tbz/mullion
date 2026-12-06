@@ -100,7 +100,12 @@ runs:
       run: | # zizmor: ignore[github-env]
         src=$RUNNER_TEMP/ninja-src
         git init --quiet "$src"
-        git -C "$src" fetch --quiet --depth 1 https://github.com/ninja-build/ninja "$NINJA_COMMIT"
+        # GitHub now and then refuses a runner's fetch ("could not read Username"): tried again, up to five times
+        for attempt in 1 2 3 4 5; do
+          git -C "$src" fetch --quiet --depth 1 https://github.com/ninja-build/ninja "$NINJA_COMMIT" && break
+          [ "$attempt" = 5 ] && exit 1
+          sleep $((attempt * 10))
+        done
         git -C "$src" checkout --quiet FETCH_HEAD
         (cd "$src" && python3 configure.py --bootstrap > /dev/null)
         mkdir -p "$RUNNER_TEMP/ninja-bin"
@@ -132,3 +137,8 @@ runs:
           echo "CCACHE_KEY=$CCACHE_KEY"
         } >> "$GITHUB_ENV"
         ccache -z
+
+    # Mullion's Rust (rust/, docs/RUST.md): the toolchain and targets rust/rust-toolchain.toml pins
+    - shell: bash
+      working-directory: rust
+      run: rustup toolchain install && rustup show active-toolchain

@@ -57,7 +57,7 @@
 
 namespace microsoft {
 
-typedef enum D3D10_SB_TOKENIZED_PROGRAM_TYPE
+typedef enum D3D10_SB_TOKENIZED_PROGRAM_TYPE : unsigned
 {
     D3D10_SB_PIXEL_SHADER       = 0,
     D3D10_SB_VERTEX_SHADER      = 1,
@@ -134,7 +134,7 @@ typedef enum D3D10_SB_TOKENIZED_PROGRAM_TYPE
 //
 // ----------------------------------------------------------------------------
 
-typedef enum D3D10_SB_OPCODE_TYPE {
+typedef enum D3D10_SB_OPCODE_TYPE : unsigned {
     D3D10_SB_OPCODE_ADD          ,
     D3D10_SB_OPCODE_AND          ,
     D3D10_SB_OPCODE_BREAK        ,
@@ -446,7 +446,7 @@ typedef enum D3D10_SB_OPCODE_TYPE {
 
 // Boolean test for conditional instructions such as if (if_z or if_nz)
 // This is part of the opcode specific control range.
-typedef enum D3D10_SB_INSTRUCTION_TEST_BOOLEAN
+typedef enum D3D10_SB_INSTRUCTION_TEST_BOOLEAN : unsigned
 {
     D3D10_SB_INSTRUCTION_TEST_ZERO       = 0,
     D3D10_SB_INSTRUCTION_TEST_NONZERO    = 1
@@ -478,7 +478,7 @@ typedef enum D3D10_SB_INSTRUCTION_TEST_BOOLEAN
 #define ENCODE_D3D11_SB_INSTRUCTION_PRECISE_VALUES(ComponentMask) (((ComponentMask)<<D3D11_SB_INSTRUCTION_PRECISE_VALUES_SHIFT)&D3D11_SB_INSTRUCTION_PRECISE_VALUES_MASK)
 
 // resinfo instruction return type
-typedef enum D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE
+typedef enum D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE : unsigned
 {
     D3D10_SB_RESINFO_INSTRUCTION_RETURN_FLOAT      = 0,
     D3D10_SB_RESINFO_INSTRUCTION_RETURN_RCPFLOAT   = 1,
@@ -563,7 +563,7 @@ typedef enum D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE
 //         on a case by case basis.
 //
 // ----------------------------------------------------------------------------
-typedef enum D3D10_SB_EXTENDED_OPCODE_TYPE
+typedef enum D3D10_SB_EXTENDED_OPCODE_TYPE : unsigned
 {
     D3D10_SB_EXTENDED_OPCODE_EMPTY           = 0,
     D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS = 1,
@@ -584,7 +584,7 @@ typedef enum D3D10_SB_EXTENDED_OPCODE_TYPE
 // type in OpcodeToken1.
 #define ENCODE_D3D10_SB_EXTENDED_OPCODE_TYPE(ExtOpcodeType) ((ExtOpcodeType)&D3D10_SB_EXTENDED_OPCODE_TYPE_MASK)
 
-typedef enum D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_COORD
+typedef enum D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_COORD : unsigned
 {
     D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_U        = 0,
     D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_V        = 1,
@@ -669,7 +669,7 @@ typedef enum D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_COORD
 //
 // ----------------------------------------------------------------------------
 
-typedef enum D3D10_SB_CUSTOMDATA_CLASS
+typedef enum D3D10_SB_CUSTOMDATA_CLASS : unsigned
 {
     D3D10_SB_CUSTOMDATA_COMMENT = 0,
     D3D10_SB_CUSTOMDATA_DEBUGINFO,
@@ -743,7 +743,7 @@ typedef enum D3D10_SB_CUSTOMDATA_CLASS
 // ----------------------------------------------------------------------------
 
 // Number of components in data vector referred to by operand.
-typedef enum D3D10_SB_OPERAND_NUM_COMPONENTS
+typedef enum D3D10_SB_OPERAND_NUM_COMPONENTS : unsigned
 {
     D3D10_SB_OPERAND_0_COMPONENT = 0,
     D3D10_SB_OPERAND_1_COMPONENT = 1,
@@ -762,7 +762,7 @@ typedef enum D3D10_SB_OPERAND_NUM_COMPONENTS
 // (D3D10_SB_OPERAND_NUM_COMPONENTS enum).
 #define ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(NumComp) ((NumComp)&D3D10_SB_OPERAND_NUM_COMPONENTS_MASK)
 
-typedef enum D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE
+typedef enum D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE : unsigned
 {
     D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE    = 0,  // mask 4 components
     D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE = 1,  // swizzle 4 components
@@ -781,7 +781,7 @@ typedef enum D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE
 // encode in OperandToken0 a value from D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE
 #define ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(SelectionMode) (((SelectionMode)<<D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE_SHIFT)&D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE_MASK)
 
-typedef enum D3D10_SB_4_COMPONENT_NAME
+typedef enum D3D10_SB_4_COMPONENT_NAME : unsigned
 {
     D3D10_SB_4_COMPONENT_X = 0,
     D3D10_SB_4_COMPONENT_Y = 1,
@@ -902,7 +902,7 @@ typedef enum D3D10_SB_4_COMPONENT_NAME
 
 // MACROS FOR DETERMINING OPERAND TYPE:
 
-typedef enum D3D10_SB_OPERAND_TYPE
+typedef enum D3D10_SB_OPERAND_TYPE : unsigned
 {
     D3D10_SB_OPERAND_TYPE_TEMP           = 0,  // Temporary Register File
     D3D10_SB_OPERAND_TYPE_INPUT          = 1,  // General Input Register File
@@ -966,7 +966,7 @@ typedef enum D3D10_SB_OPERAND_TYPE
 // ENCODER MACRO: Store operand type in OperandToken0.
 #define ENCODE_D3D10_SB_OPERAND_TYPE(OperandType) (((OperandType)<<D3D10_SB_OPERAND_TYPE_SHIFT)&D3D10_SB_OPERAND_TYPE_MASK)
 
-typedef enum D3D10_SB_OPERAND_INDEX_DIMENSION
+typedef enum D3D10_SB_OPERAND_INDEX_DIMENSION : unsigned
 {
     D3D10_SB_OPERAND_INDEX_0D = 0, // e.g. Position
     D3D10_SB_OPERAND_INDEX_1D = 1, // Most common.  e.g. Temp registers.
@@ -983,7 +983,7 @@ typedef enum D3D10_SB_OPERAND_INDEX_DIMENSION
 // (D3D10_SB_OPERAND_INDEX_DIMENSION enum) in OperandToken0.
 #define ENCODE_D3D10_SB_OPERAND_INDEX_DIMENSION(OperandIndexDim) (((OperandIndexDim)<<D3D10_SB_OPERAND_INDEX_DIMENSION_SHIFT)&D3D10_SB_OPERAND_INDEX_DIMENSION_MASK)
 
-typedef enum D3D10_SB_OPERAND_INDEX_REPRESENTATION
+typedef enum D3D10_SB_OPERAND_INDEX_REPRESENTATION : unsigned
 {
     D3D10_SB_OPERAND_INDEX_IMMEDIATE32               = 0, // Extra DWORD
     D3D10_SB_OPERAND_INDEX_IMMEDIATE64               = 1, // 2 Extra DWORDs
@@ -1052,7 +1052,7 @@ typedef enum D3D10_SB_OPERAND_INDEX_REPRESENTATION
 //
 // ----------------------------------------------------------------------------
 
-typedef enum D3D10_SB_EXTENDED_OPERAND_TYPE
+typedef enum D3D10_SB_EXTENDED_OPERAND_TYPE : unsigned
 {
     D3D10_SB_EXTENDED_OPERAND_EMPTY            = 0, // Might be used if this
                                                // enum is full and
@@ -1072,7 +1072,7 @@ typedef enum D3D10_SB_EXTENDED_OPERAND_TYPE
 // type in OperandToken1.
 #define ENCODE_D3D10_SB_EXTENDED_OPERAND_TYPE(ExtOperandType) ((ExtOperandType)&D3D10_SB_EXTENDED_OPERAND_TYPE_MASK)
 
-typedef enum D3D10_SB_OPERAND_MODIFIER
+typedef enum D3D10_SB_OPERAND_MODIFIER : unsigned
 {
     D3D10_SB_OPERAND_MODIFIER_NONE     = 0, // Nop.  This is the implied
                                              // default if the extended
@@ -1102,7 +1102,7 @@ typedef enum D3D10_SB_OPERAND_MODIFIER
 // fits in the extended operand token field. Implementations are free to 
 // execute at higher precision than the min - details spec'ed elsewhere.
 // This is part of the opcode specific control range.
-typedef enum D3D11_SB_OPERAND_MIN_PRECISION
+typedef enum D3D11_SB_OPERAND_MIN_PRECISION : unsigned
 {
     D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT    = 0, // Default precision 
                                                        // for the shader model
@@ -1365,7 +1365,7 @@ typedef enum D3D11_SB_OPERAND_MIN_PRECISION
 // (2) a DWORD indicating the space index.
 //
 // ----------------------------------------------------------------------------
-typedef enum D3D10_SB_SAMPLER_MODE
+typedef enum D3D10_SB_SAMPLER_MODE : unsigned
 {
     D3D10_SB_SAMPLER_MODE_DEFAULT      = 0,
     D3D10_SB_SAMPLER_MODE_COMPARISON   = 1,
@@ -1688,7 +1688,7 @@ typedef enum D3D10_SB_SAMPLER_MODE
 //
 // ----------------------------------------------------------------------------
 
-typedef enum D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN
+typedef enum D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN : unsigned
 {
     D3D10_SB_CONSTANT_BUFFER_IMMEDIATE_INDEXED  = 0,
     D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED    = 1
@@ -1740,13 +1740,13 @@ typedef enum D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN
 //     be used for argument substitutions when formatting.
 // ----------------------------------------------------------------------------
 
-typedef enum D3D11_SB_SHADER_MESSAGE_ID
+typedef enum D3D11_SB_SHADER_MESSAGE_ID : unsigned
 {
     D3D11_SB_SHADER_MESSAGE_ID_MESSAGE = 0x00200102,
     D3D11_SB_SHADER_MESSAGE_ID_ERROR = 0x00200103
 } D3D11_SB_SHADER_MESSAGE_ID;
 
-typedef enum D3D11_SB_SHADER_MESSAGE_FORMAT
+typedef enum D3D11_SB_SHADER_MESSAGE_FORMAT : unsigned
 {
     // No formatting, just a text string.  Operands are ignored.
     D3D11_SB_SHADER_MESSAGE_FORMAT_ANSI_TEXT,
@@ -1929,7 +1929,7 @@ typedef enum D3D11_SB_SHADER_MESSAGE_FORMAT
 //         extended.
 //
 // ----------------------------------------------------------------------------
-typedef enum D3D11_SB_TESSELLATOR_DOMAIN
+typedef enum D3D11_SB_TESSELLATOR_DOMAIN : unsigned
 {
     D3D11_SB_TESSELLATOR_DOMAIN_UNDEFINED = 0,
     D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE   = 1,
@@ -1964,7 +1964,7 @@ typedef enum D3D11_SB_TESSELLATOR_DOMAIN
 //         extended.
 //
 // ----------------------------------------------------------------------------
-typedef enum D3D11_SB_TESSELLATOR_PARTITIONING
+typedef enum D3D11_SB_TESSELLATOR_PARTITIONING : unsigned
 {
     D3D11_SB_TESSELLATOR_PARTITIONING_UNDEFINED       = 0,
     D3D11_SB_TESSELLATOR_PARTITIONING_INTEGER         = 1,
@@ -2000,7 +2000,7 @@ typedef enum D3D11_SB_TESSELLATOR_PARTITIONING
 //         extended.
 //
 // ----------------------------------------------------------------------------
-typedef enum D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE
+typedef enum D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE : unsigned
 {
     D3D11_SB_TESSELLATOR_OUTPUT_UNDEFINED     = 0,
     D3D11_SB_TESSELLATOR_OUTPUT_POINT         = 1,
@@ -2057,7 +2057,7 @@ typedef enum D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE
 //
 // ----------------------------------------------------------------------------
 
-typedef enum D3D10_SB_INTERPOLATION_MODE
+typedef enum D3D10_SB_INTERPOLATION_MODE : unsigned
 {
     D3D10_SB_INTERPOLATION_UNDEFINED = 0,
     D3D10_SB_INTERPOLATION_CONSTANT = 1,
@@ -2070,7 +2070,7 @@ typedef enum D3D10_SB_INTERPOLATION_MODE
 } D3D10_SB_INTERPOLATION_MODE;
 
 // Keep PRIMITIVE_TOPOLOGY values in sync with earlier DX versions (HW consumes values directly).
-typedef enum D3D10_SB_PRIMITIVE_TOPOLOGY
+typedef enum D3D10_SB_PRIMITIVE_TOPOLOGY : unsigned
 {
     D3D10_SB_PRIMITIVE_TOPOLOGY_UNDEFINED = 0,
     D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST = 1,
@@ -2086,7 +2086,7 @@ typedef enum D3D10_SB_PRIMITIVE_TOPOLOGY
     D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ = 13,
 } D3D10_SB_PRIMITIVE_TOPOLOGY;
 
-typedef enum D3D10_SB_PRIMITIVE
+typedef enum D3D10_SB_PRIMITIVE : unsigned
 {
     D3D10_SB_PRIMITIVE_UNDEFINED = 0,
     D3D10_SB_PRIMITIVE_POINT = 1,
@@ -2129,7 +2129,7 @@ typedef enum D3D10_SB_PRIMITIVE
     D3D11_SB_PRIMITIVE_32_CONTROL_POINT_PATCH = 39,
 } D3D10_SB_PRIMITIVE;
 
-typedef enum D3D10_SB_COMPONENT_MASK
+typedef enum D3D10_SB_COMPONENT_MASK : unsigned
 {
     D3D10_SB_COMPONENT_MASK_X = 1,
     D3D10_SB_COMPONENT_MASK_Y = 2,
@@ -2175,7 +2175,7 @@ typedef enum D3D10_SB_NAME : unsigned
     D3D12_SB_NAME_CULLPRIMITIVE = 25,
 } D3D10_SB_NAME;
 
-typedef enum D3D10_SB_RESOURCE_DIMENSION
+typedef enum D3D10_SB_RESOURCE_DIMENSION : unsigned
 {
     D3D10_SB_RESOURCE_DIMENSION_UNKNOWN = 0,
     D3D10_SB_RESOURCE_DIMENSION_BUFFER = 1,
@@ -2192,7 +2192,7 @@ typedef enum D3D10_SB_RESOURCE_DIMENSION
     D3D11_SB_RESOURCE_DIMENSION_STRUCTURED_BUFFER = 12,
 } D3D10_SB_RESOURCE_DIMENSION;
 
-typedef enum D3D10_SB_RESOURCE_RETURN_TYPE
+typedef enum D3D10_SB_RESOURCE_RETURN_TYPE : unsigned
 {
     D3D10_SB_RETURN_TYPE_UNORM = 1,
     D3D10_SB_RETURN_TYPE_SNORM = 2,
@@ -2214,7 +2214,7 @@ typedef enum D3D10_SB_REGISTER_COMPONENT_TYPE : unsigned
     D3D10_SB_REGISTER_COMPONENT_FLOAT32 = 3
 } D3D10_SB_REGISTER_COMPONENT_TYPE;
 
-typedef enum D3D10_SB_INSTRUCTION_RETURN_TYPE
+typedef enum D3D10_SB_INSTRUCTION_RETURN_TYPE : unsigned
 {
     D3D10_SB_INSTRUCTION_RETURN_FLOAT      = 0,
     D3D10_SB_INSTRUCTION_RETURN_UINT       = 1
