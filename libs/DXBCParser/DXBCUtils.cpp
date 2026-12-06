@@ -18,7 +18,9 @@ UINT DXBCGetSizeAssumingValidPointer(const void* pDXBC)
 {
     if( !pDXBC ) return 0;
 
-    return *(UINT*)((const BYTE*)pDXBC + DXBCSizeOffset);
+    UINT size;
+    memcpy(&size, (const BYTE*)pDXBC + DXBCSizeOffset, sizeof(size));
+    return size;
 }
 
 //---------------------------------------------------------------------------------------------------------------------------------
