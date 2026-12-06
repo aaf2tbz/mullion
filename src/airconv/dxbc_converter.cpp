@@ -1978,7 +1978,12 @@ static int SM50InitializeUncached(
     }
   } else {
     // 1. Collect information about the shader.
-    D3D10ShaderBinary::CShaderCodeParser CodeParser((CShaderToken *)DXBCParser.GetBlob(codeBlobIdx));
+    // the program is read only within its blob
+    D3D10ShaderBinary::CShaderCodeParser CodeParser(
+        (CShaderToken *)DXBCParser.GetBlob(codeBlobIdx), DXBCParser.GetBlobSize(codeBlobIdx)
+    );
+    if (CodeParser.Failed())
+      Refuse("a program whose length is not inside its blob");
     sm50_shader->shader_type = CodeParser.ShaderType();
     sm50_shader->bbs = read_control_flow(CodeParser, sm50_shader, inputParser, outputParser);
   }

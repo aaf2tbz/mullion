@@ -34,10 +34,15 @@ else
   error('One of the options -Dwine_build_path or -Dwine_install_path is required')
 endif
 
+# the Windows side's Rust (rust/pe): a source that is a static library is linked
+winemetal_src += mullion_pe_rs
+winemetal_src += mullion_pe_rs_stubs
+winemetal_ld_args += mullion_pe_rs_link_args
+
 winemetal_dll = shared_library('winemetal', winemetal_src,
   name_prefix         : '',
   dependencies        : [ lib_winecrt0, lib_ntdll, lib_dbghelp, airconv_forward_dep ],
-  include_directories : mullion_include_path,
+  include_directories : [ mullion_include_path, rust_inc ],
   install             : true,
   install_dir         : windows_builtin_install_dir,
   link_args           : winemetal_ld_args,

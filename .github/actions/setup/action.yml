@@ -132,3 +132,8 @@ runs:
           echo "CCACHE_KEY=$CCACHE_KEY"
         } >> "$GITHUB_ENV"
         ccache -z
+
+    # Mullion's Rust (rust/, docs/RUST.md): the toolchain and targets rust/rust-toolchain.toml pins
+    - shell: bash
+      working-directory: rust
+      run: rustup toolchain install && rustup show active-toolchain

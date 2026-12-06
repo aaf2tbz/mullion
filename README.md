@@ -116,7 +116,8 @@ does not.
 
 Building needs macOS, [Meson](https://mesonbuild.com) 1.3 or later, Xcode with the macOS 26.4 SDK and its Metal
 toolchain, [LLVM](https://github.com/llvm/llvm-project) 15 as static libraries for x86_64,
-[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH`, and a Wine build tree.
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH`, [Rust](https://rustup.rs) (`rustup toolchain install` in `rust/` installs what
+`rust-toolchain.toml` pins), and a Wine build tree.
 
 ```sh
 git submodule update --init

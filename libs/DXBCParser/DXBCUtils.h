@@ -133,6 +133,7 @@ public:
 private:
   void Init();
   void Cleanup();
+  HRESULT ReadSignatureBlob(const void *pSignature, UINT BlobSize, UINT Format);
 
   D3D11_SIGNATURE_PARAMETER *m_pSignatureParameters;
   UINT *m_pSemanticNameCharSums;
@@ -169,6 +170,7 @@ public:
 private:
   void Init();
   void Cleanup();
+  HRESULT ReadSignatureBlob(const void *pSignature, UINT BlobSize, UINT Format);
 
   D3D11_SIGNATURE_PARAMETER *m_pSignatureParameters;
   UINT *m_pSemanticNameCharSums;

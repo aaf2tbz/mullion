@@ -1,9 +1,7 @@
 #pragma once
-#include "thread.hpp"
+#include "winemetal.h"
 #include <algorithm>
-#include <mutex>
 #include <optional>
-#include <vector>
 #ifdef _WIN32
 #include <windef.h>
 #include <winbase.h>
@@ -32,6 +30,7 @@ public:
   ~RecordingArena() {
     if (base)
       VirtualFree(base, 0, MEM_RELEASE);
+    WMTArenaFree(blocks_);
   }
 
   // blocks are what the system gives address space in. the first `usable` bytes of it are handed out until Grow
@@ -42,50 +41,46 @@ public:
     SYSTEM_INFO system;
     GetSystemInfo(&system);
     block_ = system.dwAllocationGranularity;
-    used_.assign(kSize / block_, false);
-    limit_ = std::clamp<size_t>(usable / block_, 1, used_.size());
+    if (!blocks_)
+      blocks_ = WMTArenaNew(kSize / block_, usable / block_);
     return (base = VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
   }
 
   // how much of it from its start is handed out
   size_t
   Usable() {
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    return limit_ * block_;
+    return blocks_ ? WMTArenaUsable(blocks_) * block_ : 0;
   }
 
   // hands out the first `usable` bytes, no fewer than it did
   void
   Grow(size_t usable) {
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    limit_ = std::clamp<size_t>(usable / block_, limit_, used_.size());
+    if (blocks_)
+      WMTArenaGrow(blocks_, usable / block_);
   }
 
   // the first whole blocks in one piece that hold `bytes`, of those handed out
   std::optional<Run>
   Acquire(size_t bytes) {
-    size_t count = std::max<size_t>(bytes + block_ - 1, block_) / block_;
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    for (size_t i = 0, free = 0; i < limit_; i++) {
-      free = used_[i] ? 0 : free + 1;
-      if (free == count) {
-        std::fill_n(used_.begin() + (i + 1 - count), count, true);
-        return Run{(i + 1 - count) * block_, count * block_};
-      }
-    }
-    return {};
+    if (!blocks_)
+      return {};
+    size_t count = std::max<size_t>(bytes + block_ - 1, block_) / block_, first;
+    if (!WMTArenaAcquire(blocks_, count, &first))
+      return {};
+    return Run{first * block_, count * block_};
   }
 
+  // a run Acquire gave, whole
   void
   Release(const Run &run) {
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    std::fill_n(used_.begin() + run.offset / block_, run.length / block_, false);
+    if (blocks_)
+      WMTArenaRelease(blocks_, run.offset / block_, run.length / block_);
   }
 
 private:
-  size_t block_ = 0, limit_ = 0;
-  std::vector<bool> used_;
-  mullion::mutex mutex_;
+  size_t block_ = 0;
+  // which blocks are handed out is kept in Rust (rust/pe/src/arena.rs), under its own lock
+  mullion_arena *blocks_ = nullptr;
 };
 
 } // namespace mullion

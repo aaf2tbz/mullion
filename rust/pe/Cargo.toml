@@ -1,0 +1,20 @@
+[package]
+name = "mullion-pe"
+description = "The Windows side's Rust, one static library: linked into winemetal.dll, which every module links"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# the Windows modules read shaders too: winemetal.dll exports its C functions for them (WMTDxbc*)
+mullion-dxbc = { path = "../dxbc" }
+
+# the compile pools' tests under every interleaving: RUSTFLAGS="--cfg loom" cargo test -p mullion-pe --release pool
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
