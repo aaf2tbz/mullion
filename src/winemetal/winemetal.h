@@ -743,6 +743,9 @@ struct WMTRenderPassInfo {
   uint32_t render_target_height;
   uint32_t render_target_width;
   obj_handle_t visibility_buffer;
+  // the pass adds its counts to what visibility_buffer holds instead of storing them: an Apple7 GPU that starts a pass
+  // over partway (many draws over a large target) stores the counts of the segments before that point as 0 otherwise
+  uint8_t visibility_accumulate;
 };
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info);
@@ -2136,6 +2139,12 @@ WINEMETAL_API void ReleaseMetalView(obj_handle_t view);
 // moves a view to where its window's client area is now. false for a view that follows its window by itself
 WINEMETAL_API bool MetalView_setPlacement(obj_handle_t view, const struct WMTWindowPlacement *placement);
 
+// true while the view's host macOS window is fully occluded (NSWindowOcclusionStateVisible unset)
+WINEMETAL_API bool MetalView_isOccluded(obj_handle_t view);
+
+// waits until the view's host window becomes visible again or timeout_ms elapses (returns true if visible)
+WINEMETAL_API bool MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms);
+
 WINEMETAL_API void MTLCommandEncoder_setLabel(obj_handle_t encoder, obj_handle_t label);
 
 WINEMETAL_API void MTLDevice_setShouldMaximizeConcurrentCompilation(obj_handle_t device, bool value);
@@ -2840,7 +2849,8 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixDeviceSparseResidencyInTiles, WMTUnixDeviceNewSpecializedRenderPipeline,
        WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate, WMTUnixBinaryArchiveAdd,
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
-       WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewBufferMapped, WMTUnixSetThreadQoS, WMTUnixCallCount };
+       WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewBufferMapped, WMTUnixMetalViewIsOccluded,
+       WMTUnixMetalViewWaitVisible, WMTUnixSetThreadQoS, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);

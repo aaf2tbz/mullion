@@ -26,6 +26,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 pub mod metal_cache;
 
+/// how long a connection waits for another's lock on the store, where SQLite would otherwise fail at once and
+/// rusqlite wait 5 s
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// How many connections a reader keeps open between lookups. Lookups of more threads than that at once open and close
 /// a connection around themselves.
 pub const READER_CONNECTIONS: usize = 8;
@@ -143,6 +147,8 @@ impl Reader {
                 return None;
             }
         };
+        // a lookup waits this long for the store's lock before it counts as a miss
+        let _ = connection.busy_timeout(BUSY_TIMEOUT);
         if let Err(error) = connection.prepare_cached(&self.select) {
             log("CacheReader", format_args!("Failed to prepare SELECT: {error}"));
             return None;
@@ -236,6 +242,7 @@ impl Writer {
                     return None;
                 }
             };
+            let _ = connection.busy_timeout(BUSY_TIMEOUT);
             // readers read while it writes: without WAL they would wait for or fail on its writes
             match connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
                 Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
