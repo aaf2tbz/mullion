@@ -295,6 +295,16 @@ inline HWND GetDesktopWindow() {
   return nullptr;
 }
 
+inline BOOL IsIconic(HWND) {
+  return FALSE;
+}
+
+inline void Sleep(DWORD dwMilliseconds) {
+  struct timespec ts = {(time_t)(dwMilliseconds / 1000), (long)(dwMilliseconds % 1000) * 1000000};
+  while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+  }
+}
+
 #ifndef MAKEFOURCC
 #define MAKEFOURCC(ch0, ch1, ch2, ch3) \
   ((DWORD)(BYTE)(ch0) | ((DWORD)(BYTE)(ch1) << 8) | ((DWORD)(BYTE)(ch2) << 16) | ((DWORD)(BYTE)(ch3) << 24))

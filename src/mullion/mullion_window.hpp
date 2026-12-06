@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <windows.h>
+#include "util_win32_compat.h"
 
 namespace mullion {
 
