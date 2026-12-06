@@ -6,8 +6,6 @@
 
 #include "winemetal_thunks.h"
 #include <wineunixlib.h>
-#include "mullion_pe.h"
-#include "mullion_dxbc.h"
 #include "assert.h"
 #include "string.h"
 
@@ -1547,120 +1545,6 @@ WMTRemoveOtherVersions(const char *stem, const char *kept) {
   WMT_MEMPTR_SET(params.stem, stem);
   WMT_MEMPTR_SET(params.kept, kept);
   UNIX_CALL(WMTUnixRemoveOtherVersions, &params);
-}
-
-WINEMETAL_API uint32_t
-WMTRustSelfTest(void) {
-  return mullion_rs_selftest();
-}
-
-WINEMETAL_API struct mullion_arena *
-WMTArenaNew(size_t blocks, size_t usable) {
-  return mullion_arena_new(blocks, usable);
-}
-
-WINEMETAL_API void
-WMTArenaFree(struct mullion_arena *arena) {
-  mullion_arena_free(arena);
-}
-
-WINEMETAL_API size_t
-WMTArenaUsable(const struct mullion_arena *arena) {
-  return mullion_arena_usable(arena);
-}
-
-WINEMETAL_API void
-WMTArenaGrow(const struct mullion_arena *arena, size_t usable) {
-  mullion_arena_grow(arena, usable);
-}
-
-WINEMETAL_API int32_t
-WMTArenaAcquire(const struct mullion_arena *arena, size_t count, size_t *first) {
-  return mullion_arena_acquire(arena, count, first);
-}
-
-WINEMETAL_API int32_t
-WMTArenaRelease(const struct mullion_arena *arena, size_t first, size_t count) {
-  return mullion_arena_release(arena, first, count);
-}
-
-WINEMETAL_API const struct mullion_task *
-WMTTaskNew(void (*run)(void *context, uint32_t lane), void (*drop)(void *context), void *context) {
-  return mullion_task_new(run, drop, context);
-}
-
-WINEMETAL_API void
-WMTTaskRelease(const struct mullion_task *task) {
-  mullion_task_release(task);
-}
-
-WINEMETAL_API void
-WMTTaskWait(const struct mullion_task *task) {
-  mullion_task_wait(task);
-}
-
-WINEMETAL_API int32_t
-WMTTaskCancel(const struct mullion_task *task) {
-  return mullion_task_cancel(task);
-}
-
-WINEMETAL_API const struct mullion_pool *
-WMTPoolNew(uint32_t threads, uint32_t background_threads, void (*start)(void)) {
-  return mullion_pool_new(threads, background_threads, start);
-}
-
-WINEMETAL_API void
-WMTPoolSubmit(const struct mullion_pool *pool, const struct mullion_task *task, uint32_t lane) {
-  mullion_pool_submit(pool, task, lane);
-}
-
-WINEMETAL_API struct mullion_scheduler *
-WMTSchedulerNew(void *(*run)(void *task), int32_t (*is_done)(void *task), void (*set_done)(void *task),
-                void (*thread_start)(void), uint32_t threads, uint32_t max_threads) {
-  struct mullion_scheduler_fns functions = {run, is_done, set_done, thread_start};
-  return mullion_scheduler_new(&functions, threads, max_threads);
-}
-
-WINEMETAL_API void
-WMTSchedulerFree(struct mullion_scheduler *scheduler) {
-  mullion_scheduler_free(scheduler);
-}
-
-WINEMETAL_API void
-WMTSchedulerSubmit(const struct mullion_scheduler *scheduler, void *task) {
-  mullion_scheduler_submit(scheduler, task);
-}
-
-WINEMETAL_API uint64_t
-WMTSchedulerRunningThreads(const struct mullion_scheduler *scheduler) {
-  return mullion_scheduler_running_threads(scheduler);
-}
-
-WINEMETAL_API void
-WMTRustSetLog(void (*function)(uint32_t level, const uint8_t *message, size_t length)) {
-  mullion_rs_set_log(function);
-}
-
-WINEMETAL_API int32_t
-WMTDxbcContainerValid(const uint8_t *container, uint32_t size) {
-  return mullion_dxbc_container_valid(container, size);
-}
-
-WINEMETAL_API int32_t
-WMTDxbcReadSignature(const uint8_t *blob, uint32_t size, uint32_t format, uint32_t by_stream, uint8_t *block,
-                     size_t block_size, struct mullion_dxbc_signature_info *info) {
-  return mullion_dxbc_read_signature(blob, size, format, by_stream, block, block_size, info);
-}
-
-WINEMETAL_API uint32_t
-WMTDxbcProgramTokens(const uint8_t *blob, uint32_t size) {
-  return mullion_dxbc_program_tokens(blob, size);
-}
-
-WINEMETAL_API int32_t
-WMTDxbcDecodeInstruction(const uint8_t *program, uint32_t tokens, uint32_t offset,
-                         struct mullion_dxbc_instruction *instruction) {
-  return mullion_dxbc_decode_instruction(program, tokens, offset, instruction);
 }
 
 WINEMETAL_API obj_handle_t

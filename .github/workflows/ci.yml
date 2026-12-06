@@ -374,7 +374,7 @@ jobs:
       - name: Check the workflows and shell scripts
         run: |
           pipx run --spec actionlint-py==1.7.12.25 actionlint
-          shellcheck install.sh .github/*.sh rust/*.sh
+          shellcheck install.sh .github/*.sh
           pipx run zizmor==1.33.1 --offline .github
 
       - name: Check Python scripts and conformance JSON
@@ -395,39 +395,6 @@ jobs:
             git apply --check "$p" || { echo "::error file=$p::Fault patch does not apply cleanly"; fail=1; }
           done
           exit $fail
-
-  # Mullion's Rust on its own (docs/RUST.md): formatting, lints and the crates' tests, on the host
-  test-rust:
-    needs: [checks]
-    if: needs.checks.outputs.code == 'true'
-    runs-on: macos-26
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: rust
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Toolchain
-        run: rustup toolchain install && rustup show active-toolchain
-
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Lint
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-
-      - name: Test
-        run: cargo test --locked --workspace --all-features
-
-      # the compile pools under every interleaving of their threads (rust/pe/src/pool/tests.rs)
-      - name: Model check
-        run: cargo test --locked -p mullion-pe --release pool
-        env:
-          RUSTFLAGS: --cfg loom
 
   # x86_64 and the x86 WoW64 half, with GCC
   build-gcc-release-windows-cross:
@@ -851,7 +818,6 @@ jobs:
     if: github.event_name == 'pull_request' && needs.checks.outputs.code == 'true'
     needs:
       - checks
-      - test-rust
       - build-gcc-release-windows-cross
       - build-clang-windows-cross
       - test-host
@@ -885,7 +851,6 @@ jobs:
     if: always()
     needs:
       - checks
-      - test-rust
       - build-gcc-release-windows-cross
       - build-clang-windows-cross
       - test-host
