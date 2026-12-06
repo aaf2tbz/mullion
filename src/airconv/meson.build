@@ -115,7 +115,8 @@ executable('airconv', airconv_src + airconv_cli_src,
   include_directories : [ mullion_include_path, llvm_include_path ],
   cpp_args            : [ airconv_args, '-DWIN_EXPORT' ],
   dependencies        : [ dxbc_parser_dep, lib_d3dcompiler ],
-  link_args           : [ llvm_ld_flags, llvm_deps ]
+  # LLVM's static libraries call into ntdll (RtlGetLastNtStatus)
+  link_args           : [ llvm_ld_flags, llvm_deps, '-lntdll' ]
 )
 
 endif
