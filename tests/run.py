@@ -754,6 +754,8 @@ def environment(args):
     base = dict(os.environ, WINEPREFIX=str(prefix), WINEDEBUG=os.environ.get("WINEDEBUG", "-all"), MULLION_SHADER_CACHE="0")
     # the tests are of the complete implementation: the work mullion.conf leaves out by default is done
     base.setdefault("MULLION_CONFIG", COMPLETE)
+    # and what is not reported by default is: format list casting (src/d3d12/d3d12_device.cpp, OPTIONS12)
+    base.setdefault("MULLION_D3D12_FORMAT_CASTING", "1")
     if getattr(args, "benchmark", False):
         base.pop("NSZombieEnabled", None)
     else:

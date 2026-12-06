@@ -76,6 +76,9 @@ so a run can be compared with and without it. Unset, each reports what Mullion s
   atomics or native 16-bit shader operations
 - `MULLION_D3D12_UMA=0`: a GPU of its own memory; `MULLION_D3D12_TBR=0`: no tile-based renderer
 - `MULLION_D3D12_MINMAX_FILTER=0`: pipelines without the minimum and maximum filters' emulation
+- `MULLION_D3D12_FORMAT_CASTING=1`: format list casting (`RelaxedFormatCastingSupported`), which is not reported
+  otherwise: Phantom Blade Zero ran out of memory within minutes with it. The log's `format lists:` lines count the
+  textures made with a list, those that take Metal's format view for it, and the twins compressed ones were given
 - `MULLION_D3D12_PLACED_UNOPTIMIZED=1`: placed textures made without Metal's GPU-optimized layout
 
 ## 4. Use Wine and Metal diagnostics
