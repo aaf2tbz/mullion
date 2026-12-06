@@ -21,6 +21,11 @@ const LOCK_NAME: &str = "mullion.lock";
 const LIMIT_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 /// `MULLION_METAL_CACHE_LIMIT`'s default, in MB.
 const DEFAULT_LIMIT_MB: u64 = 8192;
+/// Metal's record of which binary archives' entries a program used (LMDB), in its cache folder.
+const USAGE_NAME: &str = "archiveUsage.db";
+/// The record is removed past this size. Metal gives it a map of 1 MB and never trims it: once full, every write to
+/// it fails (`MDB_MAP_FULL`, logged at each) for all the program's later runs. A long session adds some 70 KB.
+const USAGE_LIMIT: u64 = 768 << 10;
 
 fn open_lock(folder: &Path) -> io::Result<File> {
     // std opens with O_CLOEXEC: a process this one starts (Wine's explorer) does not keep the lock
@@ -61,15 +66,30 @@ fn background(name: &str, class: libc::qos_class_t, work: impl FnOnce() + Send +
 /// Metal's working folders (`gpuarchiver-` and six digits, one per binary archive added to) that ended processes left
 /// in `cache`. Takes the folder's lock shared for the rest of the process's life, and returns the folders to remove:
 /// found only when the lock could be taken alone first, so all of them are of processes that ended.
+///
+/// With the lock taken alone, Metal's usage record is removed too once it nears the size at which Metal can write to
+/// it no more ([`USAGE_LIMIT`]): here and not off this thread, before Metal opens it. Metal starts another.
 pub fn take_lock_and_find_ended(cache: &Path) -> Vec<PathBuf> {
     let Ok(lock) = open_lock(cache) else { return Vec::new() };
     let mut ended = Vec::new();
-    if flock(&lock, libc::LOCK_EX | libc::LOCK_NB).is_ok()
-        && let Ok(entries) = fs::read_dir(cache)
-    {
-        ended.extend(
-            entries.flatten().filter(|e| e.file_name().as_bytes().starts_with(b"gpuarchiver-")).map(|e| e.path()),
-        );
+    if flock(&lock, libc::LOCK_EX | libc::LOCK_NB).is_ok() {
+        if let Ok(entries) = fs::read_dir(cache) {
+            ended.extend(
+                entries.flatten().filter(|e| e.file_name().as_bytes().starts_with(b"gpuarchiver-")).map(|e| e.path()),
+            );
+        }
+        let usage = cache.join(USAGE_NAME);
+        let bytes = fs::metadata(usage.join("data.mdb")).map_or(0, |meta| meta.len());
+        if bytes >= USAGE_LIMIT && fs::remove_dir_all(&usage).is_ok() {
+            log(
+                "mullion",
+                format_args!(
+                    "Metal's record of archive use was nearly full ({} KB): removed {}",
+                    bytes >> 10,
+                    usage.display()
+                ),
+            );
+        }
     }
     let _ = flock(&lock, libc::LOCK_SH);
     // held until the process ends
@@ -301,6 +321,32 @@ mod tests {
         fs::create_dir(free.path().join("gpuarchiver-000001")).unwrap();
         fs::create_dir(free.path().join("functions")).unwrap();
         assert_eq!(take_lock_and_find_ended(free.path()), [free.path().join("gpuarchiver-000001")]);
+    }
+
+    #[test]
+    fn a_usage_record_near_its_limit_is_removed_when_no_process_holds_the_cache() {
+        let record = |cache: &Path, bytes: u64| {
+            fs::create_dir(cache.join(USAGE_NAME)).unwrap();
+            File::create(cache.join(USAGE_NAME).join("data.mdb")).unwrap().set_len(bytes).unwrap();
+            fs::write(cache.join(USAGE_NAME).join("lock.mdb"), b"").unwrap();
+        };
+        let small = tempfile::tempdir().unwrap();
+        record(small.path(), USAGE_LIMIT - 1);
+        take_lock_and_find_ended(small.path());
+        assert_eq!(names(small.path()), [USAGE_NAME, LOCK_NAME]);
+
+        let held = tempfile::tempdir().unwrap();
+        record(held.path(), USAGE_LIMIT);
+        let holder = open_lock(held.path()).unwrap();
+        flock(&holder, libc::LOCK_SH).unwrap();
+        take_lock_and_find_ended(held.path());
+        assert_eq!(names(held.path()), [USAGE_NAME, LOCK_NAME]);
+
+        let full = tempfile::tempdir().unwrap();
+        record(full.path(), USAGE_LIMIT);
+        fs::create_dir(full.path().join("functions")).unwrap();
+        take_lock_and_find_ended(full.path());
+        assert_eq!(names(full.path()), ["functions", LOCK_NAME]);
     }
 
     #[test]
