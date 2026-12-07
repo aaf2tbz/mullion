@@ -7,7 +7,6 @@
 #include "d3d11_on12.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_class_linkage.hpp"
-#include "d3d11_conformance_rules.hpp"
 #include "d3d11_inspection.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_context_state.hpp"
@@ -1577,11 +1576,9 @@ private:
   ValidUsage(D3D11_USAGE usage, UINT bind, UINT cpu, bool initial, bool is_buffer = false) const {
     switch (usage) {
     case D3D11_USAGE_DEFAULT:
-      return IsDefaultBufferCpuAccessValid(
-          is_buffer, feature_level_ >= D3D_FEATURE_LEVEL_11_0, bind, cpu,
-          D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-          D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE
-      );
+      return !cpu || (is_buffer && feature_level_ >= D3D_FEATURE_LEVEL_11_0 &&
+                      !(cpu & ~(D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE)) && bind &&
+                      !(bind & ~(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)));
     case D3D11_USAGE_IMMUTABLE:
       return initial && !cpu && bind && !(bind & kD3D11OutputBindFlags);
     case D3D11_USAGE_DYNAMIC:
