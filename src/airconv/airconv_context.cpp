@@ -605,6 +605,14 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     };
     GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
+    // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
+    // the shader cache's key has, for another window): more, and Metal's compiler spills them. Function-level
+    // here, as in the aaf2 lineage: at module level after domain inlining it faults on atomic64 lock loops
+    // (host d3d12_atomic64_parts, cold cache).
+    if (!skip || !strstr(skip, "hoist-loads")) {
+      auto window = getenv("MULLION_AIRCONV_HOIST_LOADS");
+      GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(window ? atoi(window) : 32));
+    }
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }
@@ -649,23 +657,13 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     }
   }
 
-  // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
-  // the shader cache's key has, for another window): more, and Metal's compiler spills them
-  auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
   auto temp = getenv("DXMT_TEMP_O2");
-  if ((!skip || !strstr(skip, "hoist-loads")) || temp) {
+  if (temp) {
     MAM.invalidate(M, PreservedAnalyses::none());
     ModulePassManager PostMPM;
-    if (!skip || !strstr(skip, "hoist-loads")) {
-      FunctionPassManager HoistPM;
-      auto window = getenv("MULLION_AIRCONV_HOIST_LOADS");
-      HoistPM.addPass(llvm::air::HoistLoadsPass(window ? atoi(window) : 32));
-      PostMPM.addPass(createModuleToFunctionPassAdaptor(std::move(HoistPM), true /* ? */));
-    }
-    if (temp)
-      PostMPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
-          temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
-      )));
+    PostMPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
+        temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
+    )));
     PostMPM.run(M, MAM);
   }
   ContractOutsidePosition(M);
