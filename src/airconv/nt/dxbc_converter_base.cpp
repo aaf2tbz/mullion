@@ -39,6 +39,12 @@
 
 namespace mullion::dxbc {
 
+
+llvm::ArrayType *
+GetArrayType(llvm::Value *Array) {
+  return llvm::cast<llvm::ArrayType>(mullion::air::typed::PointeeIR(Array));
+}
+
 llvm::Value *
 Converter::LoadOperandIndex(const IndexByTempComponent &SrcOpIndex) {
   auto Comp = SrcOpIndex.component;
@@ -225,7 +231,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
 
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = res.input.type_int4;
+  auto TyHandle = GetArrayType(Handle);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -245,7 +251,7 @@ Converter::LoadOperand(const SrcOperandTemp &SrcOp, mask_t Mask) {
 
   auto &Temp = SrcOp.phase != ~0u ? res.phases[SrcOp.phase].temp : res.temp;
   auto Handle = Temp.ptr_int4;
-  auto TyHandle = Temp.type_int4;
+  auto TyHandle = GetArrayType(Handle);
   auto TyInt = air.getIntTy();
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
@@ -371,7 +377,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandIndexableInput &SrcOp, mask_t Mask) {
 
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = res.input.type_int4;
+  auto TyHandle = GetArrayType(Handle);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -390,7 +396,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputICP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = res.input.type_int4;
+  auto TyHandle = GetArrayType(Handle);
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
   auto RegId = LoadOperandIndex(SrcOp.regid);
@@ -412,7 +418,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputPC &SrcOp, mask_t Mask) {
 
   auto Handle = res.patch_constant_output.ptr_int4;
-  auto TyHandle = res.patch_constant_output.type_int4;
+  auto TyHandle = GetArrayType(Handle);
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -431,7 +437,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputOCP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = res.output.type_int4;
+  auto TyHandle = GetArrayType(Handle);
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
   auto RegId = LoadOperandIndex(SrcOp.regid);
@@ -602,7 +608,7 @@ Converter::StoreOperand(const DstOperandOutput &DstOp, llvm::Value *Value) {
 
   auto &Out = DstOp.phase != ~0u ? res.patch_constant_output : res.output;
   auto Handle = Out.ptr_int4;
-  auto TyHandle = Out.type_int4;
+  auto TyHandle = GetArrayType(Handle);
 
   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
     auto Ptr = ir.CreateInBoundsGEP(TyHandle, Handle, {ir.getInt32(0), ir.getInt32(DstOp.regid)});
@@ -620,7 +626,7 @@ Converter::StoreOperandHull(const DstOperandOutput &DstOp, llvm::Value *Value) {
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = res.output.type_int4;
+  auto TyHandle = GetArrayType(Handle);
 
   auto CPId = res.thread_id_in_patch;
   auto RegId = ir.getInt32(DstOp.regid);
@@ -666,7 +672,7 @@ Converter::StoreOperand(const DstOperandIndexableOutput &DstOp, llvm::Value *Val
 
   auto &Out = DstOp.phase != ~0u ? res.patch_constant_output : res.output;
   auto Handle = Out.ptr_int4;
-  auto TyHandle = Out.type_int4;
+  auto TyHandle = GetArrayType(Handle);
   auto Index = LoadOperandIndex(DstOp.regindex);
 
   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
@@ -685,7 +691,7 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value 
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = res.output.type_int4;
+  auto TyHandle = GetArrayType(Handle);
   auto Index = ir.CreateAdd(
       ir.CreateMul(res.thread_id_in_patch, ir.getInt32(res.output_element_count)), LoadOperandIndex(DstOp.regindex)
   );
@@ -707,7 +713,7 @@ Converter::StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value) {
 
   auto &Temp = DstOp.phase != ~0u ? res.phases[DstOp.phase].temp : res.temp;
   auto Handle = Temp.ptr_int4;
-  auto TyHandle = Temp.type_int4;
+  auto TyHandle = GetArrayType(Handle);
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
     auto Ptr = ir.CreateInBoundsGEP(

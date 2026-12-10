@@ -2619,7 +2619,6 @@ AIRCONV_API int SM50Compile(
   }
 
   // pArgs is ignored for now
-  LLVMContext context;
 
   // the root constants a pixel shader is specialized on, read where its root signature's bindings are made
   SM50_SHADER_ROOT_CONSTANTS_DATA *root_constants = nullptr;
@@ -2631,7 +2630,7 @@ AIRCONV_API int SM50Compile(
 
   // what the converter means by its pointers (air_typed.hpp), while this context is used
 
-  mullion::air::typed::Scope typed_scope(context);
+  mullion::air::typed::Scope typed_scope(c.context);
 
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)pShader)->shader_info;
 
@@ -2667,11 +2666,10 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
   }
 
   // pArgs is ignored for now
-  LLVMContext context;
 
   // what the converter means by its pointers (air_typed.hpp), while this context is used
 
-  mullion::air::typed::Scope typed_scope(context);
+  mullion::air::typed::Scope typed_scope(c.context);
   auto &shader_info =
     ((mullion::dxbc::SM50ShaderInternal *)pHullShader)->shader_info;
 
@@ -2704,11 +2702,10 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
   }
 
   // pArgs is ignored for now
-  LLVMContext context;
 
   // what the converter means by its pointers (air_typed.hpp), while this context is used
 
-  mullion::air::typed::Scope typed_scope(context);
+  mullion::air::typed::Scope typed_scope(c.context);
   auto &shader_info =
     ((mullion::dxbc::SM50ShaderInternal *)pDomainShader)->shader_info;
   // with a geometry shader after it the domain shader runs in the geometry shader's function
@@ -2760,11 +2757,10 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
   }
 
   // pArgs is ignored for now
-  LLVMContext context;
 
   // what the converter means by its pointers (air_typed.hpp), while this context is used
 
-  mullion::air::typed::Scope typed_scope(context);
+  mullion::air::typed::Scope typed_scope(c.context);
   // the vertex shader's own operations; without a geometry shader the pipeline only streams output
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
 
@@ -2796,11 +2792,10 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   }
 
   // pArgs is ignored for now
-  LLVMContext context;
 
   // what the converter means by its pointers (air_typed.hpp), while this context is used
 
-  mullion::air::typed::Scope typed_scope(context);
+  mullion::air::typed::Scope typed_scope(c.context);
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)(pGeometryShader ? pGeometryShader : pVertexShader))->shader_info;
   SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
   bool pass_through =
