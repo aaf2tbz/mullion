@@ -22,6 +22,7 @@
 
 #include "Metal.hpp"
 #include <d3d12.h>
+#include <cmath>
 #include <deque>
 #include <span>
 #include "d3d11_annotation.hpp"
@@ -35,6 +36,7 @@
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
+#include "util_env.hpp"
 #include "d3d11_query.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
@@ -49,6 +51,14 @@
 #include "util_win32_compat.h"
 
 namespace mullion {
+
+/* MULLION_ASYNC_PSO=1: don't block command encoding on pipelines that are still
+ * compiling in the thread pool; skip the affected draws instead (they show
+ * up a frame or two later). Avoids frame-time spikes on first use. Ported from DXMT owfix patch 01. */
+static inline bool AsyncPipelinesEnabled() {
+  static const bool enabled = env::getEnvVar("MULLION_ASYNC_PSO") == "1";
+  return enabled;
+}
 
 template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj);
 
@@ -1525,6 +1535,7 @@ public:
         enc.countPipelineStatistics(VertexCount, 1, get_primitive_vertex_count(Primitive));
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
+      if (enc.currentRenderEncoder()->pso_pending) return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
       cmd.type = WMTRenderCommandDraw;
       cmd.primitive_type = Primitive;
@@ -1574,6 +1585,7 @@ public:
                                     IndexBufferOffset + index_sub_offset);
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
+      if (enc.currentRenderEncoder()->pso_pending) return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed>();
       cmd.type = WMTRenderCommandDrawIndexed;
       cmd.primitive_type = Primitive;
@@ -1622,6 +1634,7 @@ public:
         enc.countPipelineStatistics(VertexCountPerInstance, InstanceCount, get_primitive_vertex_count(Primitive));
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
+      if (enc.currentRenderEncoder()->pso_pending) return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
       cmd.type = WMTRenderCommandDraw;
       cmd.primitive_type = Primitive;
@@ -1680,6 +1693,7 @@ public:
                                     IndexBufferOffset + index_sub_offset);
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
+      if (enc.currentRenderEncoder()->pso_pending) return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed>();
       cmd.type = WMTRenderCommandDrawIndexed;
       cmd.primitive_type = Primitive;
@@ -1710,7 +1724,7 @@ public:
       auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
       if (!PatchCountPerInstance)
         return;
-      auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
+      auto PatchPerGroup = 32 / (enc.tess_threads_per_patch ? enc.tess_threads_per_patch : 32); // 0 while PSO compiling (async)
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
@@ -1728,6 +1742,7 @@ public:
       enc.resolveRenderPassBarrier();
       enc.encodeTessellationTemplates();
       auto draw = [&] {
+        if (enc.currentRenderEncoder()->pso_pending) return;
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
         cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
         cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
@@ -1779,7 +1794,7 @@ public:
       auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
       if (!PatchCountPerInstance)
         return;
-      auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
+      auto PatchPerGroup = 32 / (enc.tess_threads_per_patch ? enc.tess_threads_per_patch : 32); // 0 while PSO compiling (async)
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
@@ -1799,6 +1814,7 @@ public:
       enc.resolveRenderPassBarrier();
       enc.encodeTessellationTemplates();
       auto draw = [&] {
+        if (enc.currentRenderEncoder()->pso_pending) return;
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed>();
         cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexed;
         cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
@@ -1867,6 +1883,7 @@ public:
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       auto draw = [&] {
+        if (enc.currentRenderEncoder()->pso_pending) return;
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw>();
         cmd.type = WMTRenderCommandMullionGeometryDraw;
         cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
@@ -1926,6 +1943,7 @@ public:
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       auto draw = [&] {
+        if (enc.currentRenderEncoder()->pso_pending) return;
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw_indexed>();
         cmd.type = WMTRenderCommandMullionGeometryDrawIndexed;
         cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
@@ -1990,6 +2008,7 @@ public:
         }
         enc.bumpVisibilityResultOffset();
         enc.resolveRenderPassBarrier();
+        if (enc.currentRenderEncoder()->pso_pending) return;
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
         cmd.type = WMTRenderCommandDrawIndexedIndirect;
         cmd.primitive_type = Primitive;
@@ -2038,6 +2057,7 @@ public:
         }
         enc.bumpVisibilityResultOffset();
         enc.resolveRenderPassBarrier();
+        if (enc.currentRenderEncoder()->pso_pending) return;
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indirect>();
         cmd.type = WMTRenderCommandDrawIndirect;
         cmd.primitive_type = Primitive;
@@ -2082,6 +2102,7 @@ public:
         enc.bumpVisibilityResultOffset();
         enc.resolveRenderPassBarrier();
         auto draw = [&] {
+          if (enc.currentRenderEncoder()->pso_pending) return;
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw_indirect>();
           cmd.type = WMTRenderCommandMullionGeometryDrawIndirect;
           cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
@@ -2147,6 +2168,7 @@ public:
         enc.bumpVisibilityResultOffset();
         enc.resolveRenderPassBarrier();
         auto draw = [&] {
+          if (enc.currentRenderEncoder()->pso_pending) return;
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw_indexed_indirect>();
           cmd.type = WMTRenderCommandMullionGeometryDrawIndexedIndirect;
           cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
@@ -2189,7 +2211,7 @@ public:
         );
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
 
-        auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
+        auto PatchPerGroup = 32 / (enc.tess_threads_per_patch ? enc.tess_threads_per_patch : 32); // 0 while PSO compiling (async)
         auto ThreadsPerPatch = enc.tess_threads_per_patch;
   
         if (enc.pipelineStatisticsActive())
@@ -2199,6 +2221,7 @@ public:
         enc.resolveRenderPassBarrier();
         enc.encodeTessellationTemplates();
         auto draw = [&] {
+        if (enc.currentRenderEncoder()->pso_pending) return;
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
           cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
           cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
@@ -2232,7 +2255,7 @@ public:
         );
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
 
-        auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
+        auto PatchPerGroup = 32 / (enc.tess_threads_per_patch ? enc.tess_threads_per_patch : 32); // 0 while PSO compiling (async)
         auto ThreadsPerPatch = enc.tess_threads_per_patch;
         auto [index_buffer, index_buffer_offset, index_stride] = IndexBuffer(enc);
   
@@ -2244,6 +2267,7 @@ public:
         enc.resolveRenderPassBarrier();
         enc.encodeTessellationTemplates();
         auto draw = [&] {
+        if (enc.currentRenderEncoder()->pso_pending) return;
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect>();
           cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect;
           cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
@@ -2271,7 +2295,7 @@ public:
       ArgumentEncodingContext &enc, WMT::Buffer args, uint64_t args_va, uint32_t args_offset, uint32_t control_points,
       const auto &dispatch, uint64_t max_object_threadgroups, uint64_t targets
   ) {
-    auto patch_per_group = 32 / enc.tess_threads_per_patch;
+    auto patch_per_group = 32 / (enc.tess_threads_per_patch ? enc.tess_threads_per_patch : 32); // 0 while PSO compiling (async)
     auto encoder = enc.currentRenderEncoder();
     if (targets)
       enc.encodeGSDispatchArgumentsMarshal(
@@ -2314,6 +2338,7 @@ public:
       if (enc.pipelineStatisticsActive())
         enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(Primitive), 0, 0, 0,
                                     enc.draw_auto_arguments.gpu_address + enc.draw_auto_arguments.offset);
+      if (enc.currentRenderEncoder()->pso_pending) return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indirect>();
       cmd.type = WMTRenderCommandDrawIndirect;
       cmd.primitive_type = Primitive;
@@ -2365,6 +2390,7 @@ public:
             dispatch.gpu_buffer, dispatch.gpu_address, grids, max_part, parts, dispatch.gpu_address + dispatch.offset
         );
         auto draw = [&] {
+          if (enc.currentRenderEncoder()->pso_pending) return;
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw_indirect>();
           cmd.type = WMTRenderCommandMullionGeometryDrawIndirect;
           cmd.dispatch_args_buffer = dispatch.gpu_buffer;
@@ -2390,11 +2416,12 @@ public:
         auto dispatch = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
         enc.encodeTessellationTemplates();
         auto draw = [&] {
+          if (enc.currentRenderEncoder()->pso_pending) return;
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
           cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
           cmd.dispatch_args_buffer = dispatch.gpu_buffer;
           cmd.dispatch_args_offset = dispatch.offset;
-          cmd.patch_per_group = 32 / enc.tess_threads_per_patch;
+          cmd.patch_per_group = 32 / (enc.tess_threads_per_patch ? enc.tess_threads_per_patch : 32); // 0 while PSO compiling (async)
           cmd.threads_per_patch = enc.tess_threads_per_patch;
           cmd.indirect_args_buffer = arguments.gpu_buffer;
           cmd.indirect_args_offset = arguments.offset;
@@ -2506,7 +2533,7 @@ public:
   SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
     std::lock_guard<mutex_t> lock(mutex);
     InitReturnPtr(ppPreviousState);
-    if (!pState)
+    if (GetType() == D3D11_DEVICE_CONTEXT_DEFERRED || !pState)
       return;
     // the state so far goes to the object that was current, which the context makes when none was set yet
     Com<MTLD3D11DeviceContextState> next = static_cast<MTLD3D11DeviceContextState *>(pState),
@@ -5827,6 +5854,13 @@ public:
       pass_written_recent_ = {};
       pass_index_buffer_ = nullptr;
       unrasterized_pass_samples_ = 0;
+      ClearFragmentAccess();
+      pass_prelude_ = nullptr;
+      pass_used_.clear();
+      pass_written_.clear();
+      pass_used_recent_ = {};
+      pass_written_recent_ = {};
+      pass_index_buffer_ = nullptr;
       break;
     }
     case CommandBufferState::ComputeEncoderActive:
@@ -6543,6 +6577,11 @@ public:
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_tessellation = 1;
       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
+      if (AsyncPipelinesEnabled() && !pso->GetIsDone()) {
+        render_encoder->pso_pending = true;
+        return;
+      }
+      render_encoder->pso_pending = false;
       pso->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
@@ -6604,6 +6643,11 @@ public:
             desc->SOLayout && !desc->GeometryShader && desc->SOLayout->RasterizedStream() == 0 && !desc->PassThrough;
       }
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+      if (AsyncPipelinesEnabled() && !pso->GetIsDone()) {
+        render_encoder->pso_pending = true;
+        return;
+      }
+      render_encoder->pso_pending = false;
       pso->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
       render_encoder->so_count_pso = GraphicsPipeline.StreamOutputCount;
       render_encoder->so_geometry_instances = GraphicsPipeline.GeometryInstances;
@@ -6667,6 +6711,11 @@ public:
       if (enc.pipelineStatisticsActive())
         enc.currentRenderEncoder()->statistics_separate_rasterization = false;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+      if (AsyncPipelinesEnabled() && !pso->GetIsDone()) {
+        enc.currentRenderEncoder()->pso_pending = true;
+        return;
+      }
+      enc.currentRenderEncoder()->pso_pending = false;
       pso->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
@@ -6723,6 +6772,9 @@ public:
       if (std::exchange(depth_bias_, bias).offset != bias.offset)
         dirty_state.set(DirtyState::Viewport);
     }
+    if (PreRasterAfterFragment<IndexedDraw>(pArgs))
+      InvalidateCurrentPass(true);
+    RecordFragmentAccess();
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if ((dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||
@@ -6823,6 +6875,12 @@ public:
         viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
                         d3dViewport.Height,   double(d3dViewport.MinDepth) + offset,
                         double(d3dViewport.MaxDepth) + offset};
+        if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
+          viewports[i].originX = std::trunc(viewports[i].originX);
+          viewports[i].originY = std::trunc(viewports[i].originY);
+          viewports[i].width = std::trunc(viewports[i].width);
+          viewports[i].height = std::trunc(viewports[i].height);
+        }
       }
       scale = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
       pass_viewports_ += viewport_count;

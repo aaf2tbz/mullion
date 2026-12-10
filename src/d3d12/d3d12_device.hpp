@@ -307,7 +307,7 @@ struct Tiling {
   std::vector<D3D12_SUBRESOURCE_TILING> subresources;
   D3D12_PACKED_MIP_INFO packed{};
   D3D12_TILE_SHAPE shape{};
-  UINT total = 0, mips = 1, per_slice = 0;
+  UINT total = 0, mips = 1, standard = 0, standard_per_slice = 0, packed_per_slice = 0;
   bool texture, volume;
 
   Tiling(ID3D12Resource *pResource) {
@@ -322,19 +322,18 @@ struct Tiling {
     static_cast<MTLD3D12Resource *>(pResource)->GetResourceTiling(
         &total, &packed, &shape, &count, 0, subresources.data()
     );
-    per_slice = total / slices;
-    // where a slice's packed tiles start, or its end without any
-    if (!packed.NumPackedMips)
-      packed.StartTileIndexInOverallResource = per_slice;
+    // standard mips of every slice come first, then each slice's packed tail
+    standard = packed.NumPackedMips ? packed.StartTileIndexInOverallResource : total;
+    standard_per_slice = standard / slices;
+    packed_per_slice = packed.NumTilesForPackedMips / slices;
   }
 
   // the tile a region's `n`th tile is: in a box, walking x, then y, then z; otherwise the next ones in number
   UINT
   index(const D3D12_TILED_RESOURCE_COORDINATE &c, const D3D12_TILE_REGION_SIZE &size, UINT n) const {
     auto &sub = subresources[c.Subresource];
-    UINT slice_start = c.Subresource / mips * per_slice;
     if (sub.StartTileIndexInOverallResource == D3D12_PACKED_TILE)
-      return slice_start + packed.StartTileIndexInOverallResource + c.X + n;
+      return packed.StartTileIndexInOverallResource + c.Subresource / mips * packed_per_slice + c.X + n;
     UINT x = c.X, y = c.Y, z = c.Z;
     if (size.UseBox) {
       x += n % size.Width, y += n / size.Width % size.Height, z += n / (size.Width * size.Height);
@@ -348,10 +347,11 @@ struct Tiling {
   // where a tile is in Metal's terms: level, slice and tile coordinates; packed tiles are the tail's, along x
   WMTSparseTextureMapping
   place(UINT tile) const {
-    UINT slice = tile / per_slice, r = tile % per_slice;
-    if (r >= packed.StartTileIndexInOverallResource)
-      return {0, {r - packed.StartTileIndexInOverallResource, 0, 0}, {1, 1, 1}, packed.NumStandardMips, slice};
-    UINT mip = 0;
+    if (tile >= standard) {
+      UINT r = tile - standard;
+      return {0, {r % packed_per_slice, 0, 0}, {1, 1, 1}, packed.NumStandardMips, r / packed_per_slice};
+    }
+    UINT slice = tile / standard_per_slice, r = tile % standard_per_slice, mip = 0;
     while (mip + 1 < packed.NumStandardMips && subresources[mip + 1].StartTileIndexInOverallResource <= r)
       mip++;
     auto &sub = subresources[mip];
@@ -444,17 +444,18 @@ private:
 class MTLD3D12Fence : public ID3D12Fence1 {
 public:
   std::shared_ptr<Reached> completion = std::make_shared<Reached>();
-  // the last value a Signal of a Metal 4 queue gave the fence, with what says on the GPU that it is there: the
-  // queue's completion event at the command buffer the Signal follows, committed already. a Wait of a queue of the
-  // same device waits for that on the GPU, not for the CPU to see the value (MTLD3D12CommandQueue::Wait)
+  // a Signal of a Metal 4 queue to the fence, with what says on the GPU that it is there: the queue's completion event
+  // at the command buffer the Signal follows. a Wait of a queue of the same device waits for that on the GPU, not for
+  // the CPU to see the value (MTLD3D12CommandQueue::Wait), once the buffer is `committed`
   struct Following {
     uint64_t value = 0;
     const void *device = nullptr;
     WMT::Reference<WMT::SharedEvent> event;
     uint64_t seq = 0;
+    bool committed = false;
   };
-  // a Wait whose queue holds its work behind a gate until the fence is at `value`: a Signal of the same device's to
-  // that value opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
+  // a Wait whose queue holds its work behind a gate until the fence is at `value`: the first Signal to that value
+  // opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
   struct Opener {
     uint64_t value;
     const void *device;
@@ -462,10 +463,12 @@ public:
     std::function<void(const WMT::Reference<WMT::SharedEvent> &, uint64_t)> open;
   };
   mullion::mutex following_mutex;
-  // the Signals of Metal 4 queues not yet seen reached, oldest first: a Wait follows the first that reaches its value.
-  // following the last alone made a Wait for an older value wait for a later Signal's command buffer, which can wait
-  // on the GPU for work behind that Wait: two queues that signal each other a frame apart (Unreal's async compute)
-  // then waited for each other until Metal gave up, some 4 seconds on, every few hundred frames (Subnautica 2)
+  // the Signals of Metal 4 queues not yet seen reached, in the order of their values, each from when its queue comes
+  // to it: a Wait follows the first that reaches its value, and only once that one is committed. a later Signal's
+  // command buffer can wait on the GPU for work behind that Wait: two queues that signal each other a frame apart
+  // (Unreal's async compute) then wait for each other until Metal gives up, some 4 seconds on (Subnautica 2). its
+  // queue commits it behind its Waits, and another thread can open those first, so a later Signal can be committed
+  // before an earlier one
   std::deque<Following> following;
   static constexpr size_t kFollowed = 64;
   std::vector<Opener> openers;
@@ -650,6 +653,11 @@ public:
   WaitPipeline() {
     if (deferred)
       deferred->Wait();
+  }
+  // false when async is on and the Metal pipeline is still compiling: the draw is skipped
+  bool
+  TryWaitPipeline() {
+    return !deferred || deferred->TryWait();
   }
   // the threads each patch takes in a tessellation pipeline's object stage; zero for ordinary pipelines
   uint32_t threads_per_patch = 0;
@@ -1024,8 +1032,8 @@ public:
   virtual HRESULT RemovedReason() = 0;
   // how many threadgroups of `threads` each of a compute pipeline go to the GPU at once when they wait for one
   // another: those its cores keep (an Apple GPU takes turns among the ones it does not keep, which a group that waits
-  // makes take seconds), or with `kept` false those its SIMD groups run at once, the estimate behind TotalLaneCount
-  virtual uint64_t GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads, bool kept) = 0;
+  // makes take seconds); MULLION_D3D12_THREADS_AT_ONCE overrides the threads a part holds instead
+  virtual uint64_t GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads) = 0;
   // the Metal language version the device's shaders are converted for (ShaderMetalVersion)
   virtual SM50_SHADER_METAL_VERSION GetMetalVersion() = 0;
   // the shader compiler's flags for what this GPU lacks (GPUShaderFlags)
@@ -1069,7 +1077,10 @@ public:
   bool
   UsesMetal4() {
     static const bool enabled = env::getEnvVar("MULLION_D3D12_METAL4") != "0";
-    return enabled && GetMTLDevice().supportsFamily(WMTGPUFamilyMetal4);
+    // Metal 4 encoders refuse acceleration structure work on GPUs that emulate ray tracing in software (Apple7 and
+    // Apple8): the builds do nothing and every ray misses, while the device still reports ray tracing tier 1.1
+    return enabled && GetMTLDevice().supportsFamily(WMTGPUFamilyMetal4) &&
+           GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
   }
 
   virtual HRESULT RegisterResidency(WMT::Allocation allocation) = 0;
@@ -1187,7 +1198,8 @@ public:
   WMT::Reference<WMT::ComputePipelineState> predicate;
   // converts a top-level acceleration structure's instances to Metal's (acceleration_structure_instances)
   WMT::Reference<WMT::ComputePipelineState> acceleration_structure_instances;
-  // display-resolution motion vectors at the input resolution, in its pixels, for MetalFX (cs_downscale_dilated_mv)
+  // resizes depth / motion inputs to the MetalFX temporal scaler's input resolution
+  WMT::Reference<WMT::ComputePipelineState> resize_upscale_depth;
   WMT::Reference<WMT::ComputePipelineState> downscale_motion;
   // a bottom-level structure's geometry transforms as column-major matrices (acceleration_structure_transforms), for
   // a GPU that takes no row-major ones
@@ -1479,7 +1491,9 @@ HRESULT ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &Resource
 
 constexpr auto kDefaultShader4Component = 0b1'011'010'001'000;
 
-HRESULT ValidateResourceStates(D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps);
+HRESULT ValidateResourceStates(
+    D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_RESOURCE_DESC *pDesc
+);
 
 HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps);
 

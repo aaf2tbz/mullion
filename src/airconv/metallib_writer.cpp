@@ -2,7 +2,11 @@
 #include "llvm/TargetParser/Triple.h"
 #include "air_bitcode/air_bitcode_writer.hpp"
 #include "llvm/IR/Constants.h"
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#else
 #include "llvm/Support/SHA256.h"
+#endif
 
 using namespace llvm;
 
@@ -22,6 +26,7 @@ struct InputAttribute {
 void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
 
   SmallVector<char, 0> bitcode;
+  bitcode.reserve(16384);
   SmallVector<char, 0> public_metadata;
   SmallVector<char, 0> private_metadata;
   SmallVector<char, 0> function_def;
@@ -32,7 +37,12 @@ void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
   // AIR as Metal reads it: LLVM 15's bitcode, with typed pointers. the functions are named by the hash taken below
   mullion::air::bitcode::WriteAIRBitcode(module, bitcode_stream);
 
+#ifdef __APPLE__
+  std::array<uint8_t, 32> hash;
+  CC_SHA256(bitcode.data(), (CC_LONG)bitcode.size(), hash.data());
+#else
   auto hash = SHA256::hash(ArrayRef<uint8_t>((const uint8_t *)bitcode.data(), bitcode.size()));
+#endif
 
   raw_svector_ostream public_metadata_stream(public_metadata);
   raw_svector_ostream private_metadata_stream(private_metadata);

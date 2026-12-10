@@ -36,13 +36,12 @@ Compile() {
   else if (Mode() == "background")
     Set(0);
 }
-
-// a compile nothing waits for (DeferredPipeline's background queue): background, below the compiles draws wait for
 inline void
 Background() {
   if (Mode() == "1" || Mode() == "background")
     Set(0);
 }
+
 
 inline void
 Render() {

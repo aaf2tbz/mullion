@@ -18,9 +18,12 @@
 
 namespace mullion {
 
-// binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident
-template <typename Emit>
-void EncodePipelineStatisticsBinding(Emit emit, obj_handle_t buffer, uint64_t offset, bool first_in_block) {
+// binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident.
+// `bind(type, buffer, offset)` sets a buffer at SM50_BINDING_INDEX_PIPELINE_STATISTICS, and the mesh stage gets it only
+// where the pipeline has one (`mesh`): a draw's counters cost a command less without
+template <typename Emit, typename Bind>
+void EncodePipelineStatisticsBinding(Emit emit, Bind bind, obj_handle_t buffer, uint64_t offset, bool first_in_block,
+                                     bool mesh) {
   if (first_in_block) {
     auto &resource = emit.template operator()<wmtcmd_render_useresource>();
     resource.type = WMTRenderCommandUseResource;
@@ -28,16 +31,9 @@ void EncodePipelineStatisticsBinding(Emit emit, obj_handle_t buffer, uint64_t of
     resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
     resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
   }
-  auto &pixel = emit.template operator()<wmtcmd_render_setbuffer>();
-  pixel.type = WMTRenderCommandSetFragmentBuffer;
-  pixel.buffer = buffer;
-  pixel.offset = offset;
-  pixel.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
-  auto &geometry = emit.template operator()<wmtcmd_render_setbuffer>();
-  geometry.type = WMTRenderCommandSetMeshBuffer;
-  geometry.buffer = buffer;
-  geometry.offset = offset;
-  geometry.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
+  bind(WMTRenderCommandSetFragmentBuffer, buffer, offset);
+  if (mesh)
+    bind(WMTRenderCommandSetMeshBuffer, buffer, offset);
 }
 
 template <typename Emit>
@@ -99,8 +95,10 @@ void EncodePipelineStatisticsDraw(Emit emit, WMT::RenderPipelineState count, WMT
 // centers, and the stage before the rasterizer multiplies x and y by the inverse (SM50_BINDING_INDEX_RASTER_SCALE):
 // positions land on the same pixels, and the cut moves out by the factor. a cut past that of the largest viewport, a
 // whole target of `largest` pixels, loses the depth plane (#72; an M5 Pro keeps it exact up to the cut of its own
-// largest, 32768 pixels). the factor is the largest power of two, which keeps the scale exact, that keeps every cut
-// inside that one. returns the inverse
+// largest, 32768 pixels). Use a power of two to keep scaling exact, bounded by that cut and by four: the smallest
+// power of two that keeps a full-screen triangle (extent 3) strictly inside the 1.5 guard band. Growing a tiny
+// viewport to the maximum needlessly loses depth precision when clipping primitives that cross w=0.
+// Returns the inverse.
 inline float
 EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
   constexpr double cut = 1.5;
@@ -109,7 +107,7 @@ EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
     for (auto [origin, size] : {std::pair{v.originX, v.width}, std::pair{v.originY, v.height}})
       if (size > 0)
         reach = std::min(reach, (largest - std::abs(2 * origin + size - largest) / cut) / size);
-  double factor = std::isfinite(reach) && reach >= 1 ? std::exp2(std::floor(std::log2(reach))) : 1;
+  double factor = std::isfinite(reach) && reach >= 1 ? std::min(4.0, std::exp2(std::floor(std::log2(reach)))) : 1;
   for (auto &v : viewports) {
     v.originX -= (factor - 1) * v.width / 2, v.originY -= (factor - 1) * v.height / 2;
     v.width *= factor, v.height *= factor;
@@ -246,7 +244,7 @@ RasterizeAsLines(State &state) {
 // logic op stays in the shader, which Metal has no public form for
 inline bool
 FloatBlendInShader() {
-  static const bool on = env::getEnvVar("MULLION_SHADER_BLEND") != "0";
+  static const bool on = env::getEnvVar("MULLION_SHADER_BLEND") == "1";
   return on;
 }
 

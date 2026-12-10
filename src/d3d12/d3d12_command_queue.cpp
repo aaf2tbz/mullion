@@ -195,6 +195,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   std::array<WMT::Reference<WMT::SharedEvent>, kCommandQueueSize> slot_events_;
   // under mutex_commit_: command buffers ended since the last Signal, and how many there were before it
   uint64_t ends_since_signal_ = 0, ends_between_signals_ = 0;
+  // under mutex_commit_: a Wait came after the last command buffer
+  bool waited_ = false;
   static bool
   EventWait() {
     static const bool event = env::getEnvVar("MULLION_D3D12_METAL3_EVENT_WAIT") != "0";
@@ -337,9 +339,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // later ones, so no command buffer waits for a signal that is not committed: the CPU does. after Wait for a value
   // the fence has yet to reach, the work the application gives the queue is held, and a thread commits it in order
   // once the fence is there, or once a Signal to it is committed, behind a wait of the GPU's (MTLD3D12Fence::Opener)
+  struct HeldItem {
+    bool is_execute = false;
+    std::vector<EncoderData *> recorded;
+    std::vector<Com<MTLD3D12CommandAllocator>> allocators;
+    std::shared_ptr<upload_check::Submission> checks;
+    std::function<void()> other;
+  };
   mullion::mutex held_mutex_;
   mullion::condition_variable held_changed_;
-  std::deque<std::function<void()>> held_;
+  std::deque<HeldItem> held_;
   bool holding_ = false, held_stop_ = false;
   // a Wait's fence has the queue's later command buffers until it is there: they are encoded ahead and committed
   // in order by the signal that brings it. one gate is closed at a time, and is open only once its buffers are
@@ -512,11 +521,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   }
 
-  // a pass EncodePass encodes with nothing of the queue's: no timestamps, no resolver words read back, no wait
+  // a pass an encoding thread takes: it needs nothing of the queue's but its command buffer's timestamps (Sample,
+  // ReadBack), no resolver words read back, no wait
   static bool
   Parallel(const EncoderData *pass) {
-    if (pass->stamps)
-      return false;
     switch (pass->type) {
     case EncoderType::Null:
     case EncoderType::Clear:
@@ -531,6 +539,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     // a flag of the command buffer's, which EncodeParallel carries to the next where it ends one
     case EncoderType::Settle:
       return AliasesInside();
+    // the CPU's copy when the command buffer completes
+    case EncoderType::ResolveTimestamps:
+      return static_cast<const ResolveTimestampsData *>(pass)->readback;
     default:
       return false;
     }
@@ -561,6 +572,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     decltype(std::declval<MetalCommandBuffer &>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>())) encoder{};
     WMT::Fence update;
     uint32_t scissors = 0, viewports = 0;
+    bool deferred = false;
+    WMTRenderPassInfo pass_info{};
+    WMTSampleBufferAttachmentInfo sample_info{};
+    WMT::Buffer sparse_mappings;
+    std::array<wmtcmd_render_fence_op, kGroupPasses + 2 + kGroupPasses> waits{};
+    unsigned waited = 0;
+    std::vector<const wmtcmd_base *> cmds;
+    bool active() const { return encoder.handle || deferred; }
   };
 
   // whether render pass `b`, a list's first, goes on in the encoder of `a`, the last of the list before, as one pass
@@ -628,9 +647,26 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     if (!held_thread_.joinable())
       held_thread_ = mullion::thread([this] { CommitHeld(); });
     holding_ = true;
-    held_.emplace_back(std::forward<Work>(work));
+    HeldItem item;
+    item.other = std::forward<Work>(work);
+    held_.push_back(std::move(item));
     held_changed_.notify_all();
     return true;
+  }
+
+  void
+  HoldExecute(std::vector<EncoderData *> &&recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators, std::shared_ptr<upload_check::Submission> checks = {}) {
+    std::unique_lock<mullion::mutex> lock(held_mutex_);
+    if (!held_thread_.joinable())
+      held_thread_ = mullion::thread([this] { CommitHeld(); });
+    holding_ = true;
+    HeldItem item;
+    item.is_execute = true;
+    item.recorded = std::move(recorded);
+    item.allocators = std::move(allocators);
+    item.checks = std::move(checks);
+    held_.push_back(std::move(item));
+    held_changed_.notify_all();
   }
 
   bool
@@ -654,11 +690,43 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       if (held_stop_)
         return;
       // the deque is the lock's: the work is taken out of it before it runs, and its place stays until it is done
-      auto work = std::move(held_.front());
+      auto item = std::move(held_.front());
+      std::vector<char> boundaries;
+      if (item.is_execute) {
+        boundaries.assign(item.recorded.size(), 0);
+        // coalesce consecutive ExecuteCommandLists calls into one Metal command buffer while preserving the D3D12
+        // ordering boundary between each call
+        while (held_.size() > 1 && held_[1].is_execute && !held_[1].checks && !item.checks) {
+          auto &next = held_[1];
+          if (!next.recorded.empty()) {
+            size_t first = item.recorded.size();
+            item.recorded.insert(item.recorded.end(), next.recorded.begin(), next.recorded.end());
+            item.allocators.insert(
+                item.allocators.end(), std::make_move_iterator(next.allocators.begin()),
+                std::make_move_iterator(next.allocators.end())
+            );
+            boundaries.resize(item.recorded.size(), 0);
+            boundaries[first] = 1;
+          }
+          held_.erase(held_.begin() + 1);
+        }
+      }
       lock.unlock();
       Trace("held work starts");
-      work();
-      work = {};
+      if (item.is_execute) {
+        auto began = profile_ ? diag::Now() : 0;
+        if (item.checks)
+          item.checks->commit_began = GetTickCount64();
+        auto timed = item.checks;
+        Commit(item.recorded, std::move(item.allocators), boundaries, std::move(item.checks));
+        if (timed)
+          timed->commit_ended = GetTickCount64();
+        if (profile_)
+          diag::Write(diag::Line("span", "execute", item.recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
+      } else {
+        item.other();
+      }
+      item = {};
       lock.lock();
       held_.pop_front();
       Trace("held work done, ", held_.size(), " left");
@@ -1248,6 +1316,7 @@ private:
                      : nullptr);
       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", queue, queue->inflight_cmdbuf_seq_.load(), ended.handle);
       inflight = nullptr;
+      queue->waited_ = false;
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
       queue->inflight_cmdbuf_seq_.notify_one();
       pool = nullptr;
@@ -1297,11 +1366,12 @@ private:
     return CommittingScope(this);
   }
 
-  // a Metal 4 command buffer for the slot of sequence number `seq`, whose commit signals that number
+  // a Metal 4 command buffer for the slot of sequence number `seq`, whose commit signals that number;
+  // the global residency set is attached once at queue level (addResidencySet) rather than per command buffer
   WMT::Reference<MetalCommandBuffer>
   NewCommandBuffer(uint64_t seq) {
     return WMT::Reference<MetalCommandBuffer>(MTL4CommandBuffer_new(
-        queue_, fence_, completion_event_, seq, device_->GetGlobalResidencySet(),
+        queue_, fence_, completion_event_, seq, WMT::ResidencySet{},
         {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
          D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT}
     ));
@@ -1400,8 +1470,7 @@ public:
     }
     if (!queue_)
       return FAIL(E_FAIL);
-    if constexpr (!Metal4)
-      queue_.addResidencySet(device_->GetGlobalResidencySet());
+    queue_.addResidencySet(device_->GetGlobalResidencySet());
     gate_->device = device_;
 
     fence_ = metal_device.newFence();
@@ -1649,25 +1718,15 @@ public:
         unsignaled_checks_.push_back(checks);
       }
     }
-    auto work = [this, recorded = std::move(recorded), allocators = std::move(allocators), checks]() mutable {
-      auto began = profile_ ? diag::Now() : 0;
-      if (checks)
-        checks->commit_began = GetTickCount64();
-      auto timed = checks;
-      Commit(recorded, std::move(allocators), std::move(checks));
-      if (timed)
-        timed->commit_ended = GetTickCount64();
-      if (profile_)
-        diag::Write(diag::Line("span", "execute", recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
-    };
     // the queue's thread encodes the lists, so the application's thread goes on recording
-    Hold(work, true);
+    HoldExecute(std::move(recorded), std::move(allocators), std::move(checks));
     Trace("ExecuteCommandLists returns");
   }
 
   void
   Commit(
       const std::vector<EncoderData *> &recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators = {},
+      std::span<const char> boundaries = {},
       std::shared_ptr<upload_check::Submission> checks = {}
   ) {
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
@@ -1743,7 +1802,8 @@ public:
     // the rectangles of the pass a list's last goes on in
     for (uint32_t i = 0, scissors = 0, viewports = 0; i < recorded.size(); i++) {
       ends[i] = Ends(recorded[i]);
-      joins[i] = i && !isolate && !record_totals_ &&
+      bool boundary = i < boundaries.size() && boundaries[i];
+      joins[i] = i && !boundary && !isolate && !record_totals_ &&
                  Continues(ends[i - 1].second, ends[i].first, scissors, viewports);
       if (!joins[i] || ends[i].first != ends[i].second)
         scissors = viewports = 0;
@@ -1820,7 +1880,7 @@ public:
         }
         // a pass in the open encoder is in its events
         std::string event;
-        if (diag::events && !open.encoder.handle)
+        if (diag::events && !open.active())
           scope.inflight->groups.Enter(cmdbuf, event = queue_events_ + (current->event_path ? current->event_path : ""));
         if (profile_ &&
             (current->type == EncoderType::Clear || current->type == EncoderType::Render ||
@@ -1833,7 +1893,7 @@ public:
           auto count = current->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
           uint32_t first = ~0u;
           // queries keep their slots; extra profile passes stay unsampled instead of splitting a command buffer
-          if (scope.inflight->samples && !open.encoder.handle &&
+          if (scope.inflight->samples && !open.active() &&
               count <= pool.limit - buffer.samples -
                            std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit)) {
             buffer.samples += count;
@@ -1847,17 +1907,7 @@ public:
         if (current->stamps) {
           if (profile_)
             queries--;
-          if (!scope.inflight->samples && !(scope.inflight->samples = pool.Take(device_->GetMTLDevice(), true, Metal4))) {
-            ERR("EndQuery: Metal has no counter sample buffer for a timestamp");
-          } else {
-            // the profile's sample of the pass's end is the queries' too
-            if (!attachment.sample_buffer)
-              attachment = {scope.inflight->samples, ~0ull /* MTLCounterDontSample */, scope.inflight->sampled.size()};
-            auto &[slot, taken] = scope.inflight->sampled.emplace_back();
-            slot = attachment.end_of_encoder_sample_index;
-            for (auto stamp = current->stamps; stamp; stamp = stamp->next)
-              taken.push_back({stamp->heap, stamp->query});
-          }
+          Sample(*scope.inflight, current, attachment);
         }
         // what a pass of Metal's waits for and updates, in the order the passes are submitted. one of none orders the
         // next where it is Ordered (a list's end, MTLD3D12GraphicsCommandList's Close)
@@ -1871,7 +1921,7 @@ public:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
           // a pass that goes on in the open encoder is ordered as the one it goes on in
-          sync = open.encoder.handle ? PassSync{} : NextSync(current);
+          sync = open.active() ? PassSync{} : NextSync(current);
           break;
         default:
           break;
@@ -1961,9 +2011,7 @@ public:
         case EncoderType::ResolveTimestamps: {
           auto data = static_cast<ResolveTimestampsData *>(current);
           if (data->readback) {
-            scope.inflight->resolves.push_back({data->heap, data->start, data->count, data->readback,
-                                                static_cast<char *>(data->memory) + data->dst_offset,
-                                                scope.inflight->sampled.size()});
+            ReadBack(*scope.inflight, data);
             break;
           }
           // custom heaps may be read by later GPU work: the CPU writes them only after earlier work has completed
@@ -2101,26 +2149,35 @@ public:
     std::vector<std::pair<EncoderData *, uint64_t>> passes;
     // which of them goes on in the next list's first, and the passes that go on in a list's last
     std::vector<char> kept;
+    std::vector<char> pass_ordered;
     std::vector<EncoderData *> chain;
     bool parallel = EncodeThreads() > 1 && !profile_ && !record_totals_ && !isolate &&
                     !diag::trace_encoders;
+    // a run's passes with timestamps: each part samples into one buffer of samples, and the first part into the scope's
+    const auto samples = device_->timestamp_samples.Limit();
     for (size_t i = 0; i < recorded.size();) {
       size_t j = i;
       uint64_t commands = 0;
+      size_t stamped = scope.inflight->sampled.size();
       passes.clear();
       kept.clear();
+      pass_ordered.clear();
       for (; parallel && unresolved_.empty() && j < recorded.size(); j++) {
         auto first = passes.size();
         auto pass = recorded[j];
-        for (; pass && Parallel(pass); pass = pass->next) {
+        bool boundary = j < boundaries.size() && boundaries[j];
+        for (bool first_in_list = true; pass && Parallel(pass) && (!pass->stamps || ++stamped <= samples);
+             pass = pass->next, first_in_list = false) {
           commands += passes.emplace_back(pass, Commands(pass)).second;
           kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
+          pass_ordered.push_back(first_in_list && boundary ? 1 : 0);
         }
         if (pass) {
           for (auto k = first; k < passes.size(); k++)
             commands -= passes[k].second;
           passes.resize(first);
           kept.resize(first);
+          pass_ordered.resize(first);
           break;
         }
       }
@@ -2130,15 +2187,20 @@ public:
           last != passes.rend())
         kept[passes.rend() - last - 1] = false;
       if (commands >= kParallelCommands && passes.size() > 1) {
-        if (!EncodeParallel(scope, passes, kept, commands, sparse_mappings))
+        auto encoded = EncodeParallel(scope, passes, kept, pass_ordered, commands, sparse_mappings);
+        if (encoded == Parts::Lost)
           return;
-        cmdbuf = scope.inflight->cmdbuf;
-        i = j;
-        continue;
+        if (encoded == Parts::Encoded) {
+          cmdbuf = scope.inflight->cmdbuf;
+          i = j;
+          continue;
+        }
       }
       // one thread encodes the lists of a run in order, and without encoding threads all of them. a list's last pass
       // goes on in the first of each list after it that joins, while that first is also its list's last
       for (j = parallel ? std::max(j, i + 1) : recorded.size(); i < j; i++) {
+        if (i < boundaries.size() && boundaries[i])
+          order_next_ = true;
         chain.clear();
         for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
           chain.push_back(ends[k].first);
@@ -2184,6 +2246,21 @@ public:
         encoder.endEncoding();
         open = {};
       };
+      if (open.deferred) {
+        if constexpr (Metal4) {
+          open.cmds.push_back(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
+          open.scissors += data->scissors, open.viewports += data->viewports;
+          if (!keep) {
+            cmdbuf.encodeRenderPass(
+                open.pass_info, open.sample_info.sample_buffer ? &open.sample_info : nullptr,
+                open.waited ? open.waits.data() : nullptr, open.cmds.data(), open.cmds.size(), open.sparse_mappings,
+                kSparseBufferArgumentIndex, open.update
+            );
+            open = {};
+          }
+          break;
+        }
+      }
       if (open.encoder.handle) {
         draw(open.encoder);
         break;
@@ -2308,21 +2385,6 @@ public:
       }
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;
-      auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
-                                              : cmdbuf.renderCommandEncoder(render_pass_info);
-      if ((record_totals_ || trace::Heavy(trace::Pass)) && current->type == EncoderType::Render) {
-        auto label = "render " + device_->PassName(current, !profile_);
-        if (trace::Heavy(trace::Pass))
-          TRACE_IN(Pass, "queue ", this, ": ", label);
-        if (record_totals_) {
-          SnapshotGPURecords(records, current, label, inflight.records);
-          for (auto most = data->most; most; most = most->next)
-            inflight.most.emplace_back(label, most);
-        }
-        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
-      }
-      if (current->type == EncoderType::Clear)
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
       // the object and mesh stages read what earlier passes wrote as the vertex stage does. a pass that draws to what
       // one of its group drew to waits for that one's pixels before its own. the waits go to Metal in one call
       std::array<wmtcmd_render_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1 +
@@ -2340,6 +2402,51 @@ public:
         wait_for(sync.update, WMTRenderStagePreRaster);
       for (unsigned i = 0; i < sync.pixel_count; i++)
         wait_for(sync.pixels[i], WMTRenderStageFragment);
+      if constexpr (Metal4) {
+        if (!record_totals_ && !trace::Heavy(trace::Pass)) {
+          if (sparse_mappings)
+            inflight.sparse_mappings = sparse_mappings;
+          const wmtcmd_base *head = reinterpret_cast<const wmtcmd_base *>(&data->cmd_head);
+          if (keep) {
+            open.deferred = true;
+            open.pass_info = render_pass_info;
+            open.sample_info = attachment;
+            open.sparse_mappings = sparse_mappings;
+            open.update = sync.update;
+            open.waited = waited;
+            for (unsigned i = 0; i < waited; i++) {
+              open.waits[i] = waits[i];
+              if (i)
+                open.waits[i - 1].next.set(&open.waits[i]);
+            }
+            open.cmds.clear();
+            open.cmds.push_back(head);
+            open.scissors = data->scissors;
+            open.viewports = data->viewports;
+          } else {
+            cmdbuf.encodeRenderPass(
+                render_pass_info, attachment.sample_buffer ? &attachment : nullptr, waited ? waits.data() : nullptr,
+                &head, 1, sparse_mappings, kSparseBufferArgumentIndex, sync.update
+            );
+          }
+          break;
+        }
+      }
+      auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
+                                              : cmdbuf.renderCommandEncoder(render_pass_info);
+      if ((record_totals_ || trace::Heavy(trace::Pass)) && current->type == EncoderType::Render) {
+        auto label = "render " + device_->PassName(current, !profile_);
+        if (trace::Heavy(trace::Pass))
+          TRACE_IN(Pass, "queue ", this, ": ", label);
+        if (record_totals_) {
+          SnapshotGPURecords(records, current, label, inflight.records);
+          for (auto most = data->most; most; most = most->next)
+            inflight.most.emplace_back(label, most);
+        }
+        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+      }
+      if (current->type == EncoderType::Clear)
+        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
       if (waited)
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(waits.data()));
       if (sparse_mappings) {
@@ -2477,12 +2584,40 @@ public:
     return true;
   }
 
+  // the sample of a pass's timestamps in the command buffer's samples: the slot its encoder's end writes, which the
+  // completion thread gives its queries
+  void
+  Sample(InflightCommandBuffer &inflight, const EncoderData *pass, WMTSampleBufferAttachmentInfo &attachment) {
+    if (!inflight.samples && !(inflight.samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), true, Metal4))) {
+      ERR("EndQuery: Metal has no counter sample buffer for a timestamp");
+      return;
+    }
+    // the profile's sample of the pass's end is the queries' too
+    if (!attachment.sample_buffer)
+      attachment = {inflight.samples, ~0ull /* MTLCounterDontSample */, inflight.sampled.size()};
+    auto &[slot, taken] = inflight.sampled.emplace_back();
+    slot = attachment.end_of_encoder_sample_index;
+    for (auto stamp = pass->stamps; stamp; stamp = stamp->next)
+      taken.push_back({stamp->heap, stamp->query});
+  }
+
+  // a resolve into a readback buffer, of the queries as the command buffer's samples so far leave them
+  static void
+  ReadBack(InflightCommandBuffer &inflight, const ResolveTimestampsData *data) {
+    inflight.resolves.push_back({data->heap, data->start, data->count, data->readback,
+                                 static_cast<char *>(data->memory) + data->dst_offset, inflight.sampled.size()});
+  }
+
+  // what EncodeParallel did with a run: a run it declines is the queue's thread's to encode
+  enum class Parts { Encoded, Declined, Lost };
+
   // encodes passes on the encoding threads, in parts of about the same cost: the first part follows what the scope's
-  // command buffer has, and the scope ends with the last part's. false when the device is lost
-  bool
+  // command buffer has, and the scope ends with the last part's
+  Parts
   EncodeParallel(
       CommittingScope &scope, const std::vector<std::pair<EncoderData *, uint64_t>> &passes,
-      const std::vector<char> &kept, uint64_t commands, WMT::Buffer sparse_mappings
+      const std::vector<char> &kept, const std::vector<char> &pass_ordered, uint64_t commands,
+      WMT::Buffer sparse_mappings
   ) {
     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
     if (encode_threads_.size() + 1 < parts) {
@@ -2502,13 +2637,31 @@ public:
     }
     bounds.push_back(passes.size());
     parts = bounds.size() - 1;
+    // each later part's samples and resolves, which become the slot's with its command buffer. a part with
+    // timestamps samples into a buffer of its own, taken without waiting: the parts hold theirs until all are encoded,
+    // so one that waited could wait for another's. where none is free the queue's thread encodes the run, waiting for
+    // one as it does alone
+    std::vector<InflightCommandBuffer> own(parts);
+    for (unsigned k = 0; k < parts; k++) {
+      auto &samples = (k ? own[k] : *scope.inflight).samples;
+      if (!samples && std::any_of(passes.begin() + bounds[k], passes.begin() + bounds[k + 1],
+                                  [](auto &pass) { return pass.first->stamps; }) &&
+          !(samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), false, Metal4))) {
+        for (auto &part : own)
+          if (part.samples)
+            device_->timestamp_samples.Return(std::move(part.samples));
+        return Parts::Declined;
+      }
+    }
     // the passes' waits and updates are the queue's, in their order
     std::vector<PassSync> syncs;
     syncs.reserve(passes.size());
     going = false;
     for (size_t i = 0; i < passes.size(); i++) {
       auto pass = passes[i].first;
-      syncs.push_back(going ? PassSync{} : NextSync(pass));
+      if (pass_ordered[i])
+        order_next_ = true;
+      syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
       if (pass->type == EncoderType::Render)
         going = kept[i];
     }
@@ -2524,7 +2677,7 @@ public:
       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
         if (passes[i].first->type == EncoderType::Settle)
           carried[k + 1] = carried[k + 1] || mapped;
-        else if (passes[i].first->type != EncoderType::Null)
+        else if (passes[i].first->type != EncoderType::Null && passes[i].first->type != EncoderType::ResolveTimestamps)
           carried[k + 1] = false;
     }
     // a part's command buffer is the slot's after the one before, which commits it next
@@ -2539,7 +2692,7 @@ public:
       }
       if (!buffers[k]) {
         device_->LoseDevice();
-        return false;
+        return Parts::Lost;
       }
     }
     // the parts the encoding threads have yet to finish, under the lock
@@ -2549,24 +2702,29 @@ public:
     // part's become the slot's with its command buffer
     std::vector<diag::DebugGroups> groups(parts);
     auto part = [&](unsigned k) {
-      InflightCommandBuffer unused;
-      WMTSampleBufferAttachmentInfo unsampled{};
+      auto &inflight = k ? own[k] : *scope.inflight;
       OpenPass render;
       std::vector<EncoderData *> chain;
       auto &open = k ? groups[k] : scope.inflight->groups;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
-        if (diag::events && !render.encoder.handle)
+        if (diag::events && !render.active())
           open.Enter(buffers[k], queue_events_ + (passes[i].first->event_path ? passes[i].first->event_path : ""));
         // the passes that go on in one this opens: the next of each kept pass
         chain.clear();
-        for (auto q = i + 1; kept[i] && !render.encoder.handle && q < bounds[k + 1]; q++)
+        for (auto q = i + 1; kept[i] && !render.active() && q < bounds[k + 1]; q++)
           if (passes[q].first->type != EncoderType::Null) {
             chain.push_back(passes[q].first);
             if (!kept[q])
               break;
           }
-        if (!EncodePass(buffers[k], passes[i].first, unsampled, sparse_mappings, unused, nullptr, syncs[i], render,
-                        kept[i], chain))
+        auto pass = passes[i].first;
+        WMTSampleBufferAttachmentInfo attachment{};
+        if (pass->stamps)
+          Sample(inflight, pass, attachment);
+        if (pass->type == EncoderType::ResolveTimestamps)
+          ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
+        else if (!EncodePass(buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, kept[i],
+                             chain))
           lost = true;
       }
     };
@@ -2600,9 +2758,12 @@ public:
         scope.End();
         scope.Start(std::move(buffers[k + 1]));
         scope.inflight->groups = std::move(groups[k + 1]);
+        scope.inflight->samples = std::move(own[k + 1].samples);
+        scope.inflight->sampled = std::move(own[k + 1].sampled);
+        scope.inflight->resolves = std::move(own[k + 1].resolves);
       }
     }
-    return !lost;
+    return lost ? Parts::Lost : Parts::Encoded;
   }
 
   // the build that gives back the structure serialized at `Source` (CopyRaytracingAccelerationStructure,
@@ -2682,40 +2843,48 @@ public:
       Hold([this] { diag::PopEvent(queue_events_); }, true);
   };
 
-  // a Signal's command buffer `seq` of `event` is committed: a Wait for its value waits for it on the GPU from now on,
-  // and one that came first opens its gate behind such a wait (MTLD3D12Fence::Opener). it may run on another thread
-  // as the queue goes, so it has what it needs of the queue's, and `queue` only names it
+  // the first Signal of `fence` to reach `value`, if a Wait of `device` can wait for it on the GPU: committed, and of
+  // the same device. under the fence's following_mutex
+  static const MTLD3D12Fence::Following *
+  FirstReaching(MTLD3D12Fence *fence, uint64_t value, const void *device) {
+    auto &followed = fence->following;
+    auto first = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value >= value; });
+    return first != followed.end() && first->committed && first->device == device ? &*first : nullptr;
+  }
+
+  // a Signal's command buffer `seq` of `event` is committed: a Wait for a value it is the first to reach waits for it
+  // on the GPU from now on, and one that came first opens its gate behind such a wait (MTLD3D12Fence::Opener). it may
+  // run on another thread as the queue goes, so it has what it needs of the queue's, and `queue` only names it
   static void
   Follow(
       const void *queue, const void *device, const WMT::Reference<WMT::SharedEvent> &event, MTLD3D12Fence *fence,
       uint64_t Value, uint64_t seq
   ) {
-    std::vector<MTLD3D12Fence::Opener> due;
+    std::vector<std::pair<MTLD3D12Fence::Opener, MTLD3D12Fence::Following>> due;
     {
       std::lock_guard<mullion::mutex> lock(fence->following_mutex);
-      // gates open on other threads, so a later Signal of this queue's may be followed first: the Signals stay in the
-      // order of their values. those the CPU has seen reached need no GPU wait, and the oldest go past kFollowed
-      auto &followed = fence->following;
-      uint64_t reached = fence->completion->value.load();
-      std::erase_if(followed, [&](auto &signal) { return signal.value <= reached; });
-      auto at = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value > Value; });
-      followed.insert(at, {Value, device, event, seq});
-      while (followed.size() > MTLD3D12Fence::kFollowed)
-        followed.pop_front();
+      // gone when the CPU has seen it reached, or the fence was signaled from the CPU since
+      auto signal = std::find_if(fence->following.begin(), fence->following.end(), [&](auto &signal) {
+        return signal.seq == seq && signal.value == Value && signal.event.handle == event.handle;
+      });
+      if (signal == fence->following.end())
+        return;
+      signal->committed = true;
       std::erase_if(fence->openers, [&](auto &opener) {
         if (!*opener.closed)
           return true;
-        if (opener.value > Value || opener.device != device)
+        auto first = FirstReaching(fence, opener.value, opener.device);
+        if (!first)
           return false;
-        due.push_back(std::move(opener));
+        due.emplace_back(std::move(opener), *first);
         return true;
       });
     }
     if (!due.empty() && Logger::logLevel() == LogLevel::Trace)
       TRACE(GetTickCount64(), " ms, queue ", queue, ": Signal of fence ", fence, " to ", Value, " opens ", due.size(),
             " gates on the GPU");
-    for (auto &opener : due)
-      opener.open(event, seq);
+    for (auto &[opener, first] : due)
+      opener.open(first.event, first.seq);
   }
 
   // patched by overlays, as ExecuteCommandLists is
@@ -2735,15 +2904,34 @@ public:
     }
     // from the CPU, once the work before has completed and what it left for the CPU is done
     auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value] {
+      // a Signal follows the last command buffer: an empty one is behind a Wait with none since
+      if (waited_)
+        StartCommitting();
       // after a submission another thread is in the middle of
       std::lock_guard<mullion::mutex> lock(mutex_commit_);
       if (ends_since_signal_)
         ends_between_signals_ = std::exchange(ends_since_signal_, 0);
-      // a GPU wait for a buffer behind a closed gate could outlast Metal's patience: the Signal is followed once the
-      // buffer is committed
-      if constexpr (Metal4)
-        gate_->After([queue = this, device = device_, event = completion_event_, fence, Value,
-                      seq = inflight_cmdbuf_seq_ - 1] { Follow(queue, device, event, fence.ptr(), Value, seq); });
+      // the Signal takes its place among the fence's in the queue's order, and a GPU wait for it waits until its
+      // buffer is committed: one for a buffer behind a closed gate could outlast Metal's patience
+      if constexpr (Metal4) {
+        auto seq = inflight_cmdbuf_seq_ - 1;
+        {
+          std::lock_guard<mullion::mutex> lock(fence->following_mutex);
+          auto &followed = fence->following;
+          uint64_t reached = fence->completion->value.load();
+          std::erase_if(followed, [&](auto &signal) { return signal.value <= reached; });
+          auto at = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value > Value; });
+          followed.insert(at, {Value, device_, completion_event_, seq});
+          // a Wait for a value the oldest reached waits on the CPU: a later Signal is no GPU wait for it
+          while (followed.size() > MTLD3D12Fence::kFollowed) {
+            std::erase_if(fence->openers, [&](auto &opener) { return opener.value <= followed.front().value; });
+            followed.pop_front();
+          }
+        }
+        gate_->After([queue = this, device = device_, event = completion_event_, fence, Value, seq] {
+          Follow(queue, device, event, fence.ptr(), Value, seq);
+        });
+      }
       retired_.Expect(inflight_cmdbuf_seq_ - 1, [this, fence, Value] {
         Trace("fence ", fence.ptr(), " reaches ", Value);
         FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
@@ -2762,29 +2950,25 @@ public:
     auto gate = std::make_shared<Gate>();
     gate->device = device_;
     gate->closed = true;
-    // a value a Signal of this device's has given, after work it has committed, is waited for on the GPU: what the
-    // queue commits from here on waits for the Signal's command buffer, which can only take as long as its work. a
-    // value no such Signal has given yet closes the gate, which that Signal opens the same way once it is committed.
-    // only with MULLION_D3D12_GPU_WAITS=1 (read once): otherwise the CPU sees the value, as on Metal 3. Unreal's async
-    // compute (Subnautica 2) had a queue's GPU wait for the other's completion event stall the GPU 4 seconds in every
-    // 5 (Metal's limit on a wait, no error): about one frame in a hundred got through. waits on the CPU have none
-    static const bool gpu_waits = env::getEnvVar("MULLION_D3D12_GPU_WAITS") == "1";
-    if constexpr (Metal4) if (gpu_waits) {
+    // a value a Signal of this device's is the first to reach, after work it has committed, is waited for on the GPU:
+    // what the queue commits from here on waits for the Signal's command buffer, which can only take as long as its
+    // work. a value no such Signal has given yet closes the gate, which that Signal opens the same way once it is
+    // committed (Follow), or the CPU once it sees the value
+    if constexpr (Metal4) {
       auto fence = static_cast<MTLD3D12Fence *>(pFence);
       auto open = [gate, queue = queue_](const WMT::Reference<WMT::SharedEvent> &event, uint64_t seq) mutable {
         gate->OpenOnGPU(event, seq, [&](auto &signal, uint64_t number) { queue.waitForEvent(signal, number); });
       };
       std::unique_lock<mullion::mutex> lock(fence->following_mutex);
-      // the first Signal to reach the value, not a later one (MTLD3D12Fence::following)
-      auto first = std::find_if(fence->following.begin(), fence->following.end(),
-                                [&](auto &signal) { return signal.value >= Value; });
-      MTLD3D12Fence::Following following = first != fence->following.end() ? *first : MTLD3D12Fence::Following{};
-      if (fence->completion->value < Value && following.value >= Value && following.device == device_) {
-        lock.unlock();
-        open(following.event, following.seq);
-      } else if (fence->completion->value < Value) {
-        std::erase_if(fence->openers, [](auto &opener) { return !*opener.closed; });
-        fence->openers.push_back({Value, device_, std::shared_ptr<std::atomic<bool>>(gate, &gate->closed), open});
+      if (fence->completion->value < Value) {
+        if (auto first = FirstReaching(fence, Value, device_)) {
+          auto [event, seq] = std::pair(first->event, first->seq);
+          lock.unlock();
+          open(event, seq);
+        } else {
+          std::erase_if(fence->openers, [](auto &opener) { return !*opener.closed; });
+          fence->openers.push_back({Value, device_, std::shared_ptr<std::atomic<bool>>(gate, &gate->closed), open});
+        }
       }
     }
     if (gate->closed)
@@ -2799,11 +2983,9 @@ public:
         if constexpr (Metal4)
           gate->Install([this](auto &signal, uint64_t number) { queue_.waitForEvent(signal, number); });
         gate_ = gate;
+        waited_ = true;
         held_changed_.notify_all();
       }
-      // a Signal follows the last command buffer: an empty one is behind the gate for one with no work before it
-      if (gate->closed)
-        StartCommitting();
     };
     Trace("Wait for fence ", pFence, " at ", Value,
           gate->closed ? ", which holds the queue" : gate->Waits() ? ", which waits on the GPU" : ", which it has had");

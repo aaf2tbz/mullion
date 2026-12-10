@@ -1,12 +1,15 @@
 
 #pragma once
+
 #include "../air_typed.hpp"
+#include "../airconv_public.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Module.h"
 
 namespace llvm::air {
 
@@ -124,6 +127,16 @@ enum class ThreadScope {
   Simdgroup = 4,
 };
 
+struct TextureOperationInfo {
+  const char *air_symbol_suffix;
+  bool is_array;
+  uint8_t coord_dimension;
+  bool is_cube;
+  bool is_depth;
+  bool is_ms;
+  bool is_mipmaped;
+};
+
 class AIRBuilderOptions {
 public:
   bool sampleNaNToZero = false;
@@ -135,24 +148,25 @@ public:
   bool noAnisoBias = false;
 };
 
-struct TextureOperationInfo {
-  const char *air_symbol_suffix;
-  bool is_array;
-  uint8_t coord_dimension;
-  bool is_cube;
-  bool is_depth;
-  bool is_ms;
-  bool is_mipmaped;
-};
 
 class AIRBuilder {
 public:
-  AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug), options() {}
+  AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug) {}
 
-  AIRBuilder(const AIRBuilderOptions &options, IRBuilderBase &ir_builder, raw_ostream &debug) :
+  AIRBuilder(SM50_SHADER_FLAG flags, IRBuilderBase &ir_builder, raw_ostream &debug) :
       builder(ir_builder),
       debug(debug),
-      options(options) {}
+      flags(flags) {}
+  AIRBuilder(const AIRBuilderOptions &builder_options, IRBuilderBase &ir_builder, raw_ostream &debug) :
+      builder(ir_builder),
+      debug(debug),
+      options(builder_options) {}
+
+  // whether the shader was compiled with `flag`
+  bool
+  Has(SM50_SHADER_FLAG flag) const {
+    return flags & flag;
+  }
 
   /* Texture Operations */
 
@@ -339,6 +353,9 @@ public:
   bool DiscardWrites = false;
   // a pixel shader's flag of whether its run still writes memory, which a discard clears
   Value *Live = nullptr;
+  // a pixel shader's software helper-lane flag, initialized from input coverage and set by CreateDiscard
+  // (Apple8/M2 AGX does not order air.simd_is_helper_thread() with air.discard_fragment())
+  Value *Helper = nullptr;
   // SM 6.7's programmable offsets: an int3 of a sample's texel offsets computed at run time, which its operations take
   // in place of their immediate ones while it is set
   Value *TexelOffsets = nullptr;
@@ -358,7 +375,6 @@ public:
   // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
   Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
-  bool HasAtomicMinMax64() const { return !options.noAtomicMinMax64; }
 
   /* Pull-based Interpolation */
 
@@ -660,25 +676,9 @@ public:
     return builder.CreateSelect(CreateIsNaN(Operand), Constant::getNullValue(Operand->getType()), Operand);
   };
 
-  bool
-  noCustomBorder() const {
-    return options.noCustomBorder;
-  }
 
-  bool
-  noMinMaxFilter() const {
-    return options.noMinMaxFilter;
-  }
 
-  bool
-  noComparePointZero() const {
-    return options.noComparePointZero;
-  }
 
-  bool
-  noAnisoBias() const {
-    return options.noAnisoBias;
-  }
 
   // a comparison takes a denormal reference as its sign's zero (D3D11.3 22.4.3); Metal compares it as it is
   Value *
@@ -693,11 +693,40 @@ public:
 
   std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare);
 
+  // attributes by argument index (~0U: the function's own), beside nounwind and willreturn, which every AIR
+  // function has
+  AttributeList
+  AirAttributes(std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds) {
+    auto &Context = getContext();
+    SmallVector<std::pair<unsigned, Attribute>> Attrs;
+    for (auto [Index, Kind] : Kinds)
+      Attrs.emplace_back(
+          Index,
+          Index == ~0U && Kind == Attribute::ReadNone ? ReadNoneAttribute(Context) : Attribute::get(Context, Kind)
+      );
+    // in index order: the function's own (~0U) last
+    Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::NoUnwind));
+    Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::WillReturn));
+    return AttributeList::get(Context, Attrs);
+  }
+
+  // a call to the AIR (or Mullion) function `Name`, declared from the arguments' types
+  CallInst *
+  AirCall(StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}) {
+    SmallVector<Type *> Tys;
+    for (auto Op : Ops)
+      Tys.push_back(Op->getType());
+    return builder.CreateCall(
+        getModule()->getOrInsertFunction(Name, FunctionType::get(Result, Tys, false), Attrs), Ops
+    );
+  }
+
 protected:
   raw_ostream &debug;
+  SM50_SHADER_FLAG flags = {};
   AIRBuilderOptions options;
 
-  // calls `Fn` of `Texture`, answering 0 where the texture stands for an unbound one
+  // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);
   // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
   SmallVector<Value *, 2>
@@ -707,6 +736,12 @@ protected:
   bool IsAIR28();
   // a read's or a texture atomic's offset after its position and array index, 0, where the module's AIR takes one
   void PushTexelOffset(const Texture &Texture, SmallVectorImpl<Type *> &Tys, SmallVectorImpl<Value *> &Ops);
+
+  // a sample's coordinate or derivative, NaN read as 0 where the options ask for it
+  Value *
+  SampleCoord(Value *Coord) {
+    return Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO) ? getNaNToZero(Coord) : Coord;
+  }
 
   Value *
   GetOffset(const Texture &Texture, const int32_t ImmOffset[3]) {
