@@ -669,61 +669,6 @@ dxil_pointee(Value *pointer) {
     report_fatal_error("airconv: what a DXIL pointer points to is not known");
   return accessed;
 }
-Type *
-pointee_type_from_def(Value *ptr, SmallPtrSetImpl<Value *> &visited) {
-  if (!ptr || !visited.insert(ptr).second)
-    return nullptr;
-  if (auto alloca = dyn_cast<AllocaInst>(ptr))
-    return alloca->getAllocatedType();
-  if (auto global = dyn_cast<GlobalVariable>(ptr))
-    return global->getValueType();
-  if (auto gep = dyn_cast<GEPOperator>(ptr))
-    return gep->getResultElementType();
-  if (auto bc = dyn_cast<BitCastOperator>(ptr))
-    return pointee_type_from_def(bc->getOperand(0), visited);
-  if (auto asc = dyn_cast<AddrSpaceCastOperator>(ptr))
-    return pointee_type_from_def(asc->getOperand(0), visited);
-  if (auto sel = dyn_cast<SelectInst>(ptr)) {
-    if (auto ty = pointee_type_from_def(sel->getTrueValue(), visited))
-      return ty;
-    return pointee_type_from_def(sel->getFalseValue(), visited);
-  }
-  if (auto phi = dyn_cast<PHINode>(ptr)) {
-    for (auto &incoming : phi->incoming_values())
-      if (auto ty = pointee_type_from_def(incoming.get(), visited))
-        return ty;
-  }
-  return nullptr;
-}
-
-static Type *
-pointee_type_from_users(Value *ptr, SmallPtrSetImpl<Value *> &visited) {
-  if (!ptr || !visited.insert(ptr).second)
-    return nullptr;
-  for (auto user : ptr->users()) {
-    if (auto gep = dyn_cast<GEPOperator>(user); gep && gep->getPointerOperand() == ptr)
-      return gep->getSourceElementType();
-    if (auto load = dyn_cast<LoadInst>(user); load && load->getPointerOperand() == ptr)
-      return load->getType();
-    if (auto store = dyn_cast<StoreInst>(user); store && store->getPointerOperand() == ptr)
-      return store->getValueOperand()->getType();
-  }
-  for (auto user : ptr->users())
-    if (isa<BitCastOperator>(user) || isa<AddrSpaceCastOperator>(user))
-      if (auto ty = pointee_type_from_users(user, visited))
-        return ty;
-  return nullptr;
-}
-
-static Type *
-pointee_type(Value *ptr) {
-  SmallPtrSet<Value *, 8> visited;
-  if (auto ty = pointee_type_from_def(ptr, visited))
-    return ty;
-  visited.clear();
-  return pointee_type_from_users(ptr, visited);
-}
-
 // rebuilds the accesses through `from` on `to`, a pointer to the same type in another address space
 Error
 retarget(Value *from, Value *to) {
