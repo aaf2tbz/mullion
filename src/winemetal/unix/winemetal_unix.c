@@ -6547,7 +6547,6 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
       [pool addObject:allocator];
     }
   }
-  [residency release];
   [allocator release];
   [event release];
   [fence release];
@@ -6559,14 +6558,8 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
 }
 @end
 
-// what the set carried from the buffer before and this one didn't use leaves it at the commit, which lets go of it
-// after (metal4_release_carried): the set may have it until then
-
-static void
-API_AVAILABLE(macos(26.0)) metal4_release_carried(MullionMetal4Buffer *state) {
-  [state->carried release];
-  state->carried = nil;
-}
+// what the set carried from the buffer before and this one didn't use leaves it at the commit (metal4_drop_carried).
+// the buffer keeps `carried` until it is freed, when the set goes to the next buffer as its allocations
 
 static void
 API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
@@ -6892,8 +6885,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
                                                  error:nil];
-    if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations ||
-        !state->transient) {
+    // `transient` is made when the buffer first has something that must not outlast it (metal4_resident)
+    if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations) {
       [state fail:nil];
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
