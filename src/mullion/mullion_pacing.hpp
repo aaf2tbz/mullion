@@ -29,6 +29,19 @@ ScreenRefreshRate(double mode_refresh_rate, double minimum_refresh_interval) {
   return minimum_refresh_interval > 0 ? 1 / minimum_refresh_interval : 0;
 }
 
+// the rate of the display mode a sync interval counts the refreshes of. Wine reports the current mode's as a whole
+// number (DEVMODE dmDisplayFrequency: CGDisplayModeGetRefreshRate truncated, 59 for 59.94 Hz and 119 for 119.88 Hz),
+// 60 where macOS gives none, and 0 or 1 for the hardware's default. a mode within one of the screen's mode's rate is
+// that mode, at its exact rate, as is any where the screen's mode gives none; one Wine emulates at another rate keeps
+// its own. where neither is known, the hardware's default is taken as 60 Hz
+inline double
+DisplayModeRate(double reported, double mode_refresh_rate, double screen_rate) {
+  bool known = reported > 1 && std::isfinite(reported);
+  if (IsPacingRate(screen_rate) && (!known || !(mode_refresh_rate > 0) || std::abs(reported - mode_refresh_rate) < 1))
+    return screen_rate;
+  return known ? reported : 60;
+}
+
 // how long a frame of a swap chain's sync interval is shown for at least, given that of the display mode's refreshes
 // it is and the screen's refresh rate. a mode Wine emulates (MetalSharp's MetalFX display) leaves the screen at its
 // own refresh, on which 1/60 s is 2.4 of a 144 Hz screen's refreshes: the frame is shown for the whole refreshes in

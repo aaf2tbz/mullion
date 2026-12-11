@@ -7,7 +7,8 @@
 // none), as early or late. every duration where the rate is unknown is kept as it is. every sync interval of 1 to 4
 // of every mode rate from 24 to 240 Hz, and every limit from 1 to 240 frames a second, on every screen rate from 24
 // to 360 Hz and the fractional rates of macOS's modes, and the rates that are not rates. and the rate a screen's
-// timing gives, its mode's or, where that is none, the fastest it refreshes at.
+// timing gives, its mode's or, where that is none, the fastest it refreshes at, and the display mode's rate a sync
+// interval counts, from the whole number Wine reports and that timing.
 #include "../../src/mullion/mullion_pacing.hpp"
 #include <algorithm>
 #include <array>
@@ -84,6 +85,25 @@ main() {
                                       std::array{0.0, 1.0 / 120, 120.0}, std::array{0.0, 0.0, 0.0}})
     expect(std::abs(mullion::ScreenRefreshRate(mode, interval) - rate) < 1e-9, interval, mode,
            mullion::ScreenRefreshRate(mode, interval), "not the screen's rate");
+  // the display mode's rate (DisplayModeRate) from the whole number Wine reports and the screen's timing: the screen's
+  // own mode at its exact rate (Wine truncates 119.88 to 119, 59.94 to 59, 47.952 to 47), the screen's rate where its
+  // mode gives none and Wine reports its 60 (a ProMotion panel's may), or where Wine reports none (0, or 1: the
+  // hardware's default); a mode Wine emulates at another rate as it is; and 60 Hz, the hardware's default, where
+  // neither is known
+  for (auto [reported, mode, screen, rate] :
+       {std::array{119.0, 119.88, 119.88, 119.88}, std::array{59.0, 59.94, 59.94, 59.94},
+        std::array{47.0, 47.952, 47.952, 47.952}, std::array{144.0, 144.0, 144.0, 144.0},
+        std::array{60.0, 0.0, 120.0, 120.0}, std::array{0.0, 60.0, 60.0, 60.0}, std::array{1.0, 59.94, 59.94, 59.94},
+        std::array{60.0, 144.0, 144.0, 60.0}, std::array{60.0, 0.0, 0.0, 60.0}, std::array{0.0, 0.0, 0.0, 60.0}})
+    expect(mullion::DisplayModeRate(reported, mode, screen) == rate, reported, screen,
+           mullion::DisplayModeRate(reported, mode, screen), "not the display mode's rate");
+  // and so a sync interval of 1 of a mode Wine reports as 119 Hz on a 119.88 Hz screen is one refresh, as is one of
+  // its 60 on a 120 Hz ProMotion panel whose mode gives no rate
+  for (auto [reported, mode, screen] : {std::array{119.0, 119.88, 119.88}, std::array{60.0, 0.0, 120.0}}) {
+    double paced = mullion::PaceToScreen(1 / mullion::DisplayModeRate(reported, mode, screen), screen);
+    for (double early : {-0.4, 0.0, 0.4})
+      expect(shown(paced, screen, early) == 1, 1 / reported, screen, paced, "a sync interval of 1 not one refresh");
+  }
   printf("%s: %u of %u checks wrong\n", failures ? "failed" : "passed", failures, checks);
   return failures != 0;
 }

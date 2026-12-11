@@ -106,6 +106,11 @@ public:
   rate() const {
     return ScreenRefreshRate(timing_.mode_refresh_rate, timing_.minimum_refresh_interval);
   }
+  // the rate of the display mode Wine reports as `reported` (DisplayModeRate)
+  double
+  modeRate(double reported) const {
+    return DisplayModeRate(reported, timing_.mode_refresh_rate, rate());
+  }
 
 private:
   WMTScreenTiming timing_{};

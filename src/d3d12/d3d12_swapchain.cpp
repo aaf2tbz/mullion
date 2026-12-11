@@ -157,7 +157,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   Rc<SpatialScaler> metalfx_scaler_;
   WMT::Reference<WMT::Texture> upscaled_;
   HUDState hud;
-  double init_refresh_rate_ = DBL_MAX;
+  double init_refresh_rate_ = 0;
   // the screen the window is on, which frames are paced on
   WindowScreen screen_;
   double paced_[2]{};
@@ -516,13 +516,13 @@ public:
     return S_OK;
   }
 
-  // the refresh rate of a monitor's current mode, which a sync interval counts; DBL_MAX where it has none, which
-  // paces every interval as one
+  // the refresh rate of a monitor's current mode as Wine reports it, which a sync interval counts (as the screen has
+  // it: WindowScreen::modeRate); 0 where it has none
   static double
   ModeRefreshRate(HMONITOR monitor) {
     wsi::WsiMode mode;
     if (!wsi::getCurrentDisplayMode(monitor, &mode) || !mode.refreshRate.numerator || !mode.refreshRate.denominator)
-      return DBL_MAX;
+      return 0;
     return double(mode.refreshRate.numerator) / double(mode.refreshRate.denominator);
   }
 
@@ -1016,7 +1016,7 @@ public:
     // least one a sync interval, are too
     double vsync_duration = preferred_max_frame_rate
                                 ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
-                                : PacedDuration(SyncInterval / init_refresh_rate_, false);
+                                : PacedDuration(SyncInterval / screen_.modeRate(init_refresh_rate_), false);
 
     auto &backbuffer = backbuffers_[current_buffer_];
     // the frame presented last is the buffer before this one, which the frame shown keeps where it is not new

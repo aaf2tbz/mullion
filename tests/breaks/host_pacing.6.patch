@@ -10,4 +10,4 @@
 +  return 0;
  }
  
- // how long a frame of a swap chain's sync interval is shown for at least, given that of the display mode's refreshes
+ // the rate of the display mode a sync interval counts the refreshes of. Wine reports the current mode's as a whole
