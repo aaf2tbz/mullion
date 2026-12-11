@@ -260,11 +260,7 @@ public:
     fullscreen_desc_.Windowed = TRUE;
 
     preferred_max_frame_rate = Config::getInstance().getOption<int>("d3d12.preferredMaxFrameRate", 0);
-    wsi::WsiMode current_mode;
-    if (wsi::getCurrentDisplayMode(monitor_, &current_mode) && current_mode.refreshRate.denominator != 0 &&
-        current_mode.refreshRate.numerator != 0) {
-      init_refresh_rate_ = (double)current_mode.refreshRate.numerator / (double)current_mode.refreshRate.denominator;
-    }
+    init_refresh_rate_ = ModeRefreshRate(monitor_);
 
     hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
 
@@ -517,8 +513,18 @@ public:
     if (!wsi::restoreDisplayMode(hMonitor))
       return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
 
-    init_refresh_rate_ = DBL_MAX;
+    init_refresh_rate_ = ModeRefreshRate(hMonitor);
     return S_OK;
+  }
+
+  // the refresh rate of a monitor's current mode, which a sync interval counts; DBL_MAX where it has none, which
+  // paces every interval as one
+  static double
+  ModeRefreshRate(HMONITOR monitor) {
+    wsi::WsiMode mode;
+    if (!wsi::getCurrentDisplayMode(monitor, &mode) || !mode.refreshRate.numerator || !mode.refreshRate.denominator)
+      return DBL_MAX;
+    return double(mode.refreshRate.numerator) / double(mode.refreshRate.denominator);
   }
 
   HRESULT

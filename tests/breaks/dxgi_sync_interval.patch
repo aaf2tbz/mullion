@@ -1,0 +1,12 @@
+# a Direct3D 11 swap chain that leaves full screen paces every sync interval as one
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -421,7 +421,7 @@
+     if (!wsi::restoreDisplayMode(hMonitor))
+       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+ 
+-    init_refresh_rate_ = ModeRefreshRate(hMonitor);
++    init_refresh_rate_ = DBL_MAX;
+     return S_OK;
+   }
+ 
