@@ -12,6 +12,7 @@
 #include "dxgi_output.hpp"
 #include "dxgi_options.hpp"
 #include "mullion_format.hpp"
+#include "mullion_pacing.hpp"
 #include "mullion_presenter.hpp"
 #include "log/log.hpp"
 #include "util_string.hpp"
@@ -298,21 +299,29 @@ public:
   STDMETHODCALLTYPE
   WaitForVBlank() final {
     // "Halt a thread until the next vertical blank occurs" (Microsoft Learn, IDXGIOutput::WaitForVBlank). the
-    // display's refreshes are not told to a Windows thread, so the next one is estimated, as DXVK does: refreshes
-    // come once a period of the current mode's refresh rate, counted from the steady clock's epoch
+    // display's refreshes are not told to a Windows thread, so the next one is estimated: refreshes come once a
+    // period of the display mode's rate, the screen's exact one where the mode is the screen's own (DisplayModeRate,
+    // as a sync interval counts them), after the last time the screen updated (WMTGetScreenTiming, NSScreen
+    // lastDisplayUpdateTimestamp), which is a refresh. where macOS gives no last update, they are counted from the
+    // steady clock's epoch, as DXVK does
+    WMTScreenTiming timing{};
+    timing.display_id = monitor_ == wsi::getDefaultMonitor() ? WMTGetPrimaryDisplayId() : WMTGetSecondaryDisplayId();
+    WMTGetScreenTiming(0, &timing);
+    auto now = std::chrono::steady_clock::now();
     wsi::WsiMode mode = {};
-    double hz = 0;
+    double reported = 0;
     if (wsi::getCurrentDisplayMode(monitor_, &mode) && mode.refreshRate.denominator)
-      hz = double(mode.refreshRate.numerator) / double(mode.refreshRate.denominator);
-    // 0 or 1 is "the display hardware's default" (DEVMODE, dmDisplayFrequency)
-    if (hz <= 1)
-      hz = 60;
-    const std::chrono::duration<double> period(1.0 / hz);
-    auto now = std::chrono::steady_clock::now().time_since_epoch();
-    auto next = std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        (std::floor(now / period) + 1) * period
-    ));
-    std::this_thread::sleep_until(next);
+      reported = double(mode.refreshRate.numerator) / double(mode.refreshRate.denominator);
+    const double period = 1.0 / DisplayModeRate(
+                                    reported, timing.mode_refresh_rate,
+                                    ScreenRefreshRate(timing.mode_refresh_rate, timing.minimum_refresh_interval)
+                                );
+    // the seconds since a refresh, which a whole number of periods after it is the next
+    double since = timing.last_update > 0 && timing.now >= timing.last_update
+                       ? timing.now - timing.last_update
+                       : std::chrono::duration<double>(now.time_since_epoch()).count();
+    const std::chrono::duration<double> wait((std::floor(since / period) + 1) * period - since);
+    std::this_thread::sleep_until(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(wait));
     return S_OK;
   }
 
