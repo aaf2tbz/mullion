@@ -6,7 +6,8 @@
 // (PaceLimitToScreen) is shown for the fewest whole refreshes not shorter than it (a hundredth of one over counting as
 // none), as early or late. every duration where the rate is unknown is kept as it is. every sync interval of 1 to 4
 // of every mode rate from 24 to 240 Hz, and every limit from 1 to 240 frames a second, on every screen rate from 24
-// to 360 Hz and the fractional rates of macOS's modes, and the rates that are not rates.
+// to 360 Hz and the fractional rates of macOS's modes, and the rates that are not rates. and the rate a screen's
+// timing gives, its mode's or, where that is none, the fastest it refreshes at.
 #include "../../src/mullion/mullion_pacing.hpp"
 #include <algorithm>
 #include <array>
@@ -77,6 +78,12 @@ main() {
     for (double early : {-0.4, 0.0, 0.4})
       expect(shown(mullion::PaceLimitToScreen(duration, rate), rate, early) == refreshes, duration, rate,
              mullion::PaceLimitToScreen(duration, rate), "a limit not the refreshes its case asks");
+  // the screen's rate (ScreenRefreshRate): its mode's, exact, or where the mode gives none, as a ProMotion panel's
+  // may, the fastest it refreshes at (NSScreen minimumRefreshInterval); none where it gives neither
+  for (auto [mode, interval, rate] : {std::array{119.88, 1.0 / 120, 119.88}, std::array{59.94, 1.0 / 59.94, 59.94},
+                                      std::array{0.0, 1.0 / 120, 120.0}, std::array{0.0, 0.0, 0.0}})
+    expect(std::abs(mullion::ScreenRefreshRate(mode, interval) - rate) < 1e-9, interval, mode,
+           mullion::ScreenRefreshRate(mode, interval), "not the screen's rate");
   printf("%s: %u of %u checks wrong\n", failures ? "failed" : "passed", failures, checks);
   return failures != 0;
 }

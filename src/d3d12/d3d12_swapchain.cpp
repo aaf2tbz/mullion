@@ -158,9 +158,8 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   WMT::Reference<WMT::Texture> upscaled_;
   HUDState hud;
   double init_refresh_rate_ = DBL_MAX;
-  // the refresh rate of the screen the window is on, found at the first present after the buffers are made (a mode
-  // change comes with ResizeBuffers); below 0 until then
-  double screen_refresh_rate_ = -1;
+  // the screen the window is on, which frames are paced on
+  WindowScreen screen_;
   double paced_[2]{};
   int preferred_max_frame_rate = 0;
   ModeSetGuard modeset_guard_;
@@ -676,7 +675,7 @@ public:
     // the first of the new buffers is the next to be presented
     current_buffer_ = 0;
     settings_.Resized();
-    screen_refresh_rate_ = -1;
+    screen_.reread();
     ApplyLayerProps();
     return S_OK;
   };
@@ -784,16 +783,14 @@ public:
   PacedDuration(double duration, bool limit) {
     if (!native_view_)
       return duration;
-    if (screen_refresh_rate_ < 0)
-      screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-    double paced =
-        limit ? PaceLimitToScreen(duration, screen_refresh_rate_) : PaceToScreen(duration, screen_refresh_rate_);
-    if (paced != duration && (paced_[0] != duration || paced_[1] != screen_refresh_rate_)) {
+    double rate = screen_.rate();
+    double paced = limit ? PaceLimitToScreen(duration, rate) : PaceToScreen(duration, rate);
+    if (paced != duration && (paced_[0] != duration || paced_[1] != rate)) {
       paced_[0] = duration;
-      paced_[1] = screen_refresh_rate_;
+      paced_[1] = rate;
       Logger::info(str::format(
-          "Present: a frame of ", 1 / duration, " Hz on a ", screen_refresh_rate_, " Hz screen is shown for ",
-          std::max(std::ceil(paced * screen_refresh_rate_), 1.0), " of its refreshes"
+          "Present: a frame of ", 1 / duration, " Hz on a ", rate, " Hz screen is shown for ",
+          std::max(std::ceil(paced * rate), 1.0), " of its refreshes"
       ));
     }
     return paced;
@@ -1014,6 +1011,7 @@ public:
     if (presentation_count_ % 16 == 0)
       FollowLayerSize();
 
+    screen_.follow(hWnd, native_view_);
     // a sync interval is of the display mode's refreshes, shown on the screen's; a frame rate limit's frames, at
     // least one a sync interval, are too
     double vsync_duration = preferred_max_frame_rate
@@ -1062,11 +1060,8 @@ public:
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
     if (window_occluded) {
-      if (screen_refresh_rate_ < 0)
-        screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
       waitWindowVisible(
-          hWnd, native_view_,
-          occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_)
+          hWnd, native_view_, occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : init_refresh_rate_)
       );
     }
     if (began) {

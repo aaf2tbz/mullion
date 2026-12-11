@@ -228,7 +228,8 @@
   X(MetalView_isOccluded)                                                                                            \
   X(MetalView_waitUntilVisible)                                                                                      \
   X(WMTSetThreadQoS)                                                                                                 \
-  X(MTL4CommandBuffer_encodeRenderPass)
+  X(MTL4CommandBuffer_encodeRenderPass)                                                                              \
+  X(WMTGetScreenTiming)
 
 #define WMT_UNIX_CALL_CODE(name) WMTUnix_##name,
 enum WMTUnixCall { WMT_UNIX_CALLS(WMT_UNIX_CALL_CODE, WMT_UNIX_CALL_CODE) WMTUnixCallCount };

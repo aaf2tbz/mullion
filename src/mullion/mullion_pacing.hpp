@@ -19,6 +19,16 @@ IsPacingRate(double screen_rate) {
   return screen_rate >= 23 && std::isfinite(screen_rate);
 }
 
+// the rate a screen refreshes at (WMTScreenTiming): its mode's, or where the mode gives none
+// (CGDisplayModeGetRefreshRate is 0 for a display that does not sweep, as a ProMotion panel's may) the fastest it
+// refreshes at; 0 unknown
+inline double
+ScreenRefreshRate(double mode_refresh_rate, double minimum_refresh_interval) {
+  if (mode_refresh_rate > 0)
+    return mode_refresh_rate;
+  return minimum_refresh_interval > 0 ? 1 / minimum_refresh_interval : 0;
+}
+
 // how long a frame of a swap chain's sync interval is shown for at least, given that of the display mode's refreshes
 // it is and the screen's refresh rate. a mode Wine emulates (MetalSharp's MetalFX display) leaves the screen at its
 // own refresh, on which 1/60 s is 2.4 of a 144 Hz screen's refreshes: the frame is shown for the whole refreshes in
