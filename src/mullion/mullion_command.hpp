@@ -238,10 +238,10 @@ RasterizeAsLines(State &state) {
 // weight (D3D11.3 17.5) and Metal's rewritten equation loses (it drops a Zero weight's product, folds a weight both
 // sides share, and reverse subtracts complementary weights into -0), and a UINT target's logic op (17.7), which Metal
 // offers only privately and saturates where D3D keeps the channel's bits. `desc` is a D3D11 or D3D12 render target blend description, whose
-// members and values agree. MULLION_SHADER_BLEND=0 leaves a float target's blending to Metal's blender, which costs the
-// pixel shader no read of its target and keeps the tile's own blending, at the price of D3D's NaNs and signed zeros
-// through the weights (an A/B switch: a game whose blended targets never see a NaN looks the same). a UINT target's
-// logic op stays in the shader, which Metal has no public form for
+// members and values agree. a float target's blending is Metal's blender's by default, which costs the pixel shader no
+// read of its target and keeps the tile's own blending, at the price of D3D's NaNs and signed zeros through the weights
+// (a game whose blended targets never see a NaN looks the same); MULLION_SHADER_BLEND=1 blends it in the shader. a UINT
+// target's logic op stays in the shader, which Metal has no public form for
 inline bool
 FloatBlendInShader() {
   static const bool on = env::getEnvVar("MULLION_SHADER_BLEND") == "1";
