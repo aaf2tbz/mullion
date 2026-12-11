@@ -71,7 +71,7 @@ For an application that chooses its path by what D3D12 reports, these variables 
 so a run can be compared with and without it. Unset, each reports what Mullion supports:
 
 - `MULLION_D3D12_SHADER_MODEL=6.5`: a lower highest shader model, 6.0 to 6.8
-- `MULLION_D3D12_TILED_RESOURCES=<0-3>`: another tiled resources tier; below 2 the feature level is 11_1 at most
+- `MULLION_D3D12_TILED_RESOURCES=<0-4>`: another tiled resources tier than 4, the default (0: none); below 2 the feature level is 11_1 at most
 - `MULLION_D3D12_MESH_SHADERS=0`, `MULLION_D3D12_ATOMIC64=0`, `MULLION_D3D12_NATIVE16=0`: no mesh shaders, 64-bit
   atomics or native 16-bit shader operations
 - `MULLION_D3D12_UMA=0`: a GPU of its own memory; `MULLION_D3D12_TBR=0`: no tile-based renderer
@@ -226,9 +226,9 @@ it:
   compile thread only when no pipeline a draw waits for is queued, `MULLION_BACKGROUND_COMPILE_THREADS` (1) at a time;
   `MULLION_SPECIALIZE_MAX` caps how many (512) ([`d3d12_pipeline_graphics.cpp`](../src/d3d12/d3d12_pipeline_graphics.cpp)).
 
-Off by default: `MULLION_SHADER_BLEND=0` blends float render targets with Metal's blender instead of in the pixel
-shader, which saves the shader a read of its target but loses Direct3D's NaN and signed-zero blending (the blending
-conformance tests fail with it); a logic operation always stays in the shader
+Off by default: `MULLION_SHADER_BLEND=1` blends float render targets in the pixel shader instead of with Metal's
+blender, for Direct3D's NaN and signed-zero blending through the weights (the blending conformance tests need it), at
+the cost of a read of the target in the shader; a logic operation always stays in the shader
 ([`mullion_command.hpp`](../src/mullion/mullion_command.hpp)).
 
 Measurements, off by default: `MULLION_PIPELINE_WAITS=1` logs every 10 s how many draws and dispatches waited for

@@ -1,3 +1,4 @@
+#include <map>
 #include <mutex>
 #include <set>
 #include <cstdlib>
@@ -21,7 +22,6 @@
 #include "llvm/Support/Format.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Linker/Linker.h"
-#include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Transforms/Scalar/LowerExpectIntrinsic.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Scalar/SROA.h"
@@ -97,9 +97,21 @@ static std::once_flag llvm_overwrite;
 // select). its trailing zeros and bit reversal are right, so every 32-bit count is of the reversed bits, which
 // Metal does not fold back: clz(x) is ctz(reverse_bits(x)), and popcount(x) popcount(reverse_bits(x)), an operation
 // more each. MULLION_AIRCONV_SKIP=sign-bit-counts leaves the counts as they are
+static bool
+hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<StringRef> Prefixes) {
+  for (const auto &F : M)
+    if (F.isDeclaration())
+      for (auto P : Prefixes)
+        if (F.getName().starts_with(P))
+          return true;
+  return false;
+}
+
 static void
 AvoidNarrowedSignBitCounts(llvm::Module &M) {
   if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "sign-bit-counts"))
+    return;
+  if (!hasDeclaredFunctionWithPrefix(M, {"air.clz.", "air.popcount."}))
     return;
   std::vector<CallInst *> counts;
   for (auto &F : M)
@@ -317,6 +329,7 @@ ContractOutsidePosition(llvm::Module &M) {
   }
 }
 
+
 namespace {
 // a developer's switch for finding a pass that miscompiles: MULLION_AIRCONV_OPT_LIMIT=N runs a shader's first N gated
 // passes only, MULLION_AIRCONV_OPT_DISABLE=a,b skips each pass whose name has one of those in it, and
@@ -442,7 +455,6 @@ struct ConstantRepair {
   }
 };
 } // namespace
-
 bool
 runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // a pixel shader that was not shaded coarsely keeps every lane's writes
@@ -495,33 +507,52 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
 
   ModulePassManager MPM;
 
-  // Convert @llvm.global.annotations to !annotation metadata.
-  MPM.addPass(Annotation2MetadataPass());
-
-  // Force any function attributes we want the rest of the pipeline to observe.
-  MPM.addPass(ForceFunctionAttrsPass());
-  // Do basic inference of function attributes from known properties of system
-  // libraries and other oracles.
+  // Convert @llvm.global.annotations to !annotation metadata, only when present.
+  if (M.getNamedGlobal("llvm.global.annotations"))
+    MPM.addPass(Annotation2MetadataPass());
   MPM.addPass(InferFunctionAttrsPass());
 
   {
     // Create an early function pass manager to cleanup the output of the
     // frontend.
     FunctionPassManager EarlyFPM;
-    // Lower llvm.expect to metadata before attempting transforms.
-    // Compare/branch metadata may alter the behavior of passes like SimplifyCFG.
-    EarlyFPM.addPass(LowerExpectIntrinsicPass());
+    if (hasDeclaredFunctionWithPrefix(M, {"llvm.expect."}))
+      EarlyFPM.addPass(LowerExpectIntrinsicPass());
     EarlyFPM.addPass(SimplifyCFGPass());
     EarlyFPM.addPass(SROAPass(SROAOptions::PreserveCFG));
     EarlyFPM.addPass(EarlyCSEPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
   }
 
-  MPM.addPass(AlwaysInlinerPass());
+  bool has_always_inline = false;
+  bool has_internal_def = false;
+  for (const auto &F : M) {
+    if (!F.isDeclaration()) {
+      if (F.hasFnAttribute(Attribute::AlwaysInline))
+        has_always_inline = true;
+      if (F.hasLocalLinkage())
+        has_internal_def = true;
+    }
+  }
+  if (has_always_inline)
+    MPM.addPass(AlwaysInlinerPass());
+
   MPM.addPass(IPSCCPPass());
   MPM.addPass(GlobalOptPass());
-  MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
-  MPM.addPass(DeadArgumentEliminationPass());
+
+  struct ConditionalPromotePass : PassInfoMixin<ConditionalPromotePass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+      if (F.empty())
+        return PreservedAnalyses::all();
+      for (auto &I : F.getEntryBlock())
+        if (isa<AllocaInst>(I))
+          return PromotePass().run(F, AM);
+      return PreservedAnalyses::all();
+    }
+  };
+  MPM.addPass(createModuleToFunctionPassAdaptor(ConditionalPromotePass()));
+  if (has_internal_def)
+    MPM.addPass(DeadArgumentEliminationPass());
 
   {
     // Create a small function pass pipeline to cleanup after all the global
@@ -547,11 +578,37 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     if (!skip || !strstr(skip, "simdgroup-barrier"))
       GlobalCleanupPM.addPass(llvm::air::SimdgroupImplicitMemBarrierPass());
     GlobalCleanupPM.addPass(llvm::air::GuardOutOfBoundsPass());
-    GlobalCleanupPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
-    GlobalCleanupPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
+
+    // avoid building LoopSimplify, LCSSA, ScalarEvolution and MemorySSA on loop-free functions
+    struct ConditionalLICMPass : PassInfoMixin<ConditionalLICMPass> {
+      PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+        if (F.size() <= 1 || AM.getResult<LoopAnalysis>(F).empty())
+          return PreservedAnalyses::all();
+        return createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true).run(F, AM);
+      }
+    };
+    GlobalCleanupPM.addPass(ConditionalLICMPass());
+
+    // avoid building MemorySSA in EarlyCSE on single-block write-free functions
+    struct AdaptiveEarlyCSEPass : PassInfoMixin<AdaptiveEarlyCSEPass> {
+      PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+        bool use_mssa = F.size() > 1;
+        if (!use_mssa) {
+          for (auto &I : instructions(F))
+            if (I.mayWriteToMemory()) {
+              use_mssa = true;
+              break;
+            }
+        }
+        return EarlyCSEPass(/*UseMemorySSA=*/use_mssa).run(F, AM);
+      }
+    };
+    GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
-    // the shader cache's key has, for another window): more, and Metal's compiler spills them
+    // the shader cache's key has, for another window): more, and Metal's compiler spills them. Function-level
+    // here, as in the aaf2 lineage: at module level after domain inlining it faults on atomic64 lock loops
+    // (host d3d12_atomic64_parts, cold cache).
     if (!skip || !strstr(skip, "hoist-loads")) {
       auto window = getenv("MULLION_AIRCONV_HOIST_LOADS");
       GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(window ? atoi(window) : 32));
@@ -559,11 +616,6 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }
-
-  if (auto temp = getenv("DXMT_TEMP_O2"))
-    MPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
-        temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
-    )));
 
   // MPM.addPass(VerifierPass());
 
@@ -576,6 +628,45 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     GateInstrumentation.registerCallbacks(PIC);
   }
   MPM.run(M, MAM);
+
+  // Inline mullion.get_domain_primitive_location only if still live after ADCE:
+  // in stream-output counting passes its dead calls are eliminated before inlining,
+  // avoiding dead nested tess_zip loops that crash Apple's AGX backend.
+  if (auto *F = M.getFunction("mullion.get_domain_primitive_location"); F && !F->isDeclaration()) {
+    if (F->use_empty()) {
+      FAM.invalidate(*F, PreservedAnalyses::none());
+      F->eraseFromParent();
+    } else {
+      F->addFnAttr(Attribute::AlwaysInline);
+      MAM.invalidate(M, PreservedAnalyses::none());
+      ModulePassManager InlinePM;
+      InlinePM.addPass(AlwaysInlinerPass());
+      FunctionPassManager PostInlineFPM;
+      PostInlineFPM.addPass(SROAPass(SROAOptions()));
+      PostInlineFPM.addPass(InstCombinePass());
+      PostInlineFPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
+      PostInlineFPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
+      PostInlineFPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
+      PostInlineFPM.addPass(ADCEPass());
+      InlinePM.addPass(createModuleToFunctionPassAdaptor(std::move(PostInlineFPM), true));
+      InlinePM.run(M, MAM);
+      if (F->use_empty()) {
+        FAM.invalidate(*F, PreservedAnalyses::none());
+        F->eraseFromParent();
+      }
+    }
+  }
+
+  auto temp = getenv("DXMT_TEMP_O2");
+  if (temp) {
+    MAM.invalidate(M, PreservedAnalyses::none());
+    ModulePassManager PostMPM;
+    PostMPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
+        temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
+    )));
+    PostMPM.run(M, MAM);
+  }
+  // the gate (MULLION_AIRCONV_OPT_*) is this function's: the context does not keep a pointer to it
   if (Gate)
     M.getContext().setOptPassGate(getGlobalPassGate());
   ContractOutsidePosition(M);
@@ -591,8 +682,38 @@ removeNamedMetadata(llvm::Module &M, StringRef Name) {
   }
 }
 
+// whether the shader declares a function the library defines: the names each library defines are read once, as a
+// shader that calls none of them has nothing to link and reading the library is most of what linking it costs
+static bool
+calls(const llvm::Module &M, const unsigned char *bitcode, size_t size) {
+  static std::mutex lock;
+  static std::map<const unsigned char *, std::vector<std::string>> defined;
+  const std::vector<std::string> *names;
+  {
+    std::lock_guard guard(lock);
+    auto [entry, fresh] = defined.try_emplace(bitcode);
+    if (fresh) {
+      LLVMContext context;
+      if (auto module = getLazyBitcodeModule(MemoryBufferRef(StringRef((const char *)bitcode, size), "air"), context)) {
+        for (auto &F : **module)
+          if (!F.isDeclaration() || F.isMaterializable())
+            entry->second.push_back(F.getName().str());
+      } else {
+        consumeError(module.takeError());
+      }
+    }
+    names = &entry->second;
+  }
+  for (auto &name : *names)
+    if (auto F = M.getFunction(name); F && F->isDeclaration())
+      return true;
+  return false;
+}
+
 template<size_t N>
 void linkShader(llvm::Module &M, const unsigned char (&bitcode)[N], bool inline_all = false) {
+  if (!calls(M, bitcode, N))
+    return;
   // read in place, and lazily: the linker materializes only the functions the shader calls, and what they need
   Expected<std::unique_ptr<Module>> modOrErr =
       getLazyBitcodeModule(MemoryBufferRef(StringRef((const char *)bitcode, N), "air"), M.getContext());
@@ -641,13 +762,21 @@ linkDenorm(llvm::Module &M) {
 // a target-independent rasterizer's coverage) where no instruction of the shader names them
 void
 linkSamplePos(llvm::Module &M) {
-  if (M.getFunction("mullion.sample_pos.i32") || M.getFunction("mullion.forced_coverage.i32"))
-    linkShader(M, air_samplepos);
+  linkShader(M, air_samplepos);
 }
 
 void
 linkTessellation(llvm::Module &M) {
   linkShader(M, air_tessellation, true);
+  if (auto *F = M.getFunction("mullion.get_domain_primitive_location"); F && !F->isDeclaration()) {
+    F->removeFnAttr(Attribute::AlwaysInline);
+    F->removeFnAttr(Attribute::Convergent);
+    F->addFnAttr(Attribute::NoUnwind);
+    F->addFnAttr(Attribute::WillReturn);
+    // reads through its arguments only. LLVM 23 has no function-level readonly ("Attribute 'readonly' does not apply
+    // to functions!"): memory effects say it
+    F->addFnAttr(Attribute::getWithMemoryEffects(F->getContext(), MemoryEffects::argMemOnly(ModRefInfo::Ref)));
+  }
 }
 
 } // namespace mullion

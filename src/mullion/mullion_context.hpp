@@ -247,6 +247,8 @@ struct RenderEncoderData : EncoderData {
   bool use_geometry = 0;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
+  // MULLION_ASYNC_PSO: the current pipeline is still compiling, skip draws
+  bool pso_pending = false;
   bool statistics_separate_rasterization = false;
   // the bound geometry pipeline's stream output counting pass and geometry instances, and the last draw's targets.
   // a tessellation pipeline's counting pass, and its workloads per object threadgroup and invocations per workload
@@ -412,7 +414,7 @@ public:
 public:
   template<PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferAllocation *, uint64_t>
-  access(Rc<Buffer> const &buffer, unsigned offset, unsigned length, int flags) {
+  access(Rc<Buffer> const &buffer, uint64_t offset, unsigned length, int flags) {
     auto allocation = buffer->current();
     trackBuffer<stage>(allocation, flags);
     return {allocation, allocation->currentSuballocationOffset()};

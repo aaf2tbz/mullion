@@ -419,7 +419,7 @@ AIRBuilder::CreateSampleCommon(
   }
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
+  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
     Ops.push_back(getNaNToZero(Coord));
   } else {
     Ops.push_back(Coord);
@@ -523,7 +523,7 @@ AIRBuilder::CreateSampleCmpCommon(
   Ops.push_back(getInt(1));
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
+  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
     Ops.push_back(getNaNToZero(Coord));
   } else {
     Ops.push_back(Coord);
@@ -611,7 +611,7 @@ AIRBuilder::CreateSampleGrad(
   }
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
+  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
     Ops.push_back(getNaNToZero(Coord));
   } else {
     Ops.push_back(Coord);
@@ -629,7 +629,7 @@ AIRBuilder::CreateSampleGrad(
 
   Tys.push_back(getTextureSampleCoordType(Texture));
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
+  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
     Ops.push_back(getNaNToZero(DerivX));
     Ops.push_back(getNaNToZero(DerivY));
   } else {
@@ -954,7 +954,7 @@ AIRBuilder::CreateGather(
   }
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
+  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
     Ops.push_back(getNaNToZero(Coord));
   } else {
     Ops.push_back(Coord);
@@ -1042,7 +1042,7 @@ AIRBuilder::CreateGatherCompare(
   Ops.push_back(getInt(1));
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
+  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
     Ops.push_back(getNaNToZero(Coord));
   } else {
     Ops.push_back(Coord);
@@ -1203,7 +1203,7 @@ AIRBuilder::CreateCalculateLOD(const Texture &Texture, Value *Handle, Value *Sam
   Ops.push_back(Sampler);
 
   Tys.push_back(getTextureSampleCoordType(Texture));
-  if (options.sampleNaNToZero) {
+  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
     Ops.push_back(getNaNToZero(Coord));
   } else {
     Ops.push_back(Coord);
@@ -1371,6 +1371,9 @@ CallInst *
 AIRBuilder::CreateDiscard() {
   if (Live)
     builder.CreateStore(builder.getFalse(), Live);
+  // a discarded lane is a helper from here on (Apple8 does not order air.simd_is_helper_thread with the discard)
+  if (Helper)
+    builder.CreateStore(builder.getTrue(), Helper);
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
@@ -1440,7 +1443,7 @@ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
     debug << "invalid operation: fma has unmatched operand types.\n";
     return nullptr; // TODO
   }
-  if (options.defuseFma) {
+  if (Has(SM50_SHADER_FLAG_DEFUSE_FMA)) {
     return builder.CreateFAdd(builder.CreateFMul(X, Y), Z);
   }
   auto &Context = getContext();

@@ -23,6 +23,7 @@
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "d3d12_deferred_pipeline.hpp"
 #include "log/log.hpp"
+#include "util_env.hpp"
 #include <array>
 #include <limits>
 #include <map>
@@ -56,8 +57,14 @@ public:
     rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
     rootsig.next = nullptr;
 
+    static const bool shader_validation = [] {
+      auto value = env::getEnvVar("MTL_SHADER_VALIDATION");
+      return !value.empty() && value != "0";
+    }();
     SM50_SHADER_COMMON_DATA common;
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out);
+    common.flags = SM50_SHADER_FLAG(
+        device_->GetShaderFlags() | left_out | (shader_validation ? SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS : 0)
+    );
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
     common.simd_width = device_->GetSIMDWidth();
@@ -123,6 +130,10 @@ public:
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
         });
         device_->Defer(deferred, archive_key);
+        // MULLION_PREWARM=1: a compute dispatch cannot be skipped, so make the pipeline now, on the creating
+        // thread, while the game is still loading or streaming instead of at its first dispatch.
+        if (env::getEnvVar("MULLION_PREWARM") == "1")
+          deferred->Wait();
       } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
                      return metal.newComputePipelineState(info, error);
                    }, archive_key))) {
@@ -132,10 +143,12 @@ public:
       }
     }
     // a lock's holder waits behind the spinning SIMD groups that share its core (MTL_SHADER_REFLECTION::DeviceAtomics64):
-    // those of a part run at once, where other waits need only be kept
+    // a part sized to what the cores keep resident (GroupsAtOnce) runs those at once together; sized to
+    // TotalLaneCount's threads instead, a lock dispatch paid a barrier per 4096 threads and spent almost half its
+    // GPU time in parts (dttdrv/mullion#437; MULLION_D3D12_THREADS_AT_ONCE still overrides the size)
     if (groups_work_together)
       groups_at_once = device_->GroupsAtOnce(
-          pso, uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth, !locks
+          pso, uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth
       );
 
     if (device_->NamesPasses())
@@ -166,7 +179,7 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    return GetCachedPipelineBlob(blob);
+    return GetCachedPipelineBlob(library_key, blob);
   }
 };
 
@@ -175,8 +188,6 @@ CreateComputePipelineState(
     MTLD3D12Device *pDevice, const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     const PipelineShaderCache *cached
 ) {
-  if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO); FAILED(hr))
-    return hr;
   auto desc = *pDesc;
   Com<ID3D12RootSignature> embedded;
   if (!desc.pRootSignature) {
@@ -192,6 +203,8 @@ CreateComputePipelineState(
   }
   auto pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
   if (HRESULT hr = PipelineKey(*pDesc, pso->library_key); FAILED(hr))
+    return hr;
+  if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
     return hr;
   Lean(*pso.ptr(), pDevice, {.desc_cs = *pDesc}, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)

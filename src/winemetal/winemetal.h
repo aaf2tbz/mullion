@@ -11,6 +11,8 @@
 #define STATIC_ASSERT(x)
 #endif
 
+#include "winemetal_calls.h"
+
 #ifdef _WIN32
 #define WINEMETAL_IMPORT __declspec(dllimport)
 #else
@@ -2802,7 +2804,7 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate, WMTUnixBinaryArchiveAdd,
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
        WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewBufferMapped, WMTUnixMetalViewIsOccluded,
-       WMTUnixMetalViewWaitVisible, WMTUnixSetThreadQoS, WMTUnixCallCount };
+       WMTUnixMetalViewWaitVisible, WMTUnixSetThreadQoS };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);
@@ -2854,6 +2856,7 @@ struct WMTPresentStatistics {
 };
 WINEMETAL_API obj_handle_t WMTPresentStatistics_new(void);
 // frame `number` counts once it is on screen: a drawable's once Metal shows it, a null drawable's now
+// frame `number` counts once it is on screen: a drawable's once Metal shows it, a null drawable's now
 WINEMETAL_API void MetalDrawable_countPresent(obj_handle_t drawable, obj_handle_t statistics, uint64_t number);
 WINEMETAL_API void WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *out);
 
@@ -2895,5 +2898,10 @@ WINEMETAL_API void MTL4CommandBuffer_waitForEvent(obj_handle_t buffer, obj_handl
 // `inside`: when the next is a compute encoder's and the open one holds all the queue's work since the last such
 // barrier, a barrier of the same visibility inside the open one, against its own work, instead
 WINEMETAL_API void MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside);
+WINEMETAL_API void MTL4CommandBuffer_encodeRenderPass(
+    obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,
+    const struct wmtcmd_render_fence_op *waits, const struct wmtcmd_base *const *cmds, uint64_t cmd_count,
+    obj_handle_t sparse_mappings, uint32_t sparse_index, obj_handle_t update_fence
+);
 
 #endif
