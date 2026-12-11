@@ -661,18 +661,23 @@ public:
   // the layer's size on screen changes after the buffers do (a window going fullscreen is resized by macOS after
   // ResizeBuffers, which saw its earlier size): the scaler follows it, so the frame is upscaled to what it is shown
   // at. frames already queued keep the scaler and texture they were given
-  // a sync interval's duration of the display mode's refreshes, as the screen shows it (PaceToScreen)
+  // a sync interval's duration of the display mode's refreshes, or a frame rate limit's, as the screen shows it
+  // (PaceToScreen, PaceLimitToScreen). frames drawn through GDI wait for it on the CPU (Presenter::drawToWindow), with
+  // no refresh to land on: theirs is kept
   double
-  PacedDuration(double duration) {
+  PacedDuration(double duration, bool limit) {
+    if (!native_view_)
+      return duration;
     if (screen_refresh_rate_ < 0)
       screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-    double paced = PaceToScreen(duration, screen_refresh_rate_);
+    double paced =
+        limit ? PaceLimitToScreen(duration, screen_refresh_rate_) : PaceToScreen(duration, screen_refresh_rate_);
     if (paced != duration && (paced_[0] != duration || paced_[1] != screen_refresh_rate_)) {
       paced_[0] = duration;
       paced_[1] = screen_refresh_rate_;
       Logger::info(str::format(
           "Present: a frame of ", 1 / duration, " Hz on a ", screen_refresh_rate_, " Hz screen is shown for ",
-          paced * screen_refresh_rate_, " of its refreshes"
+          std::max(std::ceil(paced * screen_refresh_rate_), 1.0), " of its refreshes"
       ));
     }
     return paced;
@@ -943,11 +948,11 @@ public:
       return hr;
     }
 
-    // a sync interval is of the display mode's refreshes, shown on the screen's
-    double vsync_duration =
-        std::max(preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
-                                          : PacedDuration(SyncInterval / init_refresh_rate_),
-                 preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+    // a sync interval is of the display mode's refreshes, shown on the screen's; a frame rate limit's frames, at
+    // least one a sync interval, are too
+    double vsync_duration = preferred_max_frame_rate
+                                ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
+                                : PacedDuration(SyncInterval / init_refresh_rate_, false);
     uint32_t occluded_wait_ms = 0;
     if (window_occluded) {
       if (screen_refresh_rate_ < 0)
