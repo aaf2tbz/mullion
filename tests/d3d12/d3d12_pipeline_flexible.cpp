@@ -84,8 +84,8 @@ main(int argc, char **argv) {
       first = creations;
     expect(creations == (compiles ? first : 0) && first, "%llu Metal pipeline creations, want %llu",
            (unsigned long long)creations, (unsigned long long)(compiles ? first : 0));
-    expect(named["MTLDevice_newSpecializedRenderPipelineState"] == 1, "%llu specializations, want 1",
-           (unsigned long long)named["MTLDevice_newSpecializedRenderPipelineState"]);
+    expect(named["MTLDevice_newSpecializedRenderPipeline"] == 1, "%llu specializations, want 1",
+           (unsigned long long)named["MTLDevice_newSpecializedRenderPipeline"]);
   };
   made("the first pipeline", desc, true);
   auto other = desc;
