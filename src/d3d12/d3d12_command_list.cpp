@@ -2350,7 +2350,11 @@ public:
                                   (1u << uint32_t(DirtyState::ComputeRootSignature)) |
                                   (1u << uint32_t(DirtyState::ComputePipelineState));
     constexpr auto kAllowedBits = (1u << uint32_t(DirtyState::GraphicsRootArguments)) | kComputeBits;
-    if (likely(pso_ordinary_ && allocator_->encoder_current &&
+    // MULLION_D3D12_UPLOAD_CHECK and MULLION_D3D12_SPRITE_SHADERS look at every draw (CollectUploadReads,
+    // LogSpriteShaders), which this path leaves out
+    static const bool diagnosing =
+        upload_check::Enabled() || env::getEnvVar("MULLION_D3D12_SPRITE_SHADERS") == "1";
+    if (likely(!diagnosing && pso_ordinary_ && allocator_->encoder_current &&
                allocator_->encoder_current->type == EncoderType::Render &&
                (dirty_state_.raw() & ~kAllowedBits) == 0 &&
                !(pso_graphics_->left_out & device_->sampler_emulations) &&
@@ -7056,11 +7060,13 @@ public:
     std::unique_ptr<Warming> warming;
     // the temporal scalers of the inputs the game gave before these, newest last: a game that goes between sizes (a
     // dynamic resolution, a larger pooled texture for the same content) comes back to a scaler that is ready, and is
-    // not upscaled spatially while one is made again each time. one still being made is kept as it is
+    // not upscaled spatially while one is made again each time. one still being made is kept as it is. its textures
+    // go with it: the motion vectors and the depth brought to the input size are of its inputs' size
     struct Kept {
       std::array<uint32_t, 15> key{};
       Rc<TemporalScaler> temporal;
       WMT::Reference<WMT::Texture> motion;
+      WMT::Reference<WMT::Texture> depth;
       std::unique_ptr<Warming> warming;
     };
     static constexpr size_t kKept = 2;
@@ -7326,20 +7332,22 @@ public:
     bool kept_scaler = false;
     if (cache->temporal && cache->key != key) {
       // the scaler of the inputs before these is kept for when the game comes back to them
-      cache->Keep({cache->key, std::move(cache->temporal), std::move(cache->motion), nullptr});
+      cache->Keep({cache->key, std::move(cache->temporal), std::move(cache->motion), std::move(cache->depth), nullptr});
       cache->temporal = nullptr;
       cache->motion = {};
+      cache->depth = {};
     }
     if (!cache->temporal) {
       if (cache->warming && cache->warming->key != key) {
         auto warming_key = cache->warming->key;
-        cache->Keep({warming_key, nullptr, {}, std::move(cache->warming)});
+        cache->Keep({warming_key, nullptr, {}, {}, std::move(cache->warming)});
       }
       for (auto it = cache->kept.begin(); it != cache->kept.end(); ++it) {
         if (it->key != key)
           continue;
         cache->temporal = std::move(it->temporal);
         cache->motion = std::move(it->motion);
+        cache->depth = std::move(it->depth);
         if (it->warming)
           cache->warming = std::move(it->warming);
         cache->kept.erase(it);
