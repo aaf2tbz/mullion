@@ -8,7 +8,8 @@
 // of every mode rate from 24 to 240 Hz, and every limit from 1 to 240 frames a second, on every screen rate from 24
 // to 360 Hz and the fractional rates of macOS's modes, and the rates that are not rates. and the rate a screen's
 // timing gives, its mode's or, where that is none, the fastest it refreshes at, and the display mode's rate a sync
-// interval counts, from the whole number Wine reports and that timing.
+// interval counts, from the whole number Wine reports and that timing, and the rate frames are paced on, on screens
+// of a fixed rate and ones that vary it, in full screen and in a window.
 #include "../../src/mullion/mullion_pacing.hpp"
 #include <algorithm>
 #include <array>
@@ -103,6 +104,32 @@ main() {
     double paced = mullion::PaceToScreen(1 / mullion::DisplayModeRate(reported, mode, screen), screen);
     for (double early : {-0.4, 0.0, 0.4})
       expect(shown(paced, screen, early) == 1, 1 / reported, screen, paced, "a sync interval of 1 not one refresh");
+  }
+  // the rate a frame is paced on (PacingRate): a fixed rate's own, where the shortest and longest refresh intervals
+  // are the same or unknown; the steps of a varying screen's update granularity once its shortest interval has passed
+  // (NSScreen displayUpdateGranularity); and where that step is 0 (adaptive sync), none in full screen, where the
+  // screen updates as soon as a frame's duration has passed, and the screen's own in a window, which is composited
+  struct Varying {
+    double rate, minimum, maximum, granularity;
+    bool full_screen;
+    double pacing;
+  };
+  for (auto [rate, minimum, maximum, granularity, full_screen, pacing] : std::initializer_list<Varying>{
+           {59.94, 1 / 59.94, 1 / 59.94, 1 / 59.94, false, 59.94},
+           {59.94, 1 / 59.94, 1 / 59.94, 1 / 59.94, true, 59.94},
+           {60.0, 0.0, 0.0, 0.0, true, 60.0},
+           {120.0, 1 / 120.0, 1 / 24.0, 1 / 120.0, true, 120.0},
+           {120.0, 1 / 120.0, 1 / 10.0, 1 / 240.0, false, 240.0},
+           {144.0, 1 / 144.0, 1 / 48.0, 0.0, true, 0.0},
+           {144.0, 1 / 144.0, 1 / 48.0, 0.0, false, 144.0},
+       })
+    expect(std::abs(mullion::PacingRate(rate, minimum, maximum, granularity, full_screen) - pacing) < 1e-6, minimum,
+           rate, mullion::PacingRate(rate, minimum, maximum, granularity, full_screen), "not the rate to pace on");
+  // so a limit of 100 frames a second in full screen on a 48 to 144 Hz adaptive sync screen is 100 (not 72), and
+  // one of 50 is 50 (not 48)
+  for (double limit : {100.0, 50.0}) {
+    double paced = mullion::PaceLimitToScreen(1 / limit, mullion::PacingRate(144, 1 / 144.0, 1 / 48.0, 0, true));
+    expect(paced == 1 / limit, 1 / limit, 144, paced, "a limit changed on an adaptive sync screen in full screen");
   }
   printf("%s: %u of %u checks wrong\n", failures ? "failed" : "passed", failures, checks);
   return failures != 0;

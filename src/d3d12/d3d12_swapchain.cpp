@@ -777,13 +777,13 @@ public:
   // ResizeBuffers, which saw the window's earlier size (Elden Ring's scaler was made for 2400x1350 on a 1920x1080
   // display, and kept). the scaler follows the layer, so the frame is upscaled to what it is shown at
   // a sync interval's duration of the display mode's refreshes, or a frame rate limit's, as the screen shows it
-  // (PaceToScreen, PaceLimitToScreen). frames drawn through GDI wait for it on the CPU (Presenter::drawToWindow), with
-  // no refresh to land on: theirs is kept
+  // (PacingRate, PaceToScreen, PaceLimitToScreen). frames drawn through GDI wait for it on the CPU
+  // (Presenter::drawToWindow), with no refresh to land on: theirs is kept
   double
   PacedDuration(double duration, bool limit) {
     if (!native_view_)
       return duration;
-    double rate = screen_.rate();
+    double rate = screen_.pacingRate(!fullscreen_desc_.Windowed);
     double paced = limit ? PaceLimitToScreen(duration, rate) : PaceToScreen(duration, rate);
     if (paced != duration && (paced_[0] != duration || paced_[1] != rate)) {
       paced_[0] = duration;

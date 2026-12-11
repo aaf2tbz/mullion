@@ -10,4 +10,4 @@
 +  return 0;
  }
  
- // the rate of the display mode a sync interval counts the refreshes of. Wine reports the current mode's as a whole
+ // the rate a frame's duration is paced on (PaceToScreen, PaceLimitToScreen), on a screen of `screen_rate` with the

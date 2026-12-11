@@ -29,6 +29,21 @@ ScreenRefreshRate(double mode_refresh_rate, double minimum_refresh_interval) {
   return minimum_refresh_interval > 0 ? 1 / minimum_refresh_interval : 0;
 }
 
+// the rate a frame's duration is paced on (PaceToScreen, PaceLimitToScreen), on a screen of `screen_rate` with the
+// refresh intervals and update granularity NSScreen gives. at a fixed rate, the shortest and longest intervals are the
+// same, and it is the screen's rate. a screen that varies its refresh (adaptive sync, ProMotion) updates at the next
+// step of its granularity once the shortest interval has passed: the rate of those steps. with a step of 0 it updates
+// as soon as a frame's duration has passed, which it does for a window in full screen (WWDC21, "Discover adaptive sync
+// on macOS"): such a frame is not paced, and the rate is 0. a window that is not is composited, at the screen's rate
+inline double
+PacingRate(double screen_rate, double minimum_interval, double maximum_interval, double granularity, bool full_screen) {
+  if (!(minimum_interval > 0) || !(maximum_interval > minimum_interval * 1.01))
+    return screen_rate;
+  if (granularity > 0)
+    return 1 / granularity;
+  return full_screen ? 0 : screen_rate;
+}
+
 // the rate of the display mode a sync interval counts the refreshes of. Wine reports the current mode's as a whole
 // number (DEVMODE dmDisplayFrequency: CGDisplayModeGetRefreshRate truncated, 59 for 59.94 Hz and 119 for 119.88 Hz),
 // 60 where macOS gives none, and 0 or 1 for the hardware's default. a mode within one of the screen's mode's rate is

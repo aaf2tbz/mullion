@@ -106,6 +106,14 @@ public:
   rate() const {
     return ScreenRefreshRate(timing_.mode_refresh_rate, timing_.minimum_refresh_interval);
   }
+  // the rate a frame is paced on, in full screen or not (PacingRate); 0 for none
+  double
+  pacingRate(bool full_screen) const {
+    return PacingRate(
+        rate(), timing_.minimum_refresh_interval, timing_.maximum_refresh_interval, timing_.update_granularity,
+        full_screen
+    );
+  }
   // the rate of the display mode Wine reports as `reported` (DisplayModeRate)
   double
   modeRate(double reported) const {
