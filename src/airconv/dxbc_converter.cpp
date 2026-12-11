@@ -2494,6 +2494,8 @@ AIRCONV_API int SM50CompileRayDispatcher(
   uint32_t Table, enum SM50_SHADER_METAL_VERSION MetalVersion, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
 ) {
   Compilation c(ppError);
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+  mullion::air::typed::Scope typed_scope(c.context);
   if (!ppBitcode || (ShaderCount && !pShaders)) {
     c.out << "the dispatcher has no shaders or no bitcode to give";
     return c.Fail();

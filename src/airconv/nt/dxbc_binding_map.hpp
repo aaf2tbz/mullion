@@ -93,9 +93,9 @@ protected:
     auto *Arg = Fn->getArg(ArgIndex);
     if (!Arg->getType()->isPointerTy() || Arg->getType()->getPointerAddressSpace() != 2u)
       return;
-    auto *I32 = Builder.getInt32Ty();
-    auto *Ptr = Builder.CreateBitCast(Arg, llvm::TypedPointerType::get(Builder.getInt32Ty(), 2));
-    Builder.CreateLoad(I32, Ptr, /*isVolatile=*/true);
+    // pointers are opaque (LLVM 23): the argument is loaded as an i32 as it is; a bitcast to a typed pointer fails
+    // the verifier
+    Builder.CreateLoad(Builder.getInt32Ty(), Arg, /*isVolatile=*/true);
   }
 };
 

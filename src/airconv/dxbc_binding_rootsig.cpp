@@ -115,9 +115,9 @@ public:
   GetRootConstants(llvm::air::AIRBuilder &AIR, uint32_t Index) {
     auto &B = AIR.builder;
     auto Arg = Table(AIR, RootSignatureArgumentIndex);
-    auto Pointer = B.CreatePointerCast(
-        B.CreateStructGEP(RootArgumentsType, Arg, Index),
-        AIR.getIntTy(4)->getPointerTo(Arg->getType()->getPointerAddressSpace())
+    // typed (air_typed.hpp): the AIR writer gives the pointer its pointee from what the cast records
+    auto Pointer = mullion::air::typed::Cast(
+        B, B.CreateStructGEP(RootArgumentsType, Arg, Index), AIR.getIntTy(4), Arg->getType()->getPointerAddressSpace()
     );
     return {Pointer, nullptr, RootArgumentsType->getElementType(Index)->isIntegerTy(64)};
   };

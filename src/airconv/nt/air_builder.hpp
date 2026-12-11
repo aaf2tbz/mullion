@@ -137,18 +137,6 @@ struct TextureOperationInfo {
   bool is_mipmaped;
 };
 
-class AIRBuilderOptions {
-public:
-  bool sampleNaNToZero = false;
-  bool defuseFma = false;
-  bool noAtomicMinMax64 = false;
-  bool noCustomBorder = false;
-  bool noMinMaxFilter = false;
-  bool noComparePointZero = false;
-  bool noAnisoBias = false;
-};
-
-
 class AIRBuilder {
 public:
   AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug) {}
@@ -157,10 +145,6 @@ public:
       builder(ir_builder),
       debug(debug),
       flags(flags) {}
-  AIRBuilder(const AIRBuilderOptions &builder_options, IRBuilderBase &ir_builder, raw_ostream &debug) :
-      builder(ir_builder),
-      debug(debug),
-      options(builder_options) {}
 
   // whether the shader was compiled with `flag`
   bool
@@ -723,8 +707,8 @@ public:
 
 protected:
   raw_ostream &debug;
+  // what the shader was compiled with (SM50_SHADER_FLAG): the one source of every option, read with Has()
   SM50_SHADER_FLAG flags = {};
-  AIRBuilderOptions options;
 
   // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);

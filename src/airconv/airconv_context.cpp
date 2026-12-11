@@ -666,6 +666,9 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     )));
     PostMPM.run(M, MAM);
   }
+  // the gate (MULLION_AIRCONV_OPT_*) is this function's: the context does not keep a pointer to it
+  if (Gate)
+    M.getContext().setOptPassGate(getGlobalPassGate());
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
@@ -770,8 +773,9 @@ linkTessellation(llvm::Module &M) {
     F->removeFnAttr(Attribute::Convergent);
     F->addFnAttr(Attribute::NoUnwind);
     F->addFnAttr(Attribute::WillReturn);
-    F->addFnAttr(Attribute::ReadOnly);
-    F->addFnAttr(Attribute::getWithMemoryEffects(F->getContext(), MemoryEffects::argMemOnly()));
+    // reads through its arguments only. LLVM 23 has no function-level readonly ("Attribute 'readonly' does not apply
+    // to functions!"): memory effects say it
+    F->addFnAttr(Attribute::getWithMemoryEffects(F->getContext(), MemoryEffects::argMemOnly(ModRefInfo::Ref)));
   }
 }
 
