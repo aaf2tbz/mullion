@@ -898,9 +898,13 @@ def own(args, tests, builds, binary, base):
     # winemetal answers as another family only without NDEBUG (emulated_family): in a build that defines it, a run as
     # 9, 8 or 7 would be the GPU's own run under another name
     emulated = [f for f in families if f.removesuffix("-metal3") != "native"]
-    for build in builds:
-        options = {o["name"]: o["value"] for o in json.loads((build / "meson-info" / "intro-buildoptions.json").read_text())}
-        if emulated and (options["b_ndebug"] == "true" or options["b_ndebug"] == "if-release" and options["buildtype"] == "release"):
+    for build in builds if emulated else []:
+        # a directory meson did not set up (the runner's own tests make those) has no options to go by
+        info = build / "meson-info" / "intro-buildoptions.json"
+        if not info.is_file():
+            continue
+        options = {o["name"]: o["value"] for o in json.loads(info.read_text())}
+        if (options["b_ndebug"] == "true" or options["b_ndebug"] == "if-release" and options["buildtype"] == "release"):
             sys.exit(f"{build} defines NDEBUG, which leaves out MULLION_GPU_FAMILY: families {','.join(emulated)} need "
                      "a build with -Db_ndebug=false")
     verdicts, said_by = {}, {}
