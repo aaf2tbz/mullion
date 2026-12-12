@@ -1,11 +1,11 @@
 # WaitForVBlank returns at once
 --- a/src/dxgi/dxgi_output.cpp
 +++ b/src/dxgi/dxgi_output.cpp
-@@ -298,6 +298,7 @@
+@@ -329,6 +329,7 @@
    HRESULT
    STDMETHODCALLTYPE
    WaitForVBlank() final {
 +    return S_OK;
-     // "Halt a thread until the next vertical blank occurs" (Microsoft Learn, IDXGIOutput::WaitForVBlank). the
-     // display's refreshes are not told to a Windows thread, so the next one is estimated: refreshes come once a
-     // period of the display mode's rate, the screen's exact one where the mode is the screen's own (DisplayModeRate,
+     // "Halt a thread until the next vertical blank occurs" (Microsoft Learn, IDXGIOutput::WaitForVBlank). where the
+     // host has D3DKMTWaitForVerticalBlankEvent (MetalSharp Wine's comes from the display's CVDisplayLink), that is
+     // the next refresh of this output's display

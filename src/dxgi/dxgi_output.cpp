@@ -295,11 +295,53 @@ public:
     return hr;
   }
 
+  // waits for this output's next vertical blank through D3DKMT, opening the adapter of its display by GDI name
+  // (D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME). the calls are looked up, as a host without them still has WaitForVBlank.
+  // false where any of them is missing or fails
+  bool
+  WaitForVBlankEvent() {
+#ifdef _WIN32
+    // D3DKMT_WAITFORVERTICALBLANKEVENT, as d3dkmthk.h has it
+    struct D3DKMT_WAITFORVERTICALBLANKEVENT {
+      D3DKMT_HANDLE hAdapter;
+      D3DKMT_HANDLE hDevice;
+      UINT VidPnSourceId;
+    };
+    using Open = NTSTATUS(WINAPI *)(D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *);
+    using Wait = NTSTATUS(WINAPI *)(const D3DKMT_WAITFORVERTICALBLANKEVENT *);
+    using Close = NTSTATUS(WINAPI *)(const D3DKMT_CLOSEADAPTER *);
+    static const auto gdi = GetModuleHandleA("gdi32.dll");
+    static const auto open = gdi ? reinterpret_cast<Open>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromGdiDisplayName"))
+                                 : nullptr;
+    static const auto wait = gdi ? reinterpret_cast<Wait>(GetProcAddress(gdi, "D3DKMTWaitForVerticalBlankEvent"))
+                                 : nullptr;
+    static const auto close = gdi ? reinterpret_cast<Close>(GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
+    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME adapter = {};
+    if (!open || !wait || !close || !wsi::getDisplayName(monitor_, adapter.DeviceName) || open(&adapter))
+      return false;
+    D3DKMT_WAITFORVERTICALBLANKEVENT vblank = {};
+    vblank.hAdapter = adapter.hAdapter;
+    vblank.VidPnSourceId = adapter.VidPnSourceId;
+    const bool waited = !wait(&vblank);
+    D3DKMT_CLOSEADAPTER done = {};
+    done.hAdapter = adapter.hAdapter;
+    close(&done);
+    return waited;
+#else
+    return false;
+#endif
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   WaitForVBlank() final {
-    // "Halt a thread until the next vertical blank occurs" (Microsoft Learn, IDXGIOutput::WaitForVBlank). the
-    // display's refreshes are not told to a Windows thread, so the next one is estimated: refreshes come once a
+    // "Halt a thread until the next vertical blank occurs" (Microsoft Learn, IDXGIOutput::WaitForVBlank). where the
+    // host has D3DKMTWaitForVerticalBlankEvent (MetalSharp Wine's comes from the display's CVDisplayLink), that is
+    // the next refresh of this output's display
+    if (WaitForVBlankEvent())
+      return S_OK;
+    // otherwise the display's refreshes are not told to a Windows thread, so the next one is estimated: refreshes
+    // come once a
     // period of the display mode's rate, the screen's exact one where the mode is the screen's own (DisplayModeRate,
     // as a sync interval counts them), after the last time the screen updated (WMTGetScreenTiming, NSScreen
     // lastDisplayUpdateTimestamp), which is a refresh. where macOS gives no last update, they are counted from the
