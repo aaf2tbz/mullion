@@ -213,14 +213,6 @@ struct unixcall_mtldevice_newmeshrenderpso {
   obj_handle_t ret_pso;
 };
 
-struct unixcall_mtldevice_newspecializedpso {
-  obj_handle_t device;
-  obj_handle_t pipeline;
-  struct WMTConstMemoryPointer colors;
-  obj_handle_t ret_error;
-  obj_handle_t ret_pso;
-};
-
 struct unixcall_generic_obj_cmd_noret {
   obj_handle_t encoder;
   struct WMTConstMemoryPointer cmd_head;
@@ -547,15 +539,13 @@ struct unixcall_mtldevice_heapbuffersizeandalign {
   obj_handle_t device;
   uint64_t length;
   enum WMTResourceOptions options;
-  uint32_t ret_size;
-  uint32_t ret_align;
+  struct WMTSizeAndAlign ret;
 };
 
 struct unixcall_mtldevice_heaptexturesizeandalign {
   obj_handle_t device;
   struct WMTMemoryPointer info;
-  uint32_t ret_size;
-  uint32_t ret_align;
+  struct WMTSizeAndAlign ret;
 };
 
 struct unixcall_mtlheap_newbuffer {
@@ -671,12 +661,27 @@ struct unixcall_metal4_render_pass {
   uint32_t sparse_index;
   uint32_t padding;
 };
+struct unixcall_metal4_queue_feedback {
+  obj_handle_t queue;
+  struct WMTMetal4QueueFeedback ret;
+};
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 64);
+struct unixcall_metal4_compute_pass {
+  obj_handle_t buffer;
+  struct WMTMemoryPointer samples;
+  struct WMTConstMemoryPointer heads;
+  struct WMTConstMemoryPointer kinds;
+  uint32_t count;
+  uint32_t segment;
+};
+
 STATIC_ASSERT(sizeof(struct unixcall_metal4_encoder) == 40);
+STATIC_ASSERT(sizeof(struct unixcall_metal4_compute_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_commands) == 24);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_feedback) == 48);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_render_pass) == 72);
+STATIC_ASSERT(sizeof(struct unixcall_metal4_queue_feedback) == 24);
 
 #pragma pack(pop)
 

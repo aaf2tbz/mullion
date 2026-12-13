@@ -1090,6 +1090,39 @@ public:
         handle, &info, sample, waits, cmds, cmd_count, sparse_mappings.handle, sparse_index, update_fence.handle
     );
   }
+
+  // a pass of the buffer's compute encoder in one call of the bridge's: it waits for the first `wait_count` of
+  // `waits`, encodes each run of commands (a head and its kind) and ends, after an update of `update` if it has one,
+  // or as a segment of the encoder
+  template <size_t N, size_t R>
+  void
+  encodeComputePass(
+      WMTSampleBufferAttachmentInfo *sample, const std::array<Fence, N> &waits, unsigned wait_count,
+      const std::array<std::pair<const void *, uint32_t>, R> &runs, Fence update
+  ) {
+    std::array<wmtcmd_compute_fence_op, N + 1> ops{};
+    std::array<const wmtcmd_base *, R + 2> heads;
+    std::array<uint32_t, R + 2> kinds;
+    uint32_t count = 0;
+    auto add = [&](const void *head, uint32_t kind) {
+      if (head)
+        heads[count] = static_cast<const wmtcmd_base *>(head), kinds[count++] = kind;
+    };
+    for (unsigned i = 0; i < wait_count; i++) {
+      ops[i].type = WMTComputeCommandWaitForFence;
+      ops[i].fence = waits[i].handle;
+      ops[i].next.set(i + 1 < wait_count ? &ops[i + 1] : nullptr);
+    }
+    add(wait_count ? &ops[0] : nullptr, WMTMetal4Compute);
+    for (auto [head, kind] : runs)
+      add(head, kind);
+    if (update.handle) {
+      ops[N] = {.type = WMTComputeCommandUpdateFence, .fence = update.handle};
+      ops[N].next.set(nullptr);
+      add(&ops[N], WMTMetal4Compute);
+    }
+    MTL4CommandBuffer_encodeComputePass(handle, sample, heads.data(), kinds.data(), count, !update.handle);
+  }
   Metal4ComputeCommandEncoder
   computeCommandEncoder(bool) {
     return Metal4ComputeCommandEncoder{MTL4CommandBuffer_encoder(handle, WMTMetal4Compute, nullptr, nullptr)};
@@ -1172,12 +1205,18 @@ public:
 
   void
   signalEvent(Event event, uint64_t value) {
-    MTL4CommandQueue_event(handle, event.handle, value, false);
+    MTL4CommandQueue_signalEvent(handle, event.handle, value);
   }
 
   void
   waitForEvent(Event event, uint64_t value) {
     MTL4CommandQueue_event(handle, event.handle, value, true);
+  }
+
+  // commit feedbacks arrived on the queue and how many failed (counted in the unix side's feedback handler)
+  WMTMetal4QueueFeedback
+  feedbackCounts() {
+    return MTL4CommandQueue_feedback(handle);
   }
 };
 
@@ -1221,9 +1260,9 @@ public:
     return MTLBinaryArchive_serialize(handle, url, error.out());
   }
 
-  void
+  bool
   add(Object pipeline) {
-    MTLBinaryArchive_add(handle, pipeline.handle);
+    return MTLBinaryArchive_add(handle, pipeline.handle);
   }
 };
 
@@ -1236,6 +1275,11 @@ public:
   uint64_t
   recommendedMaxWorkingSetSize() const {
     return MTLDevice_recommendedMaxWorkingSetSize(handle);
+  }
+
+  uint64_t
+  maxBufferLength() const {
+    return MTLDevice_maxBufferLength(handle);
   }
 
   uint64_t
@@ -1356,14 +1400,6 @@ public:
   }
 
   Reference<Library>
-  newLibraryFromNativeBuffer(uint64_t bytecode, uint64_t bytecode_length, Reference<Error> &error) {
-    auto data = DispatchData_alloc_init(bytecode, bytecode_length);
-    auto ret = Reference<Library>(MTLDevice_newLibrary(handle, data, error.out()));
-    NSObject_release(data);
-    return ret;
-  }
-
-  Reference<Library>
   newLibrary(DispatchData data, Reference<Error> &error) {
     return Reference<Library>(MTLDevice_newLibrary(handle, data, error.out()));
   }
@@ -1423,14 +1459,6 @@ public:
   Reference<RenderPipelineState>
   newRenderPipelineState(const WMTMeshRenderPipelineInfo &info, Reference<Error> &error) {
     return Reference<RenderPipelineState>(MTLDevice_newMeshRenderPipelineState(handle, &info, error.out()));
-  }
-
-  Reference<RenderPipelineState>
-  newSpecializedRenderPipelineState(RenderPipelineState pipeline, const WMTRenderPipelineInfo &info,
-                                    Reference<Error> &error) {
-    return Reference<RenderPipelineState>(
-        MTLDevice_newSpecializedRenderPipelineState(handle, pipeline.handle, info.colors, error.out())
-    );
   }
 
   Reference<RenderPipelineState>
@@ -1796,7 +1824,6 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
   info.num_binary_archives_for_lookup = 0;
   info.fail_on_binary_archive_miss = false;
   info.support_indirect_command_buffers = false;
-  info.unspecialized_colors = false;
 }
 
 inline void

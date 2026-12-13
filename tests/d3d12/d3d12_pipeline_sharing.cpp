@@ -40,7 +40,7 @@ main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   auto winemetal = GetModuleHandleA("winemetal.dll");
   ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
-  auto totals = (decltype(&WMTDiagCallTotals))GetProcAddress(winemetal, "WMTDiagCallTotals");
+  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
   auto rs = root_signature(device.Get(), {});
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{.pRootSignature = rs.Get(), .VS = bytecode(vs), .PS = bytecode(ps)};
@@ -64,7 +64,7 @@ main(int argc, char **argv) {
   uint64_t adds = 0;
   auto counted = [&] {
     static WMTDiagCall calls[WMTUnixCallCount];
-    totals(calls);
+    totals(calls, WMTUnixCallCount);
     std::map<std::string, uint64_t> named;
     for (auto &[count, ticks, name] : calls)
       if (name)

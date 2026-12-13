@@ -223,25 +223,11 @@ public:
     return refCount;
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Fence) || riid == __uuidof(ID3D12Fence1)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12Fence1), riid)) {
-      WARN("ID3D12Fence: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12DeviceChild::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12DeviceChild, ID3D12Fence1, ID3D12Pageable, ID3D12Fence>(
+        this, "ID3D12Fence", riid, ppvObject
+    );
   }
 
   UINT64 STDMETHODCALLTYPE
@@ -262,12 +248,11 @@ public:
         diag::Waited("fence", began, thread);
     };
     if (Event) {
-      auto object = EventObject(Event);
-      if (!object)
-        return FAIL(E_INVALIDARG);
-      completion->Expect(Value, [object, waited] {
+      // the handle as given, set when the value is reached (at once where it already is): no duplicate handle
+      // is made for a signal that may never be waited on, and each registration sets its event once
+      completion->Expect(Value, [Event, waited] {
         waited();
-        SetEvent(object.get());
+        SetEvent(Event);
       });
     } else {
       completion->Expect(Value)->wait(false);

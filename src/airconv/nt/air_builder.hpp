@@ -683,11 +683,18 @@ public:
   AirAttributes(std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds) {
     auto &Context = getContext();
     SmallVector<std::pair<unsigned, Attribute>> Attrs;
+    // LLVM 23 says what a function reads by its memory effects, and what an argument leaks by its capture info (none)
+    auto Make = [&](unsigned Index, Attribute::AttrKind Kind) {
+      if (Index == ~0U && Kind == Attribute::ReadNone)
+        return ReadNoneAttribute(Context);
+      if (Index == ~0U && Kind == Attribute::ReadOnly)
+        return Attribute::getWithMemoryEffects(Context, MemoryEffects::readOnly());
+      if (Kind == Attribute::Captures)
+        return Attribute::getWithCaptureInfo(Context, CaptureInfo::none());
+      return Attribute::get(Context, Kind);
+    };
     for (auto [Index, Kind] : Kinds)
-      Attrs.emplace_back(
-          Index,
-          Index == ~0U && Kind == Attribute::ReadNone ? ReadNoneAttribute(Context) : Attribute::get(Context, Kind)
-      );
+      Attrs.emplace_back(Index, Make(Index, Kind));
     // in index order: the function's own (~0U) last
     Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::NoUnwind));
     Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::WillReturn));

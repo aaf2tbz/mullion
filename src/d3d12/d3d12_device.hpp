@@ -144,6 +144,9 @@ constexpr uint64_t kGPUTimestampFrequency = 1'000'000'000;
 class MTLD3D12CommandAllocator;
 class MTLD3D12Device;
 
+// an address shared by several placements can name a different one from the one the application keeps alive
+using BufferAliases = std::vector<Rc<BufferAllocation>>;
+
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
 public:
   EncoderData *entry;
@@ -368,21 +371,12 @@ public:
   virtual void ReleasePrivate() = 0;
   WMT::Reference<WMT::Heap> heap;
   std::shared_ptr<void> memory;
+  // a width whose Metal allocation fits in the same D3D placement units, at any valid offset
+  std::atomic<UINT64> fitting_buffer_width{0};
   // a heap of textures alone that the CPU never reaches is private, as its textures then are (Metal places only
   // resources of the heap's storage mode)
   bool private_storage = false;
 };
-
-// the event object an app's handle names, for a signal that may come after the app has closed its handle: Windows
-// references the object, so a closed handle's value, which a new object may have taken, is never signaled. a handle
-// of its own, closed with the last copy; null for a handle that names no object
-inline std::shared_ptr<void>
-EventObject(HANDLE event) {
-  HANDLE own;
-  if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS))
-    return nullptr;
-  return std::shared_ptr<void>(own, CloseHandle);
-}
 
 struct Reached {
   std::atomic<uint64_t> value;
@@ -504,7 +498,7 @@ public:
   D3D12_ROOT_PARAMETER_TYPE const *SlotTypes;
   // how many 32-bit values each parameter of constants has; 0 for the others
   uint32_t const *SlotConstants;
-  // the first parameter of at most 64 constants a pixel shader can read (MULLION_SPECIALIZE); ~0u without
+  // the first parameter of at most 64 constants a pixel shader can read (RootConstants); ~0u without
   uint32_t PixelConstantsSlot = ~0u;
   // the root arguments holding the CBV/SRV/UAV and sampler heaps' GPU addresses, for directly indexed heaps
   // (D3D12_ROOT_SIGNATURE_FLAG_*_HEAP_DIRECTLY_INDEXED); ~0u without
@@ -574,7 +568,32 @@ public:
 class MTLD3D12QueryHeap : public ID3D12QueryHeap {
 public:
   D3D12_QUERY_HEAP_DESC desc;
-  // occlusion results, one 64-bit value per query, stream output statistics (two) or pipeline statistics
+  struct StatisticsPages;
+  std::shared_ptr<StatisticsPages> statistics;
+  struct ResultPage {
+    obj_handle_t buffer;
+    const void *memory;
+    UINT first, count;
+  };
+  ResultPage StatisticsAt(UINT index);
+
+  template <typename Copy>
+  HRESULT
+  CopyStatistics(UINT index, UINT count, Copy copy) {
+    while (count) {
+      auto page = StatisticsAt(index);
+      if (!page.buffer)
+        return E_OUTOFMEMORY;
+      auto local = index - page.first;
+      auto take = std::min(count, page.count - local);
+      copy(page, local * result_size, take * result_size);
+      index += take;
+      count -= take;
+    }
+    return S_OK;
+  }
+
+  // occlusion results, one 64-bit value per query, or stream output statistics (two)
   WMT::Reference<WMT::Buffer> results;
   uint64_t results_address = 0;
   // where the CPU reads `results`, of a heap made with D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE
@@ -584,6 +603,27 @@ public:
   // a timestamp heap's queries: the clock each sampled, which the queue reads from its counter sample buffers when
   // the command buffer completes. Metal has few of those at once, and few samples in one
   std::vector<uint64_t> timestamps;
+
+  bool
+  Contains(D3D12_QUERY_TYPE type, UINT first, UINT count) const {
+    if (first > desc.Count || count > desc.Count - first)
+      return false;
+    switch (desc.Type) {
+    case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+      return type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
+    case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
+      return type == D3D12_QUERY_TYPE_TIMESTAMP;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+      return type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+      return type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
+      return type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
+    default:
+      return false;
+    }
+  }
 };
 
 using PipelineShaderCache = std::unordered_map<Sha1Digest, WMT::Reference<WMT::DispatchData>>;
@@ -595,7 +635,7 @@ public:
   Sha1Digest library_key;
   mullion::mutex shader_mutex;
   PipelineShaderCache cached_shaders;
-  // what of the device's it is made of: functions (MTLD3D12Device::functions), flexible pipelines (::flexible)
+  // what of the device's it is made of: functions (MTLD3D12Device::functions)
   std::vector<std::shared_ptr<const void>> functions;
   // the sampler emulations its shaders leave out, as no sampler of the device needed them when it was made
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
@@ -606,11 +646,11 @@ public:
   Sha1Digest archive_key;
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
-  ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
-  // MULLION_SPECIALIZE (on unless 0; =N, the draws): a pipeline drawn N times in a row (256 by default) with the same root
+  HRESULT Fuller(MTLD3D12Device *Device, ID3D12PipelineState *&result);
+  // a pipeline drawn 256 times in a row with the same root
   // constants for its pixel shader (MTLD3D12RootSignature::PixelConstantsSlot) has a pipeline made on a compile thread
   // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
-  // with it while the root arguments hold them. One such pipeline for each, MULLION_SPECIALIZE_MAX (512) in all
+  // with it while the root arguments hold them. One such pipeline for each, 512 in all
   struct RootConstants {
     uint32_t parameter = 0;
     std::vector<uint32_t> values;
@@ -654,10 +694,18 @@ public:
   // `pso` while a compile thread makes it (DeferredPipeline): a draw reads it after WaitPipeline
   std::shared_ptr<DeferredPipeline> deferred;
 
-  void
+  [[nodiscard]] WMT::RenderPipelineState
   WaitPipeline() {
     if (deferred)
       deferred->Wait();
+    return pso;
+  }
+
+  // stream output may need a second pipeline to count what the first writes.
+  bool
+  WaitForPrebuiltPipelines() {
+    return WaitPipeline() && (!stream_output || so_single ||
+                              (threads_per_patch ? bool(tessellation_counting) : bool(GeometryPipeline(false, true))));
   }
   // false when async is on and the Metal pipeline is still compiling: the draw is skipped
   bool
@@ -688,6 +736,7 @@ public:
   bool mesh_reads_root_arguments = true;
   // a stage reads or writes a UAV: only then can a UAV barrier order anything a draw of it does inside a render pass
   bool uses_uav = false;
+  bool buffers_only = false;
   // its pixel shader blends a target itself, reading the blend factor after the depth ranges (SM50_SHADER_BLEND)
   bool shader_blend = false;
   // the vertex shader's output registers, which size a geometry pipeline's object threadgroups (get_gs_vertex_count)
@@ -702,8 +751,7 @@ public:
   virtual WMT::RenderPipelineState GeometryPipeline(bool strip, bool counting) = 0;
   // whether lists and strips stream out in one pass, without their counting pass, after their filled sizes are
   // copied (SM50StreamOutputSinglePass); and whether the pipeline's draws rasterize nothing, stream output to no
-  // rasterized stream (D3D11.3 14.1), so that a pass without attachments they begin covers no pixels.
-  // MULLION_D3D12_FAST_STREAM_OUTPUT=0 turns both off
+  // rasterized stream (D3D11.3 14.1), so that a pass without attachments they begin covers no pixels
   bool so_single = false, so_single_strip = false, rasterless = false;
   // the geometry shader's instances, 1 without one
   uint32_t gs_instances = 1;
@@ -791,10 +839,12 @@ public:
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
 
+  // an empty binding awaits the base pipeline. a null Metal handle means compilation failed.
+  using Binding = std::optional<WMT::RenderPipelineState>;
   // `Pipeline` for the pass's attachments: the render targets of `Mask`, whose views' formats are `Colors`, and the
   // planes `DSVPlanar` of a depth stencil view of `DSVFormat`
-  virtual WMT::RenderPipelineState RenderTargets(
-      WMT::RenderPipelineState Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
+  virtual Binding RenderTargets(
+      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
       WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]
   ) = 0;
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
@@ -805,10 +855,11 @@ public:
   WMT::Reference<WMT::ComputePipelineState> pso;
   // `pso` while a compile thread makes it (DeferredPipeline): a dispatch reads it after WaitPipeline
   std::shared_ptr<DeferredPipeline> deferred;
-  void
+  [[nodiscard]] WMT::ComputePipelineState
   WaitPipeline() {
     if (deferred)
       deferred->Wait();
+    return pso;
   }
   WMTSize threadgroup_size;
   // see MTL_SHADER_REFLECTION::GroupsWorkTogether and DeviceAtomics64
@@ -839,9 +890,18 @@ struct MTLD3D12SamplerKeyHash {
   }
 };
 
+namespace replay {
+struct Recorder;
+}
+
 class MTLD3D12Device : public ID3D12Device15 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
+  replay::Recorder *recorder = nullptr;
+  UINT64 max_buffer_length = 0;
+  HRESULT ValidateResourceDescs(
+      const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
+  ) const;
   TimestampSamples timestamp_samples;
   struct {
     mullion::mutex mutex;
@@ -858,6 +918,10 @@ public:
   // made before the sampler that needs more is also made twice (MTLD3D12PipelineState::Fuller)
   std::atomic<unsigned> sampler_emulations{0};
   void NeedSamplerEmulations(unsigned emulations);
+  uint32_t
+  UnusedSamplerEmulations() const {
+    return kSamplerEmulations & ~sampler_emulations.load();
+  }
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {
     mullion::shared_mutex mutex;
@@ -956,18 +1020,6 @@ public:
     if (!InArchive(key))
       DeferredPipeline::Queue(std::move(pipeline));
   }
-  // Metal 4's flexible pipelines (MULLION_D3D12_FLEXIBLE=1 turns them on): one pipeline of each state but its targets'
-  // formats, write masks and blending, compiled once while a pipeline holds it, and its specializations to those
-  struct Flexible {
-    WMT::Reference<WMT::RenderPipelineState> unspecialized;
-    std::unordered_map<Sha1Digest, WMT::Reference<WMT::RenderPipelineState>> specialized;
-  };
-  struct {
-    mullion::mutex mutex;
-    std::unordered_map<Sha1Digest, std::weak_ptr<Flexible>> made;
-    std::once_flag checked;
-    bool enabled;
-  } flexible;
 
   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and
   // what an allocator held when it was destroyed. an allocator takes from its own pool first, then from this one, so
@@ -1132,7 +1184,7 @@ public:
   // control over memory allocation"; UE5 makes its committed resources so). any other committed resource starts
   // zeroed ("Committed resources do not require any special initialization", D3D12 Resource Heaps spec), render
   // targets included, so it never takes pooled memory. the pool holds at most a sixteenth of the working set, and no
-  // more than 512 MiB, for 2 seconds; MULLION_D3D12_TEXTURE_POOL=0 is without it
+  // more than 512 MiB, for 2 seconds
   // and the size it is counted at
   Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
   // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
@@ -1169,7 +1221,7 @@ public:
   // the buffer an address lies in, or none. pEnd, when given, is where the addresses that find the same buffer end:
   // its end, or the next buffer's start
   virtual BufferAllocation *
-  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset, uint64_t *pEnd = nullptr) = 0;
+  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset, BufferAliases &keep, uint64_t *pEnd = nullptr) = 0;
 
   virtual void UpdateSparseBufferMappings(
       BufferAllocation *buffer, const std::vector<WMTSparseBufferMapping> &ranges
@@ -1364,14 +1416,13 @@ CreatePlacedTexture(
 
 HRESULT CreateCommittedBuffer(
     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
-    const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
-    REFIID riid, void **ppResource
+    const D3D12_RESOURCE_DESC *pDesc, REFIID riid, void **ppResource
 );
 
 HRESULT
 CreatePlacedBuffer(
     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
-    D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+    const D3D12_HEAP_DESC &heap_desc, REFIID riid, void **ppResource
 );
 
 HRESULT
@@ -1526,9 +1577,7 @@ HRESULT ValidateResourceStates(
     D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_RESOURCE_DESC *pDesc
 );
 
-HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps);
-
-HRESULT ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags, bool AdapterIsNUMA);
+HRESULT ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags);
 
 D3D12_BOX GetResourceExtent(const D3D12_RESOURCE_DESC &Desc, UINT MipSlice);
 

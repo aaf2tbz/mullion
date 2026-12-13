@@ -605,14 +605,11 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     };
     GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
-    // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
-    // the shader cache's key has, for another window): more, and Metal's compiler spills them. Function-level
-    // here, as in the aaf2 lineage: at module level after domain inlining it faults on atomic64 lock loops
+    // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills
+    // them. Function-level here: at module level after domain inlining it faults on atomic64 lock loops
     // (host d3d12_atomic64_parts, cold cache).
-    if (!skip || !strstr(skip, "hoist-loads")) {
-      auto window = getenv("MULLION_AIRCONV_HOIST_LOADS");
-      GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(window ? atoi(window) : 32));
-    }
+    if (!skip || !strstr(skip, "hoist-loads"))
+      GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(32));
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }
@@ -633,10 +630,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // in stream-output counting passes its dead calls are eliminated before inlining,
   // avoiding dead nested tess_zip loops that crash Apple's AGX backend.
   if (auto *F = M.getFunction("mullion.get_domain_primitive_location"); F && !F->isDeclaration()) {
-    if (F->use_empty()) {
-      FAM.invalidate(*F, PreservedAnalyses::none());
-      F->eraseFromParent();
-    } else {
+    if (!F->use_empty()) {
       F->addFnAttr(Attribute::AlwaysInline);
       MAM.invalidate(M, PreservedAnalyses::none());
       ModulePassManager InlinePM;
@@ -650,22 +644,13 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       PostInlineFPM.addPass(ADCEPass());
       InlinePM.addPass(createModuleToFunctionPassAdaptor(std::move(PostInlineFPM), true));
       InlinePM.run(M, MAM);
-      if (F->use_empty()) {
-        FAM.invalidate(*F, PreservedAnalyses::none());
-        F->eraseFromParent();
-      }
+    }
+    if (F->use_empty()) {
+      FAM.invalidate(*F, PreservedAnalyses::none());
+      F->eraseFromParent();
     }
   }
 
-  auto temp = getenv("DXMT_TEMP_O2");
-  if (temp) {
-    MAM.invalidate(M, PreservedAnalyses::none());
-    ModulePassManager PostMPM;
-    PostMPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
-        temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
-    )));
-    PostMPM.run(M, MAM);
-  }
   // the gate (MULLION_AIRCONV_OPT_*) is this function's: the context does not keep a pointer to it
   if (Gate)
     M.getContext().setOptPassGate(getGlobalPassGate());

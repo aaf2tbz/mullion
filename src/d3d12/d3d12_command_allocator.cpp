@@ -186,9 +186,10 @@ MTLD3D12CommandAllocatorImpl::~MTLD3D12CommandAllocatorImpl() {
 // ends the passes of a list, which hold what they draw with
 static void
 DiscardPasses(MTLD3D12Device *device, EncoderData *Root) {
+  const bool named = device->NamesPasses();
   for (auto pass = std::exchange(Root->next, nullptr); pass;) {
     auto next = pass->next;
-    if (diag::profile)
+    if (named)
       device->PassName(pass);
     switch (pass->type) {
     case EncoderType::Null:
@@ -237,6 +238,7 @@ struct MTLD3D12CommandAllocatorImpl::Retired {
   std::unique_ptr<GPURecording> records;
   std::vector<PooledICB> icbs;
   std::vector<Rc<Buffer>> sparse_clear_texels;
+  BufferAliases buffer_aliases;
   std::vector<VisibilityWindow> visibility;
   std::vector<WMT::Reference<WMT::Buffer>> depth_bounds_samples;
   std::vector<std::shared_ptr<AccelerationStructure>> acceleration_structures;
@@ -276,6 +278,7 @@ MTLD3D12CommandAllocatorImpl::Retire() {
     retired->icbs.push_back(std::move(used));
   icb_.clear();
   retired->sparse_clear_texels = std::exchange(sparse_clear_texels_, {});
+  retired->buffer_aliases = std::exchange(buffer_aliases_, {});
   retired->visibility = std::exchange(visibility_, {});
   retired->depth_bounds_samples = std::exchange(depth_bounds_samples_, {});
   retired->acceleration_structures = std::exchange(acceleration_structures_, {});
@@ -427,6 +430,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
     icb_pool_.emplace(used.key, std::move(used));
   icb_.clear();
   sparse_clear_texels_.clear();
+  buffer_aliases_.clear();
   // the lists that counted in the windows have completed (Reset): Metal has stored their counts
   std::erase_if(visibility_, [](auto &window) { return !window; });
   visibility_kept_ = std::exchange(visibility_, {});
@@ -451,22 +455,9 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
 HRESULT
 STDMETHODCALLTYPE
 MTLD3D12CommandAllocatorImpl::QueryInterface(REFIID riid, void **ppvObject) {
-  if (ppvObject == nullptr)
-    return FAIL(E_POINTER);
-
-  *ppvObject = nullptr;
-
-  if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-      riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12CommandAllocator)) {
-    *ppvObject = ref(this);
-    return S_OK;
-  }
-
-  if (logQueryInterfaceError(__uuidof(ID3D12CommandQueue), riid)) {
-    WARN("D3D12CommandAllocator: Unknown interface query ", str::format(riid));
-  }
-
-  return MTLD3D12DeviceChild::QueryInterface(riid, ppvObject);
+  return QueryObject<MTLD3D12DeviceChild, ID3D12CommandAllocator, ID3D12Pageable>(
+      this, "D3D12CommandAllocator", riid, ppvObject
+  );
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -835,10 +826,10 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startBlitPass() {
 template <>
 void
 SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeBuffer(
-    uint32_t index, WMT::Buffer buffer, uint64_t offset
+    uint32_t index, WMT::Buffer buffer, uint64_t offset, WMTComputeCommandType type
 ) {
   auto &cmd = ctx.EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-  cmd.type = WMTComputeCommandSetBuffer;
+  cmd.type = type;
   cmd.buffer = buffer;
   cmd.offset = offset;
   cmd.index = index;
@@ -929,7 +920,7 @@ MTLD3D12CommandAllocatorImpl::CopyD24(
   ctx.startComputePass();
   ctx.setComputePSO(pso, {pso.threadExecutionWidth(), 1, 1});
   ctx.setComputeBuffer(0, src, src_offset);
-  ctx.setComputeBuffer(1, dst, dst_offset);
+  ctx.setComputeBuffer(1, dst, dst_offset, to_float ? WMTComputeCommandSetScratch : WMTComputeCommandSetBuffer);
   const UINT pitches[] = {src_pitch, dst_pitch};
   memcpy(ctx.setComputeBytes(2, sizeof(pitches)), pitches, sizeof(pitches));
   ctx.dispatch(size);

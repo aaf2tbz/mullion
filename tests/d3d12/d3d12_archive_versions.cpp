@@ -46,7 +46,7 @@ main(int argc, char **argv) {
   SetEnvironmentVariableA("MULLION_D3D12_DEFER_PIPELINES", "0");
   auto winemetal = LoadLibraryA("winemetal.dll");
   auto time_calls = (decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls");
-  auto totals = (decltype(&WMTDiagCallTotals))GetProcAddress(winemetal, "WMTDiagCallTotals");
+  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
   CHECK(time_calls && totals ? S_OK : E_FAIL);
   time_calls();
 
@@ -70,12 +70,12 @@ main(int argc, char **argv) {
     static WMTDiagCall calls[WMTUnixCallCount];
     Calls named;
     auto add = [&](std::map<std::string, uint64_t> &to) {
-      totals(calls);
+      totals(calls, WMTUnixCallCount);
       for (auto &[count, ticks, name] : calls)
         if (name)
           to[name] += count;
     };
-    totals(calls);
+    totals(calls, WMTUnixCallCount);
     if (!expect(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))), "device created"))
       return named;
     desc.pRootSignature = (rs = root_signature(device.Get(), {})).Get();

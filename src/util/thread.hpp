@@ -20,7 +20,6 @@
 
 #include "util_error.hpp"
 
-
 #include "./rc/util_rc.hpp"
 #include "./rc/util_rc_ptr.hpp"
 
@@ -44,19 +43,23 @@ enum class ThreadPriority : int32_t {
  * use a thin wrapper around Windows thread functions so that the rest of code
  * just has to use mullion::thread class instead of std::thread.
  */
-class ThreadFn : public RcObject {
+class ThreadFn final : public RcObject<ThreadFn> {
   using Proc = std::function<void()>;
 
 public:
-  ThreadFn(Proc &&proc) : m_proc(std::move(proc)) {
-    // Reference for the thread function
+  ThreadFn(Proc &&proc) : m_proc(std::move(proc)) {}
+
+  void start() {
+    // the owner already holds its reference when the new thread can first return
     this->incRef();
 
     m_handle = ::CreateThread(nullptr, 0x100000, ThreadFn::threadProc, this,
                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 
-    if (m_handle == nullptr)
+    if (m_handle == nullptr) {
+      this->decRef();
       throw MTLD3DError("Failed to create thread");
+    }
   }
 
   ~ThreadFn() {
@@ -93,7 +96,7 @@ public:
 
 private:
   Proc m_proc;
-  HANDLE m_handle;
+  HANDLE m_handle = nullptr;
 
   static DWORD WINAPI threadProc(void *arg) {
     auto thread = reinterpret_cast<ThreadFn *>(arg);
@@ -115,7 +118,9 @@ public:
   thread() {}
 
   explicit thread(std::function<void()> &&func)
-      : m_thread(new ThreadFn(std::move(func))) {}
+      : m_thread(new ThreadFn(std::move(func))) {
+    m_thread->start();
+  }
 
   thread(thread &&other) : m_thread(std::move(other.m_thread)) {}
 
@@ -124,9 +129,15 @@ public:
     return *this;
   }
 
-  void detach() { m_thread->detach(); }
+  void detach() {
+    m_thread->detach();
+    m_thread = nullptr;
+  }
 
-  void join() { m_thread->join(); }
+  void join() {
+    m_thread->join();
+    m_thread = nullptr;
+  }
 
   bool joinable() const { return m_thread != nullptr && m_thread->joinable(); }
 
@@ -203,42 +214,8 @@ public:
 
   bool try_lock() { return TryAcquireSRWLockExclusive(&m_lock); }
 
-  bool try_lock_shared() { return TryAcquireSRWLockShared(&m_lock); }
-
-  native_handle_type native_handle() { return &m_lock; }
-
 private:
   SRWLOCK m_lock = SRWLOCK_INIT;
-};
-
-/**
- * \brief Recursive mutex implementation
- *
- * Drop-in replacement for \c std::recursive_mutex that
- * uses Win32 critical sections.
- */
-class recursive_mutex {
-
-public:
-  using native_handle_type = PCRITICAL_SECTION;
-
-  recursive_mutex() { InitializeCriticalSection(&m_lock); }
-
-  ~recursive_mutex() { DeleteCriticalSection(&m_lock); }
-
-  recursive_mutex(const recursive_mutex &) = delete;
-  recursive_mutex &operator=(const recursive_mutex &) = delete;
-
-  void lock() { EnterCriticalSection(&m_lock); }
-
-  void unlock() { LeaveCriticalSection(&m_lock); }
-
-  bool try_lock() { return TryEnterCriticalSection(&m_lock); }
-
-  native_handle_type native_handle() { return &m_lock; }
-
-private:
-  CRITICAL_SECTION m_lock;
 };
 
 /**
@@ -271,26 +248,6 @@ public:
   void wait(std::unique_lock<mullion::mutex> &lock, Predicate pred) {
     while (!pred())
       wait(lock);
-  }
-
-  template <typename Clock, typename Duration>
-  std::cv_status
-  wait_until(std::unique_lock<mullion::mutex> &lock,
-             const std::chrono::time_point<Clock, Duration> &time) {
-    auto now = Clock::now();
-
-    return (now < time) ? wait_for(lock, now - time) : std::cv_status::timeout;
-  }
-
-  template <typename Clock, typename Duration, typename Predicate>
-  bool wait_until(std::unique_lock<mullion::mutex> &lock,
-                  const std::chrono::time_point<Clock, Duration> &time,
-                  Predicate pred) {
-    if (pred())
-      return true;
-
-    auto now = Clock::now();
-    return now < time && wait_for(lock, now - time, pred);
   }
 
   template <typename Rep, typename Period>

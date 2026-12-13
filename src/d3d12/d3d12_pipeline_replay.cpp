@@ -9,10 +9,11 @@
 #include "util_env.hpp"
 #include <atomic>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 
-// MULLION_PIPELINE_REPLAY (on unless 0): every pipeline a program creates is written to its shader cache with everything it is
-// made of (its description, shaders and root signature), and the first device of a later run makes them all again on
+// every pipeline a program creates is written to its shader cache with everything it is
+// made of (its description, shaders and root signature), and the first device of a later run fills archive gaps on
 // background threads as it starts, which leaves their converted functions in the cache and their Metal pipelines in
 // the pipeline archive: a pipeline the program creates during play is then made from those, not compiled. The
 // records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal.
@@ -21,6 +22,14 @@
 // took 17 s beside 3 threads of replay) and for the archive's thread to keep up, and none is made once macOS is short
 // of memory. what is left is made by a later launch
 namespace mullion::replay {
+
+struct Recorder {
+  WMT::CacheWriter writer;
+  mullion::mutex mutex;
+  std::unordered_set<Sha1Digest> keys;
+  uint32_t part = 0;
+  std::vector<Sha1Digest> current;
+};
 
 namespace {
 
@@ -105,65 +114,6 @@ struct Reader {
     return data;
   }
 };
-
-struct Recorder {
-  mullion::mutex mutex;
-  bool loaded = false;
-  std::unordered_set<Sha1Digest> keys;
-  // the list part new keys go to, and what it holds
-  uint32_t part = 0;
-  std::vector<Sha1Digest> current;
-};
-
-Recorder &
-TheRecorder() {
-  static Recorder recorder;
-  return recorder;
-}
-
-ShaderCache &
-Cache(MTLD3D12Device *device) {
-  return ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
-}
-
-std::vector<Sha1Digest>
-ReadPart(WMT::CacheReader reader, uint32_t part, bool &found) {
-  std::vector<Sha1Digest> keys;
-  found = false;
-  auto stored = reader.get(PartKey(part));
-  if (!stored)
-    return keys;
-  std::string bytes(stored.getBytes(nullptr, 0), '\0');
-  stored.getBytes(bytes.data(), bytes.size());
-  found = true;
-  keys.resize(bytes.size() / sizeof(Sha1Digest));
-  memcpy(keys.data(), bytes.data(), keys.size() * sizeof(Sha1Digest));
-  return keys;
-}
-
-// the keys every list part holds, and where the next goes
-void
-Load(MTLD3D12Device *device, Recorder &recorder) {
-  if (recorder.loaded)
-    return;
-  recorder.loaded = true;
-  auto reader = Cache(device).getReader();
-  if (!reader)
-    return;
-  for (uint32_t part = 0;; part++) {
-    bool found;
-    auto keys = ReadPart(reader, part, found);
-    if (!found)
-      break;
-    recorder.keys.insert(keys.begin(), keys.end());
-    recorder.part = part;
-    recorder.current = std::move(keys);
-  }
-  if (recorder.current.size() >= kPart) {
-    recorder.part++;
-    recorder.current.clear();
-  }
-}
 
 std::string
 Serialize(const PipelineStateStream &stream, MTLD3D12RootSignature *signature) {
@@ -277,17 +227,14 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
       return false;
     // its Metal pipeline is compiled here, and goes to the archive
     auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
-    if (!device->InArchive(pipeline->archive_key))
-      pipeline->WaitPipeline();
-    return true;
+    return device->InArchive(pipeline->archive_key) || pipeline->WaitForPrebuiltPipelines();
   }
   if (!r.ok || r.at != r.end)
     return false;
   Com<ID3D12PipelineState> made;
   if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
     return false;
-  static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
-  return true;
+  return static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
 }
 
 // waits until a pipeline may be made: false once macOS is short of memory
@@ -303,25 +250,14 @@ Turn(MTLD3D12Device *device) {
 
 } // namespace
 
-bool
-Enabled() {
-  static const bool on = [] {
-    return env::getEnvVar("MULLION_PIPELINE_REPLAY") != "0";
-  }();
-  return on;
-}
-
 void
 Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature, const Sha1Digest &key) {
-  if (!Enabled() || replaying)
+  if (replaying || !device->recorder)
     return;
-  auto writer = Cache(device).getWriter();
-  if (!writer)
-    return;
-  auto &recorder = TheRecorder();
+  auto &recorder = *device->recorder;
+  auto writer = recorder.writer;
   {
     std::lock_guard lock(recorder.mutex);
-    Load(device, recorder);
     if (!recorder.keys.insert(key).second)
       return;
   }
@@ -341,6 +277,11 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
 }
 
 namespace {
+ShaderCache &
+Cache(MTLD3D12Device *device) {
+  return ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
+}
+
 // the program's sampler emulations, read once from its cache
 struct {
   mullion::mutex mutex;
@@ -383,47 +324,69 @@ KeepSamplerEmulations(MTLD3D12Device *device, unsigned emulations) {
 
 void
 Prebuild(MTLD3D12Device *device) {
-  static std::atomic<bool> started{false};
-  if (!Enabled() || started.exchange(true))
-    return;
-  auto reader = Cache(device).getReader();
+  auto &cache = ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
+  auto reader = cache.getReader();
   if (!reader)
     return;
-  auto keys = std::make_shared<std::vector<Sha1Digest>>();
-  for (uint32_t part = 0;; part++) {
-    bool found;
-    auto some = ReadPart(reader, part, found);
-    if (!found)
-      break;
-    keys->insert(keys->end(), some.begin(), some.end());
+  // device creation holds the singleton lock. devices sharing the same store append to one list
+  // for its lifetime, loaded before the first device is published
+  static std::unordered_map<ShaderCache *, Recorder> recorders;
+  auto [entry, first] = recorders.try_emplace(&cache);
+  auto &recorder = entry->second;
+  if (!first) {
+    if (recorder.writer)
+      device->recorder = &recorder;
+    return;
   }
+  auto keys = std::make_shared<std::vector<Sha1Digest>>();
+  Sha1Digest part[kPart];
+  size_t count = kPart;
+  while (auto stored = reader.get(PartKey(recorder.part))) {
+    auto size = stored.getBytes(part, sizeof(part));
+    if (!size || size > sizeof(part) || size % sizeof(Sha1Digest)) {
+      WARN("pipeline replay: invalid list part ", recorder.part, " of ", size, " bytes, leaving the store alone");
+      return;
+    }
+    count = size / sizeof(Sha1Digest);
+    keys->insert(keys->end(), part, part + count);
+    recorder.part++;
+  }
+  if (count < kPart) {
+    recorder.part--;
+    recorder.current.assign(part, part + count);
+  }
+  recorder.writer = cache.getWriter();
+  if (recorder.writer)
+    device->recorder = &recorder;
   if (keys->empty())
     return;
-  // MULLION_PIPELINE_REPLAY=N: N threads (a quarter of the CPUs by default), at background QoS
-  auto threads = atoi(env::getEnvVar("MULLION_PIPELINE_REPLAY").c_str());
-  if (threads <= 1)
-    threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
+  recorder.keys.reserve(keys->size());
+  recorder.keys.insert(keys->begin(), keys->end());
+  // a quarter of the CPUs, at background QoS
+  int threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
   auto next = std::make_shared<std::atomic<size_t>>(0);
   auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
   auto kept = std::make_shared<std::atomic<size_t>>(0);
   auto running = std::make_shared<std::atomic<int>>(threads);
-  WARN("MULLION_PIPELINE_REPLAY: making ", keys->size(), " recorded pipelines on ", threads, " threads");
+  WARN("pipeline replay: checking ", keys->size(), " recorded pipelines on ", threads, " threads");
   Com<MTLD3D12Device> held = device;
   for (int i = 0; i < threads; i++) {
-    mullion::thread([=] {
+    mullion::thread([=]() mutable {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
       WMTSetThreadQoS(0);
       replaying = true;
       DeferredPipeline::EnterBackground();
       auto start = std::chrono::steady_clock::now();
       for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
-        if (held->InArchive((*keys)[at])) {
+        auto &key = (*keys)[at];
+        // a mark saves replay work only. the first draw still asks Metal and compiles on a miss
+        if (held->InArchive(key) || held->InArchive(SamplerVariantKey(key, held->UnusedSamplerEmulations()))) {
           kept->fetch_add(1);
           continue;
         }
         if (!Turn(held.ptr()))
           break;
-        auto stored = Cache(held.ptr()).getReader().get(RecordKey((*keys)[at]));
+        auto stored = reader.get(RecordKey(key));
         bool ok = false;
         if (stored) {
           std::string bytes(stored.getBytes(nullptr, 0), '\0');
@@ -439,10 +402,12 @@ Prebuild(MTLD3D12Device *device) {
         (ok ? made : failed)->fetch_add(1);
       }
       if (running->fetch_sub(1) == 1)
-        WARN("MULLION_PIPELINE_REPLAY: made ", made->load(), " pipelines, ", failed->load(), " failed, ",
-             kept->load(), " archived already, of ", keys->size(), ", in ",
-             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
-             " ms");
+        WARN(
+            "pipeline replay: made ", made->load(), " pipelines, ", failed->load(), " failed, ", kept->load(),
+            " archived already, of ", keys->size(), ", in ",
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
+            " ms"
+        );
     }).detach();
   }
 }

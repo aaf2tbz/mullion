@@ -118,9 +118,7 @@ public:
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       if (DeferredPipeline::Enabled() && !groups_work_together) {
-        // Metal's compile of it on a compile thread (DeferredPipeline), as a graphics pipeline's, through the program's
-        // pipeline archive (Archived); a failure there leaves `pso` null, and the dispatches of it are dropped. it holds
-        // the pipeline by pointer: the pipeline's destructor drops or finishes it (Cancel)
+        // the pipeline's destructor cancels or finishes the job before releasing its target.
         deferred = std::make_shared<DeferredPipeline>([self = this, info, cs_func]() {
           WMT::Reference<WMT::Error> error;
           auto device = self->device_;
@@ -156,25 +154,11 @@ public:
     return S_OK;
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12PipelineState)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12PipelineState), riid)) {
-      WARN("D3D12ComputePipelineState: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12PipelineObject::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12PipelineObject, ID3D12PipelineState, ID3D12Pageable>(
+        this, "D3D12ComputePipelineState", riid, ppvObject
+    );
   }
 
   virtual HRESULT STDMETHODCALLTYPE

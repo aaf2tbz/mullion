@@ -316,6 +316,11 @@ main(int argc, char **argv) {
               auto at = line.find(target);
               if (at == line.npos)
                 continue;
+              // a conversion to an integer clamps its operand to constants with the precise forms (AIRBuilder's convert):
+              // the pixel shader's position is converted, and its clamps are no min or max of the shader's
+              auto last = line.rfind(", ");
+              if (op < 2 && !is_fast && last != line.npos && line.find('%', last) == line.npos)
+                continue;
               auto suffix = line.substr(at + target.size(), line.find('(', at) - at - target.size());
               UINT lanes = suffix == "f32" ? 1 : 0;
               for (UINT width = 2; width <= input[0].size(); width++)
