@@ -66,6 +66,11 @@ public:
 private:
   void
   WaitSlow() {
+    struct Counted {
+      const bool application = !InBackground();
+      Counted() { if (application) Waiting()++; }
+      ~Counted() { if (application) Waiting()--; }
+    } counted;
     std::unique_lock lock(mutex_);
     if (state_ == State::Queued) {
       state_ = State::Running;
@@ -107,6 +112,26 @@ public:
     return Mode() != "0";
   }
 
+  // a thread of its own whose compiles nothing waits for (MULLION_PIPELINE_REPLAY): what it queues is background, and
+  // what it waits for is not counted as the application's
+  static void
+  EnterBackground() {
+    InBackground() = true;
+  }
+
+  // the application has pipelines queued, compiling or waited for. Metal compiles them all in one service, so a compile
+  // nothing waits for that begins now takes its turn from them (240 pipelines beside MULLION_PIPELINE_REPLAY's 3
+  // threads, begun at five moments of it: 4.5 s alone, 6.0 s when those do not yield, 4.7 s when they do; leaving two
+  // seconds after the last one too gained nothing)
+  static bool
+  ApplicationCompiles() {
+    if (Waiting().load(std::memory_order_relaxed))
+      return true;
+    auto &pool = Pool::Get();
+    std::lock_guard lock(pool.mutex);
+    return !pool.queue.empty() || pool.application_running;
+  }
+
   // MULLION_ASYNC_PSO=1: draws skip pipelines that are still compiling instead of waiting (TryWait)
   static bool
   AsyncEnabled() {
@@ -145,6 +170,13 @@ private:
     return mode;
   }
 
+  // the application's threads that wait for a pipeline, or make it themselves
+  static std::atomic<uint32_t> &
+  Waiting() {
+    static std::atomic<uint32_t> waiting{0};
+    return waiting;
+  }
+
   static bool &
   InBackground() {
     static thread_local bool background = false;
@@ -171,6 +203,8 @@ private:
     std::vector<mullion::thread> threads;
     // background compiles under way, and how many may be
     uint32_t background_running = 0, background_threads = 1;
+    // the application's compiles under way on these threads
+    uint32_t application_running = 0;
 
     bool
     Ready() const {
@@ -202,9 +236,14 @@ private:
                 from.pop_front();
                 if (background)
                   pool->background_running++;
+                else
+                  pool->application_running++;
               }
               if (!background) {
                 next->Run();
+                next = nullptr;
+                std::lock_guard lock(pool->mutex);
+                pool->application_running--;
                 continue;
               }
               SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);

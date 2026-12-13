@@ -1,6 +1,7 @@
 #include "mullion_shader_cache.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
+#include <algorithm>
 
 namespace mullion {
 
@@ -63,7 +64,8 @@ ReflectionKey(const Sha1Digest &shader) {
   return h.final();
 }
 
-constexpr char kArchivedMagic[] = "ARCHIVED";
+// "ARCHIVED" was a mark of one byte that named no file
+constexpr char kArchivedMagic[] = "ARCHIVE2";
 
 Sha1Digest
 ArchivedKey(const Sha1Digest &pipeline) {
@@ -74,33 +76,39 @@ ArchivedKey(const Sha1Digest &pipeline) {
 }
 } // namespace
 
-bool
-ShaderCache::isArchived(const Sha1Digest &pipeline) {
+std::vector<uint64_t>
+ShaderCache::archivedIn(const Sha1Digest &pipeline) {
   if (!scache_reader_)
-    return false;
+    return {};
   {
     std::shared_lock lock(archived_mutex_);
-    if (archived_.contains(pipeline))
-      return true;
+    if (auto found = archived_.find(pipeline); found != archived_.end())
+      return found->second;
   }
-  if (!getReader().get(ArchivedKey(pipeline)))
-    return false;
+  auto stored = getReader().get(ArchivedKey(pipeline));
+  if (!stored)
+    return {};
+  std::vector<uint64_t> files(stored.getBytes(nullptr, 0) / sizeof(uint64_t));
+  stored.getBytes(files.data(), files.size() * sizeof(uint64_t));
   std::unique_lock lock(archived_mutex_);
-  archived_.insert(pipeline);
-  return true;
+  return archived_.try_emplace(pipeline, std::move(files)).first->second;
 }
 
 void
-ShaderCache::setArchived(const Sha1Digest &pipeline) {
+ShaderCache::setArchived(const Sha1Digest &pipeline, uint64_t file) {
   if (!scache_writer_)
     return;
+  auto files = archivedIn(pipeline);
+  if (std::ranges::find(files, file) != files.end())
+    return;
+  files.push_back(file);
+  if (files.size() > kMaxArchivedIn)
+    files.erase(files.begin());
   {
     std::unique_lock lock(archived_mutex_);
-    if (!archived_.insert(pipeline).second)
-      return;
+    archived_[pipeline] = files;
   }
-  char held = 1;
-  getWriter().set(ArchivedKey(pipeline), WMT::MakeDispatchData(&held, sizeof(held)));
+  getWriter().set(ArchivedKey(pipeline), WMT::MakeDispatchData(files.data(), files.size() * sizeof(uint64_t)));
 }
 
 bool
