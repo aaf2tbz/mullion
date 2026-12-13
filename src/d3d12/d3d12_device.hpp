@@ -853,7 +853,11 @@ public:
   // it (MTLD3D12PipelineState::left_out)
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
                                                  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
+  // it starts with what the program's samplers needed in the runs before (replay::SamplerEmulations): a game makes
+  // most pipelines after its samplers, and those the replay makes before them have to be the same ones. a pipeline
+  // made before the sampler that needs more is also made twice (MTLD3D12PipelineState::Fuller)
   std::atomic<unsigned> sampler_emulations{0};
+  void NeedSamplerEmulations(unsigned emulations);
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {
     mullion::shared_mutex mutex;

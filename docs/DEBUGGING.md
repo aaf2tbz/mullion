@@ -227,7 +227,8 @@ it:
   and makes them all again on background threads when a later run creates its device, so a pipeline created during
   play is made from the cache and the archive ([`d3d12_pipeline_replay.cpp`](../src/d3d12/d3d12_pipeline_replay.cpp)).
   It leaves out the pipelines the archive has, waits while the game compiles or the archive has much to write, and
-  stops when macOS is short of memory.
+  stops when macOS is short of memory. The cache also keeps what the game's samplers need of its
+  shaders, so the pipelines made before the game has a sampler are the ones it asks for after.
 - `MULLION_SPECIALIZE` (or `=N`, the draws) gives a D3D12 pipeline drawn 256 (N) times in a row with the same root
   constants for its pixel shader a pipeline that reads them as constants, which the optimizer folds. It is made on a
   compile thread only when no pipeline a draw waits for is queued, `MULLION_BACKGROUND_COMPILE_THREADS` (1) at a time;
