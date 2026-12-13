@@ -837,9 +837,16 @@ public:
       auto start = std::chrono::steady_clock::now();
       if (adding) {
         // a name no other launch or process gives: the time, in 100 ns
+#ifdef _WIN32
         FILETIME now;
         GetSystemTimeAsFileTime(&now);
         uint64_t file = uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime;
+#else
+        using FileTime = std::chrono::duration<uint64_t, std::ratio<1, 10000000>>;
+        // counted from 1601, as Windows counts it
+        uint64_t file = std::chrono::duration_cast<FileTime>(std::chrono::system_clock::now().time_since_epoch()).count() +
+                        116444736000000000ull;
+#endif
         auto path = ShardPath(file);
         WMT::Reference<WMT::Error> error;
         if (!adding.serialize(path.c_str(), error)) {
