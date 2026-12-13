@@ -23,11 +23,6 @@ public:
   task_scheduler();
   ~task_scheduler();
 
-  uint64_t
-  get_running_threads() {
-    return running.load(std::memory_order_relaxed);
-  }
-
 private:
   void worker_func();
 
@@ -42,24 +37,17 @@ private:
   std::vector<mullion::thread> workers_;
 
   std::atomic_bool destroyed = false;
-  std::atomic_uint64_t running = 0;
-  uint64_t threads;
-  uint64_t max_threads;
 };
 
+// one worker per core but one, made with the scheduler: the D3D12 compile pool's shape (d3d12_deferred_pipeline.hpp).
+// the core left over goes to the threads that create and draw
 template <typename Task> task_scheduler<Task>::task_scheduler() {
-  max_threads = mullion::thread::hardware_concurrency() * 2;
-  /* MULLION_COMPILER_THREADS=N caps the shader/pipeline compiler workers (default 2x cores). */
-  {
-    auto v = env::getEnvVar("MULLION_COMPILER_THREADS");
-    uint64_t n = 0;
-    for (char c : v) { if ((unsigned)(c - '0') > 9) break; n = n * 10 + (uint64_t)(c - '0'); }
-    if (n > 0) max_threads = n;
-  }
-  workers_.reserve(max_threads);
-  threads = max_threads == 1 ? 1 : 2;
-
-  for (unsigned i = 0; i < threads; i++) {
+  auto count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1);
+  // MULLION_COMPILER_THREADS=N: N workers instead
+  if (auto given = std::strtoul(env::getEnvVar("MULLION_COMPILER_THREADS").c_str(), nullptr, 10))
+    count = std::min<unsigned long>(given, 256);
+  workers_.reserve(count);
+  for (uint32_t i = 0; i < count; i++) {
     workers_.emplace_back([this]() { worker_func(); });
   }
 }
@@ -68,8 +56,6 @@ template <typename Task> task_scheduler<Task>::~task_scheduler() {
   {
     std::lock_guard<mullion::mutex> lock(worker_mutex_);
     destroyed.store(true);
-    // a running task can submit a dependency while the workers are being joined
-    max_threads = threads;
   }
   worker_cond_.notify_all();
 
@@ -86,13 +72,12 @@ void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
-  {
-    auto p = env::getEnvVar("MULLION_COMPILER_PRIORITY");
-    int prio = THREAD_PRIORITY_TIME_CRITICAL;
-    if (p == "low") prio = THREAD_PRIORITY_BELOW_NORMAL;
-    else if (p == "normal") prio = THREAD_PRIORITY_NORMAL;
-    SetThreadPriority(GetCurrentThread(), prio);
-  }
+  // below normal, so the threads that create and draw keep theirs (d3d12_deferred_pipeline.hpp).
+  // MULLION_COMPILER_PRIORITY=normal or high raises it
+  auto priority = env::getEnvVar("MULLION_COMPILER_PRIORITY");
+  SetThreadPriority(GetCurrentThread(), priority == "high"     ? THREAD_PRIORITY_TIME_CRITICAL
+                                        : priority == "normal" ? THREAD_PRIORITY_NORMAL
+                                                               : THREAD_PRIORITY_BELOW_NORMAL);
   // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
   qos::Compile();
   while (!destroyed.load()) {
@@ -116,7 +101,6 @@ task_scheduler<Task>::worker_func() {
         break;
       }
     }
-    running.fetch_add(1, std::memory_order_relaxed);
     while (true) {
       Task continuation = task_trait.run_task(task);
       if (continuation == task) {
@@ -147,7 +131,6 @@ task_scheduler<Task>::worker_func() {
       }
       break;
     }
-    running.fetch_sub(1, std::memory_order_relaxed);
   }
 };
 
@@ -156,12 +139,6 @@ void
 task_scheduler<Task>::submit(Task task) {
   std::unique_lock<mullion::mutex> lock(worker_mutex_);
   task_queue_.push(task);
-
-  if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
-    workers_.emplace_back([this]() { worker_func(); });
-    threads++;
-  }
-
   worker_cond_.notify_one();
 }
 

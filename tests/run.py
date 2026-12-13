@@ -2,12 +2,11 @@
 """runs the build's tests in a Wine, once as each GPU family, and prints what each made of them.
 
 the tests are the build's own (meson's intro-tests.json: what tests/*/meson.build declares), run in a Wine the
-build's libraries are installed into. a family other than the GPU's own lowers what the Metal bridge answers
-(MULLION_GPU_FAMILY: src/winemetal/unix), so the paths an older GPU takes run here; a family ending in -metal3 also
-keeps Direct3D 12 off Metal 4 (MULLION_D3D12_METAL4=0), as on macOS 15. a test passes when it says so on
+build's libraries are installed into. the bridge answers as the GPU it runs on, so the families are the GPU's own
+('native') and 'native-metal3', which keeps Direct3D 12 off Metal 4 (MULLION_D3D12_METAL4=0), as on macOS 15. a test passes when it says so on
 every repeat: one that fails, ends without a result, outlives its time or answers differently on one repeat has failed.
-the run fails on a failure or skip that tests/known.txt does not have, by what the test said, and on a test it lists
-that passes. a pass or skip is kept under the hash of what the test depends on (CACHE), and a test whose hash has one
+the run fails on a missing result, a failure or skip that tests/known.txt does not have, or a listed test that
+passes. a pass or skip is kept under the hash of what the test depends on (CACHE), and a test whose hash has one
 is not run again (--fresh runs it all the same).
 """
 import argparse
@@ -143,9 +142,9 @@ def clone(wine, to):
     Wine run Windows programs only with the 4KB-page entitlement, which a Wine one builds and signs ad hoc cannot have,
     and honours that entitlement only in the app bundle whose provisioning profile grants it: the copy is of the whole
     outermost bundle the Wine is in (or of the Wine alone outside one), its binaries kept as they are, with their
-    signatures and entitlements, so a Wine of another product runs the tests without the runner changing it. the copy
-    is made with cp -Rp, not ditto: ditto gives a directory its mode before filling it, so it cannot copy a bundle
-    installed read-only (MetalSharp's MetalSharp-Wine.app), and the copy is then made writable for the install"""
+    signatures and entitlements, so a Wine of another product runs the tests without the runner changing it. cp sets
+    directory modes after filling them, even for read-only bundles. -c shares unchanged files on APFS and copies
+    them on filesystems without cloning. only the copy needs to be writable for the install"""
     source = wine.resolve()
     bundle = next((parent for parent in reversed(source.parents) if parent.suffix == ".app"), None)
     root = bundle or source
@@ -158,7 +157,7 @@ def clone(wine, to):
             shutil.rmtree(to)
         to.mkdir(parents=True)
         # the root's contents: outside a bundle the copy is the directory just made, which cp would put it in
-        subprocess.run(["cp", "-Rp", f"{root}/.", str(copy)], check=True)
+        subprocess.run(["/bin/cp", "-cRp", f"{root}/.", str(copy)], check=True)
         subprocess.run(["chmod", "-R", "u+w", str(copy)], check=True)
         stamp.write_text(key)
     return copy / source.relative_to(bundle) if bundle else copy
@@ -185,6 +184,23 @@ def waiting(markers):
         except (ProcessLookupError, ValueError):
             marker.unlink(missing_ok=True)
     return False
+
+
+def first(asking):
+    """whether no live waiter asked before this run did: the lock goes in the order asked, as lock.sh takes it"""
+    # made again if taken away, at the back; opening it keeps an existing one's time
+    asking.open("a").close()
+    mine = asking.stat().st_mtime_ns, int(asking.name)
+    for marker in asking.parent.glob("*"):
+        try:
+            if (marker.stat().st_mtime_ns, int(marker.name)) < mine:
+                os.kill(int(marker.name), 0)
+                return False
+        except PermissionError:
+            return False
+        except (ProcessLookupError, ValueError, FileNotFoundError):
+            pass
+    return True
 
 
 # the tests of this run that hold the machine's lock (--jobs), and whether and since when this run has it: kept from
@@ -256,7 +272,7 @@ def alone():
                 # the guard is never removed: publication and takeover must lock the same inode, including shell users
                 with open(lock + ".guard", "a") as guard:
                     fcntl.flock(guard, fcntl.LOCK_EX)
-                    if urgent or not waiting(lock + ".urgent"):
+                    if urgent or (not waiting(lock + ".urgent") and first(asking)):
                         try:
                             os.mkdir(lock)
                             Path(lock, "pid").write_text(str(os.getpid()))
@@ -267,10 +283,10 @@ def alone():
                                 os.kill(int(Path(lock, "pid").read_text()), 0)
                             except (ProcessLookupError, FileNotFoundError, ValueError):
                                 shutil.rmtree(lock, ignore_errors=True)
-                if ENDING.is_set():
+                # a look every 5 s, and at once when the run is told to end
+                if ENDING.wait(5):
                     asking.unlink(missing_ok=True)
                     sys.exit("ended")
-                time.sleep(5)
             HOLDERS.kept, HOLDERS.since = True, time.monotonic()
             # a lock kept past the last test goes with the run, however it ends but killed
             if not hasattr(alone, "leaving"):
@@ -430,23 +446,31 @@ def finish(command, env, seconds, log, cwd=None):
 
 def compiler(builds):
     """the C compiler the build's own programs for Windows are made with"""
-    return next(json.loads(path.read_text()) for b in builds for path in [b / "meson-info" / "intro-compilers.json"]
-                if path.exists())["host"]["c"]["exelist"]
+    for build in builds:
+        path = build / "meson-info" / "intro-compilers.json"
+        if path.is_file():
+            return json.loads(path.read_text())["host"]["c"]["exelist"]
+    raise FileNotFoundError("no Meson compiler information in " + ", ".join(map(str, builds)))
 
 
 def symbolizer(builds):
     """the build's toolchain's symbolizer, or one on the PATH: a Mac that only runs the tests has no toolchain, and
     names a hung test's places by offset"""
-    found = shutil.which(compiler(builds)[0])
-    return Path(found).resolve().parent / "llvm-symbolizer" if found else shutil.which("llvm-symbolizer")
+    try:
+        found = shutil.which(compiler(builds)[0])
+    except FileNotFoundError:
+        found = None
+    local = found and shutil.which(str(Path(found).resolve().with_name("llvm-symbolizer")))
+    return local or shutil.which("llvm-symbolizer")
 
 
 def named(file, offset):
     """the function and line the build's symbols give an offset in a module: the function the source has there, not
     what the compiler put into it"""
-    if not WHERE["symbolizer"]:
+    tool = WHERE["symbolizer"]()
+    if not tool:
         return hex(offset)
-    said = subprocess.run([WHERE["symbolizer"], f"--obj={file}", "--relative-address", "-f", "-C", "-p", "-s", hex(offset)],
+    said = subprocess.run([tool, f"--obj={file}", "--relative-address", "-f", "-C", "-p", "-s", hex(offset)],
                           capture_output=True, text=True).stdout.strip()
     return said.splitlines()[-1].replace(" (inlined by) ", "") if said else hex(offset)
 
@@ -740,9 +764,8 @@ def session(args):
 
 
 def as_family(base, family):
-    """the environment that runs as the Apple GPU family named as --family names one"""
-    apple = family.removesuffix("-metal3")
-    env = dict(base) if apple == "native" else dict(base, MULLION_GPU_FAMILY=apple)
+    """the environment of a family as --family names one"""
+    env = dict(base)
     if family.endswith("-metal3"):
         env["MULLION_D3D12_METAL4"] = "0"
     return env
@@ -763,12 +786,21 @@ def environment(args):
         base.pop("NSZombieEnabled", None)
     else:
         base.update(ZOMBIES)
-    base.pop("MULLION_GPU_FAMILY", None)
     base.pop("MULLION_D3D12_METAL4", None)
     # the build's libraries in place of the Wine's own, Microsoft's shader compiler the prefix has (a test whose
     # compiler the prefix lacks is not run: own), and no installer or debugger that asks in a dialog
-    own = sorted(path.stem for path in pe.values() if builtin(path))
-    native = sorted(path.stem for path in pe.values() if not builtin(path))
+    own, native = [], []
+    for path in sorted(pe.values(), key=lambda p: p.stem):
+        (own if builtin(path) else native).append(path.stem)
+    # a DLL built without its postprocessing target looks native and leaves the previous Wine module in use
+    if native and not args.no_install:
+        for build in builds:
+            targets = build / "meson-info/intro-targets.json"
+            if targets.exists():
+                outputs = {Path(file) for t in json.loads(targets.read_text()) for file in t["filename"]}
+                for path in pe.values():
+                    if path.stem in native and path.with_suffix(".dll.postproc") in outputs:
+                        sys.exit(f"unfinished Wine library: {path}, build {path.relative_to(build)}.postproc")
     overrides = [f"{','.join(native)}=n"] if native else []
     overrides += ["d3dcompiler_47=n,b"] + ([f"{','.join(own)}=b"] if own else []) + ["mscoree,mshtml,winedbg.exe=d"]
     base["WINEDLLOVERRIDES"] = ";".join(overrides)
@@ -796,7 +828,7 @@ def environment(args):
             install_compilers(source, wine, prefix, replace=chosen is not None)
     WHERE.update(tool=[binary, *sorted(path for build in builds for path in build.glob("tests/*/where.exe"))][:2],
                  files={path.name.lower(): path for path in pe.values()},
-                 symbolizer=symbolizer(builds))
+                 symbolizer=functools.cache(lambda: symbolizer(builds)))
     return builds, binary, base
 
 
@@ -843,10 +875,10 @@ def known(path=None):
 
 def options(parser):
     """what says which of the build's tests run, and how"""
-    # Metal 4 needs macOS 26, which runs on every family here; macOS 15 runs the M1 to M4 families on Metal 3
-    parser.add_argument("--family", default="native,9,8,7,9-metal3,8-metal3,7-metal3",
-                        help="the Apple GPU families to run as, 'native' for the GPU's own, '-metal3' for Direct3D 12 "
-                             "without Metal 4 (default: %(default)s)")
+    # Metal 4 needs macOS 26; macOS 15 runs the M1 to M4 families on Metal 3
+    parser.add_argument("--family", default="native,native-metal3",
+                        help="'native' for the GPU's own, 'native-metal3' for Direct3D 12 without Metal 4 "
+                             "(default: %(default)s)")
     parser.add_argument("--repeat", type=int, default=1, help="how many times each test runs, giving the same answer each time")
     parser.add_argument("--fresh", action="store_true", help="run tests whose pass or skip is kept from an earlier run too")
     parser.add_argument("--jobs", type=int, default=1,
@@ -872,13 +904,14 @@ def chosen(args):
     # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
     # front end as their first argument (needs)
     def named(t, name):
+        if not args.exact:
+            return t["name"].startswith(name)
         front_end = t["cmd"][1] if len(t["cmd"]) > 1 else None
         return t["name"] == name or front_end in FRONT_ENDS and t["name"] == name + "_" + front_end
-    tests = [t for t in declared
-             if (not args.tests or any(named(t, name) if args.exact else t["name"].startswith(name)
-                                       for name in args.tests))
-             and (not args.suite or any(suite.split(":")[-1] in args.suite for suite in t["suite"]))]
-    unknown = [name for name in args.tests if args.exact and not any(named(t, name) for t in declared)]
+    tests = [t for t in declared if not args.suite or any(suite.split(":")[-1] in args.suite for suite in t["suite"])]
+    unknown = [name for name in args.tests if not any(named(t, name) for t in tests)]
+    if args.tests:
+        tests = [t for t in tests if any(named(t, name) for name in args.tests)]
     if unknown:
         sys.exit("no such test: " + ", ".join(unknown))
     missing = [t["cmd"][0] for t in tests if not Path(t["cmd"][0]).exists()]
@@ -895,19 +928,11 @@ def own(args, tests, builds, binary, base):
     base = dict(base)
     base.setdefault("MULLION_DIAG_PATH", str(logs))
     families = args.family.split(",")
-    # winemetal answers as another family only without NDEBUG (emulated_family): in a build that defines it, a run as
-    # 9, 8 or 7 would be the GPU's own run under another name
-    emulated = [f for f in families if f.removesuffix("-metal3") != "native"]
-    for build in builds if emulated else []:
-        # a directory meson did not set up (the runner's own tests make those) has no options to go by
-        info = build / "meson-info" / "intro-buildoptions.json"
-        if not info.is_file():
-            continue
-        options = {o["name"]: o["value"] for o in json.loads(info.read_text())}
-        if (options["b_ndebug"] == "true" or options["b_ndebug"] == "if-release" and options["buildtype"] == "release"):
-            sys.exit(f"{build} defines NDEBUG, which leaves out MULLION_GPU_FAMILY: families {','.join(emulated)} need "
-                     "a build with -Db_ndebug=false")
-    verdicts, said_by = {}, {}
+    if len(set(families)) != len(families):
+        sys.exit(f"duplicate family in {args.family}")
+    if unknown := [f for f in families if f not in ("native", "native-metal3")]:
+        sys.exit(f"no family {','.join(unknown)}: the bridge answers as the GPU it runs on (native, native-metal3)")
+    results = {}
     printing = threading.Lock()
     # a test program of an architecture the Wine does not run is not run, and said so: a run without a Wine that can
     # run arm64 programs (one macOS ends, or an x86_64 Wine) still runs every test that needs none. so is one whose
@@ -923,7 +948,9 @@ def own(args, tests, builds, binary, base):
                 not_run[test["name"]] = (f"the Wine runs no {kind} programs" if binary is not None
                                          else "no Wine runs here")
                 continue
-            missing = needs(test) - present.setdefault(kind, compilers(Path(base["WINEPREFIX"]), kind))
+            if kind not in present:
+                present[kind] = compilers(Path(base["WINEPREFIX"]), kind)
+            missing = needs(test) - present[kind]
             if missing:
                 not_run[test["name"]] = (f"the prefix has no Microsoft {' or '.join(COMPILERS[name] for name in sorted(missing))} "
                                          f"for {kind} programs (--compilers)")
@@ -939,14 +966,14 @@ def own(args, tests, builds, binary, base):
     reused = []
 
     def one(family, test, again=False):
+        key = test["name"], family
         env = as_family(base, family)
         native = not test["cmd"][0].endswith(".exe")
         command = test["cmd"] if native else [binary] + test["cmd"]
         test_env = dict(env, **test["env"])
         where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond) if keeping and not native else None
         if where and not again and not getattr(args, "fresh", False) and where.is_file():
-            verdict, said = json.loads(where.read_text())
-            verdicts[test["name"], family], said_by[test["name"], family] = verdict, said
+            verdict, said = results[key] = tuple(json.loads(where.read_text()))
             reused.append(where)
             # a result in use stays: the cache drops those no run has used for a month
             os.utime(where)
@@ -958,25 +985,30 @@ def own(args, tests, builds, binary, base):
             log = logs / f"{test['name']}.{family}{'.alone' if again else ''}.{attempt}.txt"
             verdict, said, taken = run(command, test_env, test["timeout"], log, test.get("workdir") if native else None, native)
             seconds += taken
-            answers.setdefault((verdict, signature(said, log)), said)
+            answers[verdict, signature(said, log)] = None
         # a test gives one answer on every run: one that gives several has none
         if len(answers) > 1:
             verdict, said = "failed", "unstable: " + " / ".join(known for _, known in answers)
-            answers = {(verdict, said): said}
-        verdicts[test["name"], family] = verdict
-        said_by[test["name"], family] = next(iter(answers))[1]
-        # a pass alone after a failure beside others is not kept: that test is not known to pass beside others
-        if where and not again and verdict in ("passed", "skipped"):
+            answer = verdict, said
+        else:
+            answer = next(iter(answers))
+        if again and results[key] != answer:
+            answer = "failed", f"unstable: {results[key][1]} / {answer[1]}"
+        results[key] = answer
+        if where and answer[0] == "failed":
+            where.unlink(missing_ok=True)
+        elif where:
             where.parent.mkdir(parents=True, exist_ok=True)
             partial = where.with_suffix(f".{os.getpid()}.{threading.get_ident()}")
-            partial.write_text(json.dumps([verdict, said_by[test["name"], family]]))
+            partial.write_text(json.dumps(answer))
             partial.replace(where)
-        lines =[f"{family:>6}  {verdict:7}  {test['name']:32} {seconds:6.1f} s  "
+        lines = [f"{family:>6}  {verdict:7}  {test['name']:32} {seconds:6.1f} s  "
                  f"{'alone ' if again else ''}{said}"]
         if verdict == "failed":
             lines += [f"{'':17}{line}" for line in explain(log.read_text(errors="replace").splitlines()) + [f"log: {log}"]]
         with printing:
             print("\n".join(lines), flush=True)
+        return verdict
 
     # a test of the host's own does not meet the GPU, and runs once. only Direct3D 12 reads a -metal3 family's switch
     # (as_family): a test that loads no library of it runs once of the two paths. one meson declares not parallel, as
@@ -992,17 +1024,17 @@ def own(args, tests, builds, binary, base):
     for job in jobs:
         if not job[1]["is_parallel"]:
             one(*job)
-    # beside others a test shares the GPU, whose fault in one fails the work of all: each that failed beside others
-    # runs again alone, and its verdict is that run's
+    # a shared GPU fault can fail several tests. rerunning alone helps locate it without erasing the first failure
     if args.jobs > 1:
-        again = [(family, test) for family, test in jobs
-                 if test["is_parallel"] and verdicts[test["name"], family] == "failed"]
-        for family, test in again:
-            one(family, test, again=True)
-        alone_only = [f"{family} {test['name']}" for family, test in again if verdicts[test["name"], family] != "failed"]
+        alone_only = []
+        for family, test in jobs:
+            if test["is_parallel"] and results[test["name"], family][0] == "failed":
+                if one(family, test, again=True) == "passed":
+                    alone_only.append(f"{family} {test['name']}")
         if alone_only:
             print("\npassed alone after failing beside others: " + ", ".join(alone_only), flush=True)
 
+    verdicts = {key: verdict for key, (verdict, _) in results.items()}
     width = max((len(test["name"]) for test in tests), default=0)
     column = max(len(family) for family in families + ["skipped"])
     print("\n" + " " * width + "".join(f"  {family:>{column}}" for family in families))
@@ -1012,7 +1044,7 @@ def own(args, tests, builds, binary, base):
     if not_run:
         reasons = sorted(set(not_run.values()))
         print(f"\n{len(not_run)} tests not run: " + "; ".join(
-            f"{reason} ({sum(why == reason for why in not_run.values())})" for reason in reasons), flush=True)
+            f"{reason} ({', '.join(name for name, why in not_run.items() if why == reason)})" for reason in reasons), flush=True)
     print(f"\n{counts['passed']} passed, {counts['failed']} failed, {counts['skipped']} skipped; logs in {logs}")
     if reused:
         print(f"{len(reused)} of them kept from earlier runs, in {CACHE} (--fresh runs them again)")
@@ -1023,20 +1055,22 @@ def own(args, tests, builds, binary, base):
     if path != default and not path.exists():
         sys.exit(f"no such file: {path}")
     listed = known(path)
-    ran = {(f"native({chip})" if family == "native" else family, name): (verdict, said_by[name, family])
-           for (name, family), verdict in verdicts.items()}
+    ran = {(f"native({chip})" if family == "native" else family, name): answer
+           for (name, family), answer in results.items()}
     new = [f"{family} {name} {said}" + (f" (known: {listed[family, name]})" if (family, name) in listed else "")
            for (family, name), (verdict, said) in ran.items() if verdict != "passed" and listed.get((family, name)) != said]
     fixed = [f"{family} {name}" for (family, name) in listed if ran.get((family, name), ("",))[0] == "passed"]
     print(f"{sum(verdict != 'passed' for verdict, _ in ran.values()) - len(new)} known, each with its cause in {path}")
-    if getattr(args, "record", None):
+    if getattr(args, "record", None) and not_run:
+        print(f"incomplete run, did not write {args.record}")
+    elif getattr(args, "record", None):
         args.record.write_text("".join(f"{family} {name} {said} -- what {builds[0].name} said\n"
                                        for (family, name), (verdict, said) in ran.items() if verdict != "passed"))
     for line in new:
         print(f"new: {line}")
     for line in fixed:
         print(f"passes, still listed as known: {line}")
-    return len(new) + len(fixed)
+    return len(not_run) + len(new) + len(fixed)
 
 
 def main():
@@ -1044,6 +1078,8 @@ def main():
     arguments(parser)
     options(parser)
     args = parser.parse_args()
+    if args.repeat < 1 or args.jobs < 1:
+        parser.error("--repeat and --jobs must each be at least 1")
     tests = chosen(args)
     with session(args) as runtime:
         sys.exit(own(args, tests, *runtime) != 0)

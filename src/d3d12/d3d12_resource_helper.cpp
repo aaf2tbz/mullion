@@ -283,7 +283,7 @@ ValidateResourceStates(
   if (State & kExclusiveWrite) {
     if (State & ~kExclusiveWrite)
       return FAIL(E_INVALIDARG);
-    if (bit::popcnt(State) != 1)
+    if (std::popcount(UINT(State)) != 1)
       return FAIL(E_INVALIDARG);
   }
 
@@ -325,7 +325,11 @@ IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps) {
 }
 
 HRESULT
-ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps) {
+MTLD3D12Device::ValidateResourceDescs(
+    const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
+) const {
+  if (!pDesc || !pHeapProps)
+    return FAIL(E_INVALIDARG);
   auto HeapType = pHeapProps->Type;
   switch (HeapType) {
   case D3D12_HEAP_TYPE_UPLOAD: {
@@ -361,7 +365,9 @@ ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERT
     if (pDesc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
       return FAIL(E_INVALIDARG);
     // Microsoft Learn, D3D12_RESOURCE_DESC, Buffers.
-    if (!pDesc->Width || pDesc->Height != 1 || pDesc->DepthOrArraySize != 1 || pDesc->MipLevels != 1 ||
+    if (clear || !pDesc->Width || pDesc->Width > max_buffer_length ||
+        (pDesc->Alignment && pDesc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) ||
+        pDesc->Height != 1 || pDesc->DepthOrArraySize != 1 || pDesc->MipLevels != 1 ||
         pDesc->Format != DXGI_FORMAT_UNKNOWN || pDesc->SampleDesc.Count != 1 || pDesc->SampleDesc.Quality)
       return FAIL(E_INVALIDARG);
     break;
@@ -391,7 +397,9 @@ ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERT
 }
 
 HRESULT
-ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags, bool AdapterIsNUMA) {
+ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags) {
+  if (!pHeapProps)
+    return FAIL(E_INVALIDARG);
   switch (pHeapProps->Type) {
   case D3D12_HEAP_TYPE_DEFAULT:
   case D3D12_HEAP_TYPE_READBACK: {
@@ -418,16 +426,10 @@ ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS
     return FAIL(E_INVALIDARG);
   }
 
-  // the CPU sees L1 only write-combined: a custom heap like that is a GPU upload heap, which every device has (D3D12
-  // GPU Upload Heaps, Support GPU upload heaps with custom heaps)
+  // a UMA adapter has no pool L1
+  if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_L1)
+    return FAIL(E_INVALIDARG);
   bool gpu_upload = pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD;
-  if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_L1) {
-    if (!AdapterIsNUMA)
-      return FAIL(E_INVALIDARG);
-    gpu_upload = pHeapProps->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
-    if (!gpu_upload && pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
-      return FAIL(E_INVALIDARG);
-  }
 
   if ((Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) && IsCpuVisibleHeap(pHeapProps))
     return FAIL(E_INVALIDARG);
@@ -479,7 +481,7 @@ DecomposeSubresource(
     ExtentOr |= Desc.Height | Desc.DepthOrArraySize;
     break;
   }
-  auto MaxMipLevels = 32 - bit::lzcnt(ExtentOr);
+  auto MaxMipLevels = 32 - std::countl_zero(ExtentOr);
   auto MipLevels = Desc.MipLevels ? Desc.MipLevels : MaxMipLevels;
 
   if (pMipSlice)

@@ -102,15 +102,17 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
   return mullion::CreateD3D12Device(dxgi_adapter_mtl.ptr(), MinimumFeatureLevel, riid, ppDevice);
 }
 
-// D3D12Core.dll exports the Agility SDK version it implements (D3D12SDKVersion), as Microsoft's redistributable and
-// VKD3D-Proton's (619) do. GTA V Enhanced, an Agility SDK 611 title, stops with ERR_GFX_D3D_NOD3D12 at startup when the
-// core its device comes from has none. 619 is 1.619, the Agility SDK of Shader Model 6.8, the highest Mullion reports
-// (CheckFeatureSupport, D3D12_FEATURE_SHADER_MODEL)
+// D3D12Core.dll exports the Agility SDK version it implements, as Microsoft's redistributable and VKD3D-Proton's
+// do: an application built with an Agility SDK stops at startup when the core its device comes from exports none
+// (GTA V Enhanced, Agility SDK 611). 616 is the newest Agility SDK whose headline features this core reports:
+// Shader Model 6.8 (1.613, CheckFeatureSupport D3D12_FEATURE_SHADER_MODEL) and Tier 4 tiled resources (1.616,
+// D3D12_FEATURE_D3D12_OPTIONS). 618's shader cache control is E_NOTIMPL here and 619's Shader Model 6.9 is not
+// reported, so neither is claimed
 // (the native build has no __declspec, and nothing there looks the version up)
 #ifdef _WIN32
-extern "C" __declspec(dllexport) const UINT D3D12SDKVersion = 619;
+extern "C" __declspec(dllexport) const UINT D3D12SDKVersion = 616;
 #else
-extern "C" const UINT D3D12SDKVersion = 619;
+extern "C" const UINT D3D12SDKVersion = 616;
 #endif
 
 static const GUID CLSID_D3D12SDKConfiguration = {

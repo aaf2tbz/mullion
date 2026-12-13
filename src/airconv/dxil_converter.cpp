@@ -264,15 +264,22 @@ enum Semantic : uint32_t {
   SemanticCullPrimitive = 30,
 };
 
-// whether a mesh shader's primitive outputs have a layer and no viewport index: it then writes viewport 0 with the
-// layer, as the DXBC stages' mesh functions do and for their reason (SM50ShaderInternal::mesh_handlers)
-static bool
-LayerWithoutViewport(const auto &outputs) {
+// whether a mesh shader's primitive outputs include a render target array index, and a viewport array index
+static std::pair<bool, bool>
+MeshViewOutputs(const auto &outputs) {
   bool layer = false, viewport = false;
   for (auto &e : outputs) {
     layer |= e.semantic == SemanticRenderTargetArrayIndex;
     viewport |= e.semantic == SemanticViewportArrayIndex;
   }
+  return {layer, viewport};
+}
+
+// whether a mesh shader's primitive outputs have a layer and no viewport index: it then writes viewport 0 with the
+// layer, as the DXBC stages' mesh functions do and for their reason (SM50ShaderInternal::mesh_handlers)
+static bool
+LayerWithoutViewport(const auto &outputs) {
+  auto [layer, viewport] = MeshViewOutputs(outputs);
   return layer && !viewport;
 }
 
@@ -280,11 +287,7 @@ LayerWithoutViewport(const auto &outputs) {
 // viewport index of 0, to which the view's location is added (AIRBuilder's ViewLayer, ViewViewport)
 static std::pair<bool, bool>
 ViewDefaults(const auto &outputs) {
-  bool layer = false, viewport = false;
-  for (auto &e : outputs) {
-    layer |= e.semantic == SemanticRenderTargetArrayIndex;
-    viewport |= e.semantic == SemanticViewportArrayIndex;
-  }
+  auto [layer, viewport] = MeshViewOutputs(outputs);
   return {!layer, !layer && !viewport};
 }
 
@@ -371,11 +374,10 @@ opcode(const CallInst *call) {
 // DxilConstants.h AtomicBinOpCode order
 AtomicRMWInst::BinOp
 atomic_op(uint32_t code) {
-  constexpr AtomicRMWInst::BinOp ops[] = {
-      AtomicRMWInst::Add, AtomicRMWInst::And,  AtomicRMWInst::Or,   AtomicRMWInst::Xor,  AtomicRMWInst::Min,
-      AtomicRMWInst::Max, AtomicRMWInst::UMin, AtomicRMWInst::UMax, AtomicRMWInst::Xchg,
-  };
-  return ops[code];
+  constexpr AtomicBinaryOp ops[] = {AtomicBinaryOp::Add, AtomicBinaryOp::And,  AtomicBinaryOp::Or,  AtomicBinaryOp::Xor,
+                                    AtomicBinaryOp::IMin, AtomicBinaryOp::IMax, AtomicBinaryOp::UMin, AtomicBinaryOp::UMax,
+                                    AtomicBinaryOp::Xchg};
+  return to_air_binop(ops[code]);
 }
 
 // Metal has its own 64-bit minimum and maximum, unsigned and without the old value. Unreal's Nanite writes its
@@ -2417,7 +2419,7 @@ convert_dxil(
       auto x = widen(arg(call, first + i), t.Texture.sample_type == Texture::sample_int);
       value = ir.CreateInsertElement(value, ir.CreateBitCast(x, texel->getScalarType()), i);
     }
-    air.CreateWrite(t.Texture, t.Handle, address, array, nullptr, ir.getInt32(0), value, t.GlobalCoherent);
+    dxbc.WriteTexel(t, address, array, value);
   };
   auto element_bits = [](Type *ty) {
     return (ty->isStructTy() ? ty->getStructElementType(0) : ty)->getPrimitiveSizeInBits();
@@ -3049,11 +3051,9 @@ convert_dxil(
     case CutStream:
     case EmitThenCutStream: {
       if (op != CutStream)
-        if (auto err = ctx.resource.call_emit(constant(a(1))).build(ctx).takeError())
-          return err;
+        ctx.resource.call_emit(ctx, constant(a(1)));
       if (op != EmitStream)
-        if (auto err = ctx.resource.call_cut(constant(a(1))).build(ctx).takeError())
-          return err;
+        ctx.resource.call_cut(ctx, constant(a(1)));
       break;
     }
     case GSInstanceID:
@@ -5523,7 +5523,8 @@ convert_dxil_mesh_stage(
   llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, mesh);
-  binding_map->TouchIndirectBuffers(function, builder);
+  if (shader_flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
+    binding_map->TouchIndirectBuffers(function, builder);
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -5582,7 +5583,7 @@ convert_dxil_mesh_stage(
       .metal_version = metal_version,
       .simd_width = sm50_common ? sm50_common->simd_width : 0,
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
-      .direct_payload = !mesh && !(shader_flags & SM50_SHADER_FLAG_STAGED_PAYLOAD),
+      .direct_payload = !mesh,
       .collapse_culled_lines = bool(shader_flags & SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES),
   };
 

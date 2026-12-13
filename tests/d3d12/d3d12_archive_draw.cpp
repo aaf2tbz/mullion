@@ -4,7 +4,7 @@
 // - a pipeline it holds and one it lacks are created, and the second is drawn: its Metal pipeline is the
 //   compile, with no lookup of what no file is recorded to hold, and the first has none yet;
 // - then the first is drawn: one Metal pipeline creation, the archive's, and it writes its shader's value.
-// the creations are the bridge's call counts (WMTDiagCallTotals)
+// the creations are the bridge's call counts (WMTDiagTakeCalls)
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <cstring>
@@ -120,11 +120,11 @@ main(int argc, char **argv) {
     return printf("failed: no second device\n"), 1;
   auto winemetal = GetModuleHandleA("winemetal.dll");
   ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
-  auto totals = (decltype(&WMTDiagCallTotals))GetProcAddress(winemetal, "WMTDiagCallTotals");
+  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
   // the Metal pipelines made since the last count
   auto made = [&] {
     static WMTDiagCall calls[WMTUnixCallCount];
-    totals(calls);
+    totals(calls, WMTUnixCallCount);
     uint64_t count = 0;
     for (auto &[number, ticks, name] : calls)
       if (name && !strcmp(name, "MTLDevice_newRenderPipelineState"))

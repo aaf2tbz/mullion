@@ -42,25 +42,9 @@ public:
       EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap)] { device->UnregisterResidency(heap); });
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Heap)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12Resource), riid)) {
-      WARN("D3D12Heap: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12Heap, ID3D12Pageable>(this, "D3D12Heap", riid, ppvObject);
   }
 
   HRESULT
@@ -91,9 +75,11 @@ public:
     if (pDesc->Flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) {
       SYSTEM_INFO system;
       GetSystemInfo(&system);
+      size_aligned = align(size_aligned, system.dwAllocationGranularity);
+      if (!size_aligned)
+        return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(
-          VirtualAlloc(nullptr, align(size_aligned, system.dwAllocationGranularity),
-                       MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
+          VirtualAlloc(nullptr, size_aligned, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
           [](void *address) { if (address) VirtualFree(address, 0, MEM_RELEASE); }
       );
       return memory ? S_OK : FAIL(E_OUTOFMEMORY);

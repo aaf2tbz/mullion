@@ -17,6 +17,7 @@
  */
 
 #include <deque>
+#include <variant>
 #include "util_cpu_fence.hpp"
 #include <functional>
 #include <algorithm>
@@ -49,94 +50,6 @@
 #include <unordered_map>
 
 namespace mullion {
-
-// MULLION_MEMORYLESS=report: the render targets whose every pass in 10 s cleared or ignored what they held and kept
-// nothing (their load Clear or DontCare, their store DontCare or a resolve), which Metal's memoryless storage could
-// hold in tile memory alone. Such a target already costs no store; memoryless would save its memory, so the report
-// gives their pixels (width x height) and count to the log, every 10 s, to show whether a game has any worth it
-namespace memoryless_report {
-inline bool
-Enabled() {
-  static const bool on = env::getEnvVar("MULLION_MEMORYLESS") == "report";
-  return on;
-}
-struct Seen {
-  uint64_t pixels = 0;
-  uint32_t passes = 0;
-  bool transient = true;
-};
-inline void
-Observe(WMT::Texture texture, WMTLoadAction load, WMTStoreAction store) {
-  static mullion::mutex mutex;
-  static std::unordered_map<obj_handle_t, Seen> seen;
-  static auto since = std::chrono::steady_clock::now();
-  bool transient = (load == WMTLoadActionClear || load == WMTLoadActionDontCare) &&
-                   (store == WMTStoreActionDontCare || store == WMTStoreActionMultisampleResolve);
-  std::lock_guard lock(mutex);
-  auto [entry, added] = seen.try_emplace(texture.handle);
-  if (added)
-    entry->second.pixels = texture.width() * texture.height();
-  entry->second.passes++;
-  entry->second.transient &= transient;
-  auto now = std::chrono::steady_clock::now();
-  if (now - since < std::chrono::seconds(10))
-    return;
-  since = now;
-  uint64_t count = 0, pixels = 0, all = seen.size();
-  for (auto &[handle, s] : seen)
-    if (s.transient)
-      count++, pixels += s.pixels;
-  WARN("memoryless report: ", count, " of ", all, " render targets used in the last 10 s only cleared and discarded, ",
-       pixels / 1000000, " Mpixels in all");
-  seen.clear();
-}
-} // namespace memoryless_report
-
-// MULLION_TILE_FUSION=report: every 10 s, how many render passes have the shape of a G-buffer pass and the lighting
-// pass after it, which tile memory could run as one: a pass that stores three or more colour targets, followed at
-// once by one of the same size that draws to none of them. Bindless descriptors hide whether the second reads the
-// first's targets at its own pixel only, which fusing needs: this counts where it could pay, before it is built
-namespace fusion_report {
-inline bool
-Enabled() {
-  static const bool on = env::getEnvVar("MULLION_TILE_FUSION") == "report";
-  return on;
-}
-inline void
-Observe(const WMTRenderPassInfo &pass) {
-  static mullion::mutex mutex;
-  static obj_handle_t previous[8]{};
-  static uint32_t previous_stored = 0, previous_width = 0, previous_height = 0;
-  static uint64_t passes = 0, candidates = 0, pixels = 0;
-  static auto since = std::chrono::steady_clock::now();
-  std::lock_guard lock(mutex);
-  passes++;
-  uint32_t stored = 0, colors = 0;
-  bool disjoint = true;
-  for (unsigned i = 0; i < 8; i++) {
-    auto texture = pass.colors[i].texture;
-    if (!texture)
-      continue;
-    colors++;
-    stored += pass.colors[i].store_action == WMTStoreActionStore;
-    for (auto other : previous)
-      disjoint &= other != texture;
-  }
-  if (previous_stored >= 3 && colors && disjoint && pass.render_target_width == previous_width &&
-      pass.render_target_height == previous_height)
-    candidates++, pixels += uint64_t(previous_width) * previous_height;
-  for (unsigned i = 0; i < 8; i++)
-    previous[i] = pass.colors[i].texture;
-  previous_stored = stored, previous_width = pass.render_target_width, previous_height = pass.render_target_height;
-  auto now = std::chrono::steady_clock::now();
-  if (now - since < std::chrono::seconds(10))
-    return;
-  since = now;
-  WARN("tile fusion report: ", candidates, " of ", passes, " render passes in the last 10 s follow a pass that stores ",
-       "3 or more targets of their size, ", pixels / 1000000, " Mpixels in all");
-  passes = candidates = pixels = 0;
-}
-} // namespace fusion_report
 
 constexpr auto kCommandQueueSize = 32u;
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
@@ -185,7 +98,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   WMT::Reference<WMT::SharedEvent> completion_event_;
   // Metal 3: an aliasing barrier's command buffer signals it, and the next waits for it (CommittingScope::OrderAliases)
   WMT::Reference<WMT::SharedEvent> alias_event_;
-  // Metal 3, MULLION_D3D12_METAL3_EVENT_WAIT (on unless 0): a command buffer the CPU is likely to wait for signals its
+  // Metal 3: a command buffer the CPU is likely to wait for signals its
   // slot's event with its sequence number after its work, and the completion thread waits for that, not for Metal to
   // call the buffer completed, which comes later (CommandBufferWaitingThread). an event of each slot's own: a value of
   // the slot's is the one buffer's, whatever order the queue's buffers end in. a signal costs the GPU some 17 us
@@ -195,27 +108,17 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   std::array<WMT::Reference<WMT::SharedEvent>, kCommandQueueSize> slot_events_;
   // under mutex_commit_: command buffers ended since the last Signal, and how many there were before it
   uint64_t ends_since_signal_ = 0, ends_between_signals_ = 0;
-  // under mutex_commit_: a Wait came after the last command buffer
-  bool waited_ = false;
+  // a Wait came after the last command buffer: set and cleared under mutex_commit_, read by Signal before it takes it
+  std::atomic<bool> waited_ = false;
   // under mutex_commit_: the last command buffer with work the CPU does when it completes (Following::cpu)
   uint64_t cpu_work_seq_ = 0;
-  static bool
-  EventWait() {
-    static const bool event = env::getEnvVar("MULLION_D3D12_METAL3_EVENT_WAIT") != "0";
-    return !Metal4 && event;
-  }
   uint64_t alias_value_ = 0;
   // Metal 4: the next command buffer's first encoder orders aliased memory too, for a barrier its command buffer ended
   // before an encoder could
   bool order_aliases_ = false;
-  // MULLION_D3D12_ALIASES_INSIDE (on unless 0), Metal 4: an aliasing barrier between work of the buffer's one compute
+  // Metal 4: an aliasing barrier between work of the buffer's one compute
   // encoder, which began with the last, is a barrier inside it (MTL4CommandBuffer_orderAliases), and is encoded on any
   // thread (Parallel). otherwise the next encoder begins with a barrier against all the queue's work before it
-  static bool
-  AliasesInside() {
-    static const bool inside = env::getEnvVar("MULLION_D3D12_ALIASES_INSIDE") != "0";
-    return Metal4 && inside;
-  }
   WMT::Reference<WMT::Fence> fence_;
   // the clock of the timestamps the queue's work writes: Metal 3 samples nanoseconds, a Metal 4 counter heap ticks
   // (MTLDevice.h queryTimestampFrequency: "the frequency of the GPU timestamp in ticks per second")
@@ -225,7 +128,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     return uint64_t((unsigned __int128)time * to / from);
   }
 
-  // MULLION_D3D12_PASS_OVERLAP (on unless 0): a pass waits for the passes before the last ordering point before it,
+  // a pass waits for the passes before the last ordering point before it,
   // not for those since (EncoderData::overlap). passes from one ordering point to the next are a group, each with a
   // fence of its own from one half of group_fences_, the next group's from the other: a group's passes wait for the
   // fences of the group before, and those waited for theirs. fence_ stands for all work before the last encoder that
@@ -238,12 +141,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // a pass that orders itself after all before it encoded nothing (a list's first, which is no pass of Metal's): the
   // next that does is ordered in its place
   bool order_next_ = false;
-
-  static bool
-  PassesOverlap() {
-    static const bool overlap = env::getEnvVar("MULLION_D3D12_PASS_OVERLAP") != "0";
-    return overlap;
-  }
 
   // what a pass waits for and updates: `waits` before it begins (a render pass's before its vertices), `pixels`
   // before its fragments
@@ -284,12 +181,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     // one that joins a group is an encoder of its own, as on Metal 3
     bool segment = Metal4 && pass->type != EncoderType::Render && pass->type != EncoderType::Clear &&
                    pass->type != EncoderType::Resolve;
-    if (!PassesOverlap()) {
-      sync.waits[sync.wait_count++] = fence_;
-      if (!segment)
-        sync.update = fence_;
-      return sync;
-    }
     if (!Encodes(pass)) {
       order_next_ |= pass->overlap == PassOverlap::Ordered;
       return sync;
@@ -341,17 +232,18 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // later ones, so no command buffer waits for a signal that is not committed: the CPU does. after Wait for a value
   // the fence has yet to reach, the work the application gives the queue is held, and a thread commits it in order
   // once the fence is there, or once a Signal to it is committed, behind a wait of the GPU's (MTLD3D12Fence::Opener)
-  struct HeldItem {
-    bool is_execute = false;
+  struct Execute {
     std::vector<EncoderData *> recorded;
     std::vector<Com<MTLD3D12CommandAllocator>> allocators;
+    // what its draws read from upload heaps (MULLION_D3D12_UPLOAD_CHECK), checked for this call alone
     std::shared_ptr<upload_check::Submission> checks;
-    std::function<void()> other;
   };
+  using Releases = std::vector<std::shared_ptr<void>>;
+  using HeldItem = std::variant<std::function<void()>, Execute, Releases>;
   mullion::mutex held_mutex_;
   mullion::condition_variable held_changed_;
   std::deque<HeldItem> held_;
-  bool holding_ = false, held_stop_ = false;
+  bool held_stop_ = false;
   // a Wait's fence has the queue's later command buffers until it is there: they are encoded ahead and committed
   // in order by the signal that brings it. one gate is closed at a time, and is open only once its buffers are
   // committed, so the order is the queue's. a queue that ends behind its Wait cancels: its buffers never run
@@ -540,7 +432,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       return !static_cast<const ComputePartsEncoderData *>(pass)->indirect;
     // a flag of the command buffer's, which EncodeParallel carries to the next where it ends one
     case EncoderType::Settle:
-      return AliasesInside();
+      return Metal4;
     // the CPU's copy when the command buffer completes
     case EncoderType::ResolveTimestamps:
       return static_cast<const ResolveTimestampsData *>(pass)->readback;
@@ -639,42 +531,32 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       TRACE(GetTickCount64(), " ms, queue ", this, " thread ", GetCurrentThreadId(), ": ", args...);
   }
 
+  // under held_mutex_. the thread drains the queue before it sleeps again.
+  void
+  PushHeld(HeldItem item) {
+    held_.push_back(std::move(item));
+    if (held_.size() != 1)
+      return;
+    if (!held_thread_.joinable())
+      held_thread_ = mullion::thread([this] { CommitHeld(); });
+    held_changed_.notify_all();
+  }
+
   // true when the queue holds its work back: `work` is then done after what it holds, and `begin` starts holding
   template <typename Work>
   bool
   Hold(Work &&work, bool begin = false) {
-    std::unique_lock<mullion::mutex> lock(held_mutex_);
-    if (!holding_ && !begin && !gate_->closed)
+    std::lock_guard<mullion::mutex> lock(held_mutex_);
+    if (held_.empty() && !begin && !gate_->closed)
       return false;
-    if (!held_thread_.joinable())
-      held_thread_ = mullion::thread([this] { CommitHeld(); });
-    holding_ = true;
-    HeldItem item;
-    item.other = std::forward<Work>(work);
-    held_.push_back(std::move(item));
-    held_changed_.notify_all();
+    PushHeld(std::forward<Work>(work));
     return true;
-  }
-
-  void
-  HoldExecute(std::vector<EncoderData *> &&recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators, std::shared_ptr<upload_check::Submission> checks = {}) {
-    std::unique_lock<mullion::mutex> lock(held_mutex_);
-    if (!held_thread_.joinable())
-      held_thread_ = mullion::thread([this] { CommitHeld(); });
-    holding_ = true;
-    HeldItem item;
-    item.is_execute = true;
-    item.recorded = std::move(recorded);
-    item.allocators = std::move(allocators);
-    item.checks = std::move(checks);
-    held_.push_back(std::move(item));
-    held_changed_.notify_all();
   }
 
   bool
   Holding() {
     std::unique_lock<mullion::mutex> lock(held_mutex_);
-    return holding_ || gate_->closed;
+    return !held_.empty() || gate_->closed;
   }
 
   bool
@@ -691,23 +573,25 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       held_changed_.wait(lock, [&] { return held_stop_ || !held_.empty(); });
       if (held_stop_)
         return;
-      // the deque is the lock's: the work is taken out of it before it runs, and its place stays until it is done
-      auto item = std::move(held_.front());
+      // keep the place until its work ends. nobody can append releases to the batch we took.
+      auto item = std::exchange(held_.front(), {});
       std::vector<char> boundaries;
-      if (item.is_execute) {
-        boundaries.assign(item.recorded.size(), 0);
+      if (auto *lists = std::get_if<Execute>(&item)) {
+        boundaries.assign(lists->recorded.size(), 0);
         // coalesce consecutive ExecuteCommandLists calls into one Metal command buffer while preserving the D3D12
         // ordering boundary between each call
-        while (held_.size() > 1 && held_[1].is_execute && !held_[1].checks && !item.checks) {
-          auto &next = held_[1];
+        while (held_.size() > 1 && std::holds_alternative<Execute>(held_[1])) {
+          auto &next = std::get<Execute>(held_[1]);
+          if (next.checks || lists->checks)
+            break;
           if (!next.recorded.empty()) {
-            size_t first = item.recorded.size();
-            item.recorded.insert(item.recorded.end(), next.recorded.begin(), next.recorded.end());
-            item.allocators.insert(
-                item.allocators.end(), std::make_move_iterator(next.allocators.begin()),
+            size_t first = lists->recorded.size();
+            lists->recorded.insert(lists->recorded.end(), next.recorded.begin(), next.recorded.end());
+            lists->allocators.insert(
+                lists->allocators.end(), std::make_move_iterator(next.allocators.begin()),
                 std::make_move_iterator(next.allocators.end())
             );
-            boundaries.resize(item.recorded.size(), 0);
+            boundaries.resize(lists->recorded.size(), 0);
             boundaries[first] = 1;
           }
           held_.erase(held_.begin() + 1);
@@ -715,27 +599,33 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       }
       lock.unlock();
       Trace("held work starts");
-      if (item.is_execute) {
-        auto began = profile_ ? diag::Now() : 0;
-        if (item.checks)
-          item.checks->commit_began = GetTickCount64();
-        auto timed = item.checks;
-        Commit(item.recorded, std::move(item.allocators), boundaries, std::move(item.checks));
-        if (timed)
-          timed->commit_ended = GetTickCount64();
-        if (profile_)
-          diag::Write(diag::Line("span", "execute", item.recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
-      } else {
-        item.other();
-      }
+      std::visit([&](auto &work) {
+        using T = std::decay_t<decltype(work)>;
+        if constexpr (std::is_same_v<T, Execute>) {
+          auto began = profile_ ? diag::Now() : 0;
+          auto checks = work.checks;
+          if (checks)
+            checks->commit_began = GetTickCount64();
+          Commit(work.recorded, std::move(work.allocators), boundaries, std::move(work.checks));
+          if (checks)
+            checks->commit_ended = GetTickCount64();
+          if (profile_)
+            diag::Write(diag::Line("span", "execute", work.recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
+        } else if constexpr (std::is_same_v<T, Releases>) {
+          // destruction can reenter this queue, even when the work has already completed
+          std::function<void()> keeps = [kept = std::move(work)] {};
+          std::lock_guard<mullion::mutex> commit(mutex_commit_);
+          retired_.Expect(inflight_cmdbuf_seq_ - 1, std::move(keeps));
+        } else {
+          work();
+        }
+      }, item);
       item = {};
       lock.lock();
       held_.pop_front();
       Trace("held work done, ", held_.size(), " left");
-      if (held_.empty()) {
-        holding_ = false;
+      if (held_.empty())
         held_changed_.notify_all();
-      }
     }
   }
 
@@ -766,11 +656,24 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // read in one removes the device, as one read before the fences would have
   mullion::mutex feedback_mutex_;
   std::vector<std::pair<WMT::Reference<MetalCommandBuffer>, uint64_t>> unsettled_;
+  // Metal 4: commit feedbacks the queue's handler has counted, as last read here
+  uint64_t feedback_received_ = 0, feedback_errors_ = 0;
 
-  // reads what feedback has come, all of it when `wait`
+  // reads what feedback has come, all of it when `wait`. on Metal 4 the queue's counts say whether anything has
+  // come and whether anything failed: with neither, there is nothing to read, and no buffer is waited for
   void
   SettleFeedback(bool wait) {
     std::lock_guard lock(feedback_mutex_);
+    if constexpr (Metal4) {
+      auto counts = queue_.feedbackCounts();
+      if (counts.received == feedback_received_ && (!wait || counts.errors == feedback_errors_))
+        return;
+      feedback_received_ = counts.received;
+      // no new failure: what has arrived settles below, the rest is left for the next read
+      if (wait && counts.errors == feedback_errors_)
+        wait = false;
+      feedback_errors_ = std::max(feedback_errors_, counts.errors);
+    }
     std::erase_if(unsettled_, [&](auto &unsettled) {
       auto &[cmdbuf, seq] = unsettled;
       if (wait)
@@ -814,17 +717,13 @@ public:
   // takes no lock a submission holds
   void
   Outlast(const std::shared_ptr<void> &kept) {
-    {
-      std::unique_lock<mullion::mutex> lock(held_mutex_);
-      if (!holding_ && !gate_->closed && !inflight_cmdbuf_count_.load())
-        return;
-    }
-    Hold([this, kept]() mutable {
-      // ends after the lock, where the work has completed already
-      std::function<void()> keeps = [kept = std::move(kept)] {};
-      std::lock_guard<mullion::mutex> lock(mutex_commit_);
-      retired_.Expect(inflight_cmdbuf_seq_ - 1, std::move(keeps));
-    }, true);
+    std::lock_guard<mullion::mutex> lock(held_mutex_);
+    if (held_.empty() && !gate_->closed && !inflight_cmdbuf_count_.load())
+      return;
+    // consecutive releases follow the same work and need only one wait
+    if (held_.empty() || !std::holds_alternative<Releases>(held_.back()))
+      PushHeld(Releases{});
+    std::get<Releases>(held_.back()).push_back(kept);
   }
 
 private:
@@ -952,7 +851,7 @@ private:
     // how many encoders of each kind it has, and whether it presents: what a report of one that does not complete says
     std::array<uint16_t, kEncoderTypes> encoders{};
     bool presents = false;
-    // Metal 3: the buffer signals its slot's event after its work (EventWait); and whether what the completion thread
+    // Metal 3: the buffer signals its slot's event after its work; and whether what the completion thread
     // reads of it needs Metal to have completed it, not only the GPU its work (a dumped frame reads its status)
     bool signals = false, settles = false;
     diag::DebugGroups groups{};
@@ -1235,10 +1134,10 @@ private:
       inflight = {};
       // what feedback has come of the command buffers before, without waiting for more: this one's completion is not
       // held behind it. what is still to come is read at the next one, or by GetDeviceRemovedReason, which waits for
-      // it. before the fences: a command buffer keeps what its passes used until it is settled, and an application
+      // it only when the queue's counts say a buffer failed. before the fences: a command buffer keeps what it
+      // used until it is settled, and an application
       // that sees its fence reached takes what it released before as given back (d3d12_copy_memory)
-      if (Metal4 || EventWait())
-        SettleFeedback(false);
+      SettleFeedback(false);
       retired_.Reach(internal_seq);
 
       inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
@@ -1289,7 +1188,7 @@ private:
     End() {
       auto ended = inflight->cmdbuf;
       if constexpr (!Metal4)
-        if (EventWait() && (++queue->ends_since_signal_ == queue->ends_between_signals_ || inflight->presents)) {
+        if ((++queue->ends_since_signal_ == queue->ends_between_signals_ || inflight->presents)) {
           // last, after all the buffer's work; the slot is the sequence number's until it retires
           auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
           ended.encodeSignalEvent(queue->slot_events_[seq % kCommandQueueSize], seq);
@@ -1334,7 +1233,7 @@ private:
     void
     OrderAliases() {
       if constexpr (Metal4) {
-        inflight->cmdbuf.orderAliases(AliasesInside());
+        inflight->cmdbuf.orderAliases(true);
         // and again at each command buffer after it, until a pass has taken it: one that ends first, or that is only a
         // queue's wait, has no encoder to begin with the barrier
         queue->order_aliases_ = true;
@@ -1467,8 +1366,7 @@ public:
       alias_event_ = metal_device.newSharedEvent();
       if (!alias_event_)
         return E_OUTOFMEMORY;
-      if (EventWait())
-        for (auto &event : slot_events_)
+      for (auto &event : slot_events_)
           if (!(event = metal_device.newSharedEvent()))
             return E_OUTOFMEMORY;
     }
@@ -1679,10 +1577,10 @@ public:
     });
   };
 
-  // overlays hook ExecuteCommandLists and Signal to find the queue they draw with and to follow its frames: the Social
-  // Club overlay of GTA V Enhanced (SocialClubD3D12Renderer.dll) detours both with MinHook, writing an x86 jump over their
-  // start. In an x86_64 process on ARM64EC that lands on ARM64 code, and GTA crashed at its first frames; a hybrid
-  // patchable function gives it an x64 entry to patch.
+  // overlays (Streamline, capture layers, the Social Club overlay of GTA V Enhanced) detour ExecuteCommandLists
+  // and Signal with MinHook, writing an x86 jump over their start. In an x86_64 process on ARM64EC that must land
+  // on an x64 entry, not on ARM64 code: a hybrid patchable function gives it one, as Present and
+  // ResolveSubresource have
   MULLION_HOTPATCHABLE
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
@@ -1723,7 +1621,7 @@ public:
       }
     }
     // the queue's thread encodes the lists, so the application's thread goes on recording
-    HoldExecute(std::move(recorded), std::move(allocators), std::move(checks));
+    Hold(Execute{std::move(recorded), std::move(allocators), std::move(checks)}, true);
     Trace("ExecuteCommandLists returns");
   }
 
@@ -2069,7 +1967,8 @@ public:
           // GPU memory, read once the work so far has run
           auto read = [&](D3D12_GPU_VIRTUAL_ADDRESS address, uint64_t length) {
             uint64_t offset;
-            auto allocation = device_->LookupBufferByVA(address, &offset);
+            BufferAliases aliases;
+            auto allocation = device_->LookupBufferByVA(address, &offset, aliases);
             WMTBufferInfo info{length, WMTResourceStorageModeShared};
             auto staging = device_->GetMTLDevice().newBuffer(info);
             if (diag::trace_encoders)
@@ -2283,8 +2182,6 @@ public:
           color_info.texture = color_data.attachment.texture();
           color_info.load_action = color_data.load_action;
           color_info.store_action = color_data.store_action;
-          if (memoryless_report::Enabled())
-            memoryless_report::Observe(color_data.attachment.texture(), color_data.load_action, color_data.store_action);
           color_info.level = color_data.level;
           color_info.slice = color_data.slice;
           color_info.depth_plane = color_data.depth_plane;
@@ -2300,8 +2197,6 @@ public:
           depth_info.texture = depth_data.attachment.texture();
           depth_info.load_action = depth_data.load_action;
           depth_info.store_action = depth_data.store_action;
-          if (memoryless_report::Enabled())
-            memoryless_report::Observe(depth_data.attachment.texture(), depth_data.load_action, depth_data.store_action);
           depth_info.level = depth_data.level;
           depth_info.slice = depth_data.slice;
           depth_info.depth_plane = depth_data.depth_plane;
@@ -2328,8 +2223,6 @@ public:
         // a slot is zero until the one pass that counts in it does (VisibilitySlot)
         render_pass_info.visibility_accumulate = true;
       }
-      if (fusion_report::Enabled())
-        fusion_report::Observe(render_pass_info);
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {
         each(data);
@@ -2473,6 +2366,13 @@ public:
       auto data = static_cast<BlitEncoderData *>(current);
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Blit]++;
+      if constexpr (Metal4) {
+        cmdbuf.encodeComputePass(
+            attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
+            std::array{std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Blit)}, sync.update
+        );
+        break;
+      }
       auto encoder = attachment.sample_buffer ? cmdbuf.blitCommandEncoderWithSampleBuffers(&attachment, 1)
                                               : cmdbuf.blitCommandEncoder();
       wait(encoder);
@@ -2484,6 +2384,25 @@ public:
       auto data = static_cast<ComputeEncoderData *>(current);
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Compute]++;
+      // Metal 4: a pass with no label is one call of the bridge's (encodeComputePass)
+      if constexpr (Metal4)
+        if (!record_totals_ && !trace::Heavy(trace::Pass)) {
+          wmtcmd_compute_setbuffer binding{};
+          bool bind = sparse_mappings || data->rays;
+          if (bind) {
+            inflight.sparse_mappings = sparse_mappings;
+            binding.type = WMTComputeCommandSetBuffer;
+            binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
+            binding.index = kSparseBufferArgumentIndex;
+          }
+          cmdbuf.encodeComputePass(
+              attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
+              std::array{std::pair<const void *, uint32_t>(bind ? &binding : nullptr, WMTMetal4Compute),
+                         std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Compute)},
+              sync.update
+          );
+          break;
+        }
       bool concurrent = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
       auto encoder = attachment.sample_buffer ? cmdbuf.computeCommandEncoder(attachment, concurrent)
                                               : cmdbuf.computeCommandEncoder(concurrent);

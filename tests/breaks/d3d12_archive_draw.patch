@@ -2,7 +2,7 @@
 # family native
 --- a/src/d3d12/d3d12_device.hpp
 +++ b/src/d3d12/d3d12_device.hpp
-@@ -949,8 +949,7 @@
+@@ -1017,8 +1017,7 @@
    // or not (macOS 27.3)
    void
    Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
@@ -10,5 +10,5 @@
 -      DeferredPipeline::Queue(std::move(pipeline));
 +    DeferredPipeline::Queue(std::move(pipeline));
    }
-   // Metal 4's flexible pipelines (MULLION_D3D12_FLEXIBLE=1 turns them on): one pipeline of each state but its targets'
-   // formats, write masks and blending, compiled once while a pipeline holds it, and its specializations to those
+ 
+   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and

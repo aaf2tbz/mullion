@@ -111,6 +111,32 @@ enum class TessellatorOutputPrimitive {
   triangle_ccw,
 };
 
+// an atomic's binary operation, as the AIR builder takes it
+inline llvm::AtomicRMWInst::BinOp
+to_air_binop(AtomicBinaryOp op) {
+  switch (op) {
+  case AtomicBinaryOp::And:
+    return llvm::AtomicRMWInst::And;
+  case AtomicBinaryOp::Or:
+    return llvm::AtomicRMWInst::Or;
+  case AtomicBinaryOp::Xor:
+    return llvm::AtomicRMWInst::Xor;
+  case AtomicBinaryOp::Add:
+    return llvm::AtomicRMWInst::Add;
+  case AtomicBinaryOp::IMax:
+    return llvm::AtomicRMWInst::Max;
+  case AtomicBinaryOp::IMin:
+    return llvm::AtomicRMWInst::Min;
+  case AtomicBinaryOp::UMax:
+    return llvm::AtomicRMWInst::UMax;
+  case AtomicBinaryOp::UMin:
+    return llvm::AtomicRMWInst::UMin;
+  case AtomicBinaryOp::Xchg:
+    return llvm::AtomicRMWInst::Xchg;
+  }
+  llvm_unreachable("unhandled atomic binary op");
+}
+
 class Converter {
 public:
   Converter(llvm::air::AIRBuilder &air, context &ctx_legacy, io_binding_map &res_legacy) :
@@ -231,19 +257,6 @@ public:
   }
 
   void StoreFeedback(const std::optional<DstOperand> &Feedback, llvm::Value *Residency);
-
-  void
-  StoreOperandVec4(const DstOperand &DstOp, llvm::Value *ValueVec4, bool Saturate = false) {
-    std::visit(
-        [=, this](auto &DstOp) {
-          auto Value_ = ValueVec4;
-          if (DstOp._.write_type == OperandDataType::Float && Saturate)
-            Value_ = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, ValueVec4);
-          this->StoreOperand(DstOp, this->MaskSwizzle(Value_, DstOp._.mask));
-        },
-        DstOp
-    );
-  }
 
   /* Instructions */
 
@@ -791,6 +804,14 @@ public:
 
   llvm::Value *ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata);
 
+  // an operand in the form a sampler of this texture kind takes it: its X in a vec2 for a 1D kind, its XY
+  // or XYZ components otherwise; null for a kind that takes no sample address here
+  llvm::Value *LoadSampleForm(const TextureResourceHandle &Tex, const SrcOperand &operand);
+  // a sample address's array index component, clamped; null for a kind with no array index
+  llvm::Value *LoadSampleArrayIndex(const TextureResourceHandle &Tex, const SrcOperand &address);
+  // whether a texture kind samples through a cube sampler handle
+  bool IsCubeSample(const TextureResourceHandle &Tex);
+
 
   // `Domain`: quad, triangle or isoline. `Capacity`: the workloads `DataPtr` has room for. `GroupsPtr`: where
   // groups of workloads of at most `GroupLimit` vertices begin (null and 0: no groups). `TessFactors`: the inside's,
@@ -863,19 +884,6 @@ public:
 
   [[nodiscard]]
   std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);
-
-  bool
-  IsConstantZero(llvm::Value *Value) const {
-    // null, or a floating-point zero of either sign
-    auto Constant = llvm::dyn_cast<llvm::Constant>(Value);
-    auto FP = llvm::dyn_cast_or_null<llvm::ConstantFP>(Value);
-    return Constant && (Constant->isNullValue() || (FP && FP->isZero()));
-  }
-
-  bool
-  IsInfinity(llvm::Value *Value) const {
-    return llvm::isa<llvm::ConstantFP>(Value) && llvm::cast<llvm::ConstantFP>(Value)->isInfinity();
-  }
 
   bool SupportsMemoryCoherency() const;
   bool SupportsNonExecutionBarrier() const;

@@ -27,18 +27,6 @@
 
 namespace mullion {
 
-inline std::size_t
-align_forward_adjustment(const void *const ptr, const std::size_t &alignment) noexcept {
-  const auto iptr = reinterpret_cast<std::uintptr_t>(ptr);
-  const auto aligned = (iptr - 1u + alignment) & -alignment;
-  return aligned - iptr;
-}
-
-inline void *
-ptr_add(const void *const p, const std::uintptr_t &amount) noexcept {
-  return reinterpret_cast<void *>(reinterpret_cast<std::uintptr_t>(p) + amount);
-}
-
 struct IndirectComputeCommandData {
   uint64_t cmd_buf;
   uint64_t max_count;
@@ -266,12 +254,13 @@ private:
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs_;
 
   WMT::Reference<WMT::ComputePipelineState> d24_copy_pso_[2];
-  RGB32Copy<MTLD3D12CommandAllocatorImpl> rgb32_copy_{*this};
+  RGB32Copy<MTLD3D12CommandAllocatorImpl, WMTComputeCommandSetScratch> rgb32_copy_{*this};
   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
   // a UAV clear joins the open compute pass, behind and before memory barriers, instead of a pass of its own
   // (startComputePass, endPass)
   bool share_compute_ = false;
   std::vector<Rc<Buffer>> sparse_clear_texels_;
+  BufferAliases buffer_aliases_;
   WMT::Reference<WMT::ComputePipelineState> sparse_clear_pso_;
   TranscodeFeedback<MTLD3D12CommandAllocatorImpl> transcode_feedback_;
   ClearRTV<MTLD3D12CommandAllocatorImpl> clear_rtv_;
@@ -376,8 +365,12 @@ public:
   InvalidateCurrentPass() {
     if (!encoder_current)
       return;
-    if (encoder_current->type == EncoderType::Render && static_cast<RenderEncoderData *>(encoder_current)->statistics)
-      FinishStatistics(static_cast<RenderEncoderData *>(encoder_current));
+    if (encoder_current->type == EncoderType::Render) {
+      auto render = static_cast<RenderEncoderData *>(encoder_current);
+      if (render->statistics)
+        FinishStatistics(render);
+      render->previous = encoder_last;
+    }
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
     encoder_count_++;

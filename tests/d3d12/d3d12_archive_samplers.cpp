@@ -5,7 +5,7 @@
 // them by. the first device makes the sampler, then the pipeline, and draws with it (MULLION_SHADER_CACHE_PATH). the
 // second makes the pipeline first, as a replay of the recorded pipelines does (MULLION_PIPELINE_REPLAY), then the
 // sampler: its draw makes one Metal pipeline, the archive's, where one that started with no sampler known makes two.
-// the creations are the bridge's call counts (WMTDiagCallTotals)
+// the creations are the bridge's call counts (WMTDiagTakeCalls)
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <cstring>
@@ -148,11 +148,11 @@ main(int argc, char **argv) {
     return printf("failed: no second device\n"), 1;
   auto winemetal = GetModuleHandleA("winemetal.dll");
   ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
-  auto totals = (decltype(&WMTDiagCallTotals))GetProcAddress(winemetal, "WMTDiagCallTotals");
+  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
   // the Metal pipelines made since the last count
   auto made = [&] {
     static WMTDiagCall calls[WMTUnixCallCount];
-    totals(calls);
+    totals(calls, WMTUnixCallCount);
     uint64_t count = 0;
     for (auto &[number, ticks, name] : calls)
       if (name && !strcmp(name, "MTLDevice_newRenderPipelineState"))
