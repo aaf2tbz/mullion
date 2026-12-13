@@ -190,6 +190,11 @@ emptied, in the background at a program's start ([`cache.c`](../src/winemetal/un
 which archive entries a program used (`archiveUsage.db` in that folder) has a fixed size of 1 MB and is never trimmed:
 it is removed at a start that finds it nearly full, before Metal logs `MDB_MAP_FULL` at every write to it.
 
+Metal holds that cache to about 1 GB a program and drops the rest, so compiled D3D12 pipelines are also kept in archive
+files in Mullion's own cache folder (`pipelines_*.metallib`). Metal reads a whole archive file into the program's
+memory to use it, so the cache records which file holds each pipeline, and only the files in use are open, up to 16 at
+once and 4 when macOS is short of memory ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), `ArchiveShards`).
+
 **MetalFX.** A D3D12 temporal scaler (DLSS) is made on a thread of its own, where it also scales one frame of its
 own: MetalFX loads and compiles what a scaler needs at its first frame, which takes from a fraction of a second to
 minutes on a system short of memory, and held the game for as long. Until the scaler is ready the frames are
@@ -221,6 +226,9 @@ it:
 - `MULLION_PIPELINE_REPLAY` (or `=N`, the threads) writes what each D3D12 pipeline is made of to the shader cache,
   and makes them all again on background threads when a later run creates its device, so a pipeline created during
   play is made from the cache and the archive ([`d3d12_pipeline_replay.cpp`](../src/d3d12/d3d12_pipeline_replay.cpp)).
+  It leaves out the pipelines the archive has, waits while the game compiles or the archive has much to write, and
+  stops when macOS is short of memory. The cache also keeps what the game's samplers need of its
+  shaders, so the pipelines made before the game has a sampler are the ones it asks for after.
 - `MULLION_SPECIALIZE` (or `=N`, the draws) gives a D3D12 pipeline drawn 256 (N) times in a row with the same root
   constants for its pixel shader a pipeline that reads them as constants, which the optimizer folds. It is made on a
   compile thread only when no pipeline a draw waits for is queued, `MULLION_BACKGROUND_COMPILE_THREADS` (1) at a time;

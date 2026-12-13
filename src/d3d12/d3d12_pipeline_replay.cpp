@@ -1,5 +1,7 @@
 #include "d3d12_pipeline.hpp"
 #include "d3d12_device.hpp"
+#include "d3d12_deferred_pipeline.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_qos.hpp"
 #include "mullion_shader_cache.hpp"
 #include "log/log.hpp"
@@ -13,13 +15,18 @@
 // made of (its description, shaders and root signature), and the first device of a later run makes them all again on
 // background threads as it starts, which leaves their converted functions in the cache and their Metal pipelines in
 // the pipeline archive: a pipeline the program creates during play is then made from those, not compiled. The
-// records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal
+// records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal.
+// it is for the launches after this one and yields to this one: a pipeline the archive holds is left out, the others
+// wait while the application compiles its own (Metal has one compiler service: Phantom Blade Zero's first frame of play
+// took 17 s beside 3 threads of replay) and for the archive's thread to keep up, and none is made once macOS is short
+// of memory. what is left is made by a later launch
 namespace mullion::replay {
 
 namespace {
 
 constexpr char kRecordMagic[] = "REPLAYPS";
 constexpr char kListMagic[] = "REPLAYLS";
+constexpr char kSamplersMagic[] = "SAMPLERS";
 constexpr uint32_t kFormat = 1;
 // a list part holds this many keys: each new pipeline writes the part it lands in again, not the whole list
 constexpr uint32_t kPart = 256;
@@ -40,6 +47,11 @@ PartKey(uint32_t part) {
   h.update(kListMagic, sizeof(kListMagic));
   h.update(part);
   return h.final();
+}
+
+Sha1Digest
+SamplersKey() {
+  return Sha1HashState::compute(kSamplersMagic, sizeof(kSamplersMagic));
 }
 
 struct Writer {
@@ -264,7 +276,9 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
     if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
       return false;
     // its Metal pipeline is compiled here, and goes to the archive
-    static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitPipeline();
+    auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
+    if (!device->InArchive(pipeline->archive_key))
+      pipeline->WaitPipeline();
     return true;
   }
   if (!r.ok || r.at != r.end)
@@ -274,6 +288,17 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
     return false;
   static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
   return true;
+}
+
+// waits until a pipeline may be made: false once macOS is short of memory
+bool
+Turn(MTLD3D12Device *device) {
+  while (DeferredPipeline::ApplicationCompiles() || !device->ArchiveHasRoom()) {
+    if (memory::Pressure() >= 2)
+      return false;
+    Sleep(100);
+  }
+  return memory::Pressure() < 2;
 }
 
 } // namespace
@@ -315,6 +340,47 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
   }
 }
 
+namespace {
+// the program's sampler emulations, read once from its cache
+struct {
+  mullion::mutex mutex;
+  bool loaded = false;
+  uint32_t known = 0;
+} samplers;
+
+void
+LoadSamplerEmulations(MTLD3D12Device *device) {
+  if (samplers.loaded)
+    return;
+  samplers.loaded = true;
+  auto reader = Cache(device).getReader();
+  auto stored = reader ? reader.get(SamplersKey()) : WMT::Reference<WMT::DispatchData>();
+  uint32_t known = 0;
+  if (stored && stored.getBytes(nullptr, 0) == sizeof(known)) {
+    stored.getBytes(&known, sizeof(known));
+    samplers.known = known & MTLD3D12Device::kSamplerEmulations;
+  }
+}
+} // namespace
+
+unsigned
+SamplerEmulations(MTLD3D12Device *device) {
+  std::lock_guard lock(samplers.mutex);
+  LoadSamplerEmulations(device);
+  return samplers.known;
+}
+
+void
+KeepSamplerEmulations(MTLD3D12Device *device, unsigned emulations) {
+  std::lock_guard lock(samplers.mutex);
+  LoadSamplerEmulations(device);
+  if (!(emulations & ~samplers.known))
+    return;
+  samplers.known |= emulations;
+  if (auto writer = Cache(device).getWriter())
+    writer.set(SamplersKey(), WMT::MakeDispatchData(&samplers.known, sizeof(samplers.known)));
+}
+
 void
 Prebuild(MTLD3D12Device *device) {
   static std::atomic<bool> started{false};
@@ -339,6 +405,7 @@ Prebuild(MTLD3D12Device *device) {
     threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
   auto next = std::make_shared<std::atomic<size_t>>(0);
   auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
+  auto kept = std::make_shared<std::atomic<size_t>>(0);
   auto running = std::make_shared<std::atomic<int>>(threads);
   WARN("MULLION_PIPELINE_REPLAY: making ", keys->size(), " recorded pipelines on ", threads, " threads");
   Com<MTLD3D12Device> held = device;
@@ -347,8 +414,15 @@ Prebuild(MTLD3D12Device *device) {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
       WMTSetThreadQoS(0);
       replaying = true;
+      DeferredPipeline::EnterBackground();
       auto start = std::chrono::steady_clock::now();
       for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
+        if (held->InArchive((*keys)[at])) {
+          kept->fetch_add(1);
+          continue;
+        }
+        if (!Turn(held.ptr()))
+          break;
         auto stored = Cache(held.ptr()).getReader().get(RecordKey((*keys)[at]));
         bool ok = false;
         if (stored) {
@@ -365,7 +439,8 @@ Prebuild(MTLD3D12Device *device) {
         (ok ? made : failed)->fetch_add(1);
       }
       if (running->fetch_sub(1) == 1)
-        WARN("MULLION_PIPELINE_REPLAY: made ", made->load(), " pipelines, ", failed->load(), " failed, in ",
+        WARN("MULLION_PIPELINE_REPLAY: made ", made->load(), " pipelines, ", failed->load(), " failed, ",
+             kept->load(), " archived already, of ", keys->size(), ", in ",
              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
              " ms");
     }).detach();

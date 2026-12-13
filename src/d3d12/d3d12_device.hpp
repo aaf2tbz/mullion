@@ -37,6 +37,7 @@
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_memory.hpp"
+#include "mullion_shader_cache.hpp"
 #include "mullion_texture.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
@@ -852,7 +853,11 @@ public:
   // it (MTLD3D12PipelineState::left_out)
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
                                                  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
+  // it starts with what the program's samplers needed in the runs before (replay::SamplerEmulations): a game makes
+  // most pipelines after its samplers, and those the replay makes before them have to be the same ones. a pipeline
+  // made before the sampler that needs more is also made twice (MTLD3D12PipelineState::Fuller)
   std::atomic<unsigned> sampler_emulations{0};
+  void NeedSamplerEmulations(unsigned emulations);
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {
     mullion::shared_mutex mutex;
@@ -890,35 +895,56 @@ public:
   template <typename Info, typename Make>
   auto
   Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
-    std::shared_lock lock(archive_lock);
-    auto archives = PipelineArchives();
-    if (archives.empty())
+    if (!KeepsArchive())
       return make(info, error);
-    info.binary_archives_for_lookup.set(archives.data());
-    info.num_binary_archives_for_lookup = archives.size();
-    info.fail_on_binary_archive_miss = true;
-    if (auto found = make(info, error))
-      return found;
-    // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup
-    // behind it for a whole compile (a shared lock waits while a whole one is waited for)
-    lock.unlock();
+    // the files recorded to hold it, each open until the lookup is over
+    auto shards = ArchiveShards(pipeline);
+    if (!shards.empty()) {
+      std::vector<obj_handle_t> archives;
+      for (auto &shard : shards)
+        archives.push_back(shard->archive.handle);
+      info.binary_archives_for_lookup.set(archives.data());
+      info.num_binary_archives_for_lookup = archives.size();
+      info.fail_on_binary_archive_miss = true;
+      if (auto found = make(info, error))
+        return found;
+    }
     // Compiling the miss with the same archives can make Metal release a binary entry twice at teardown.
     info.fail_on_binary_archive_miss = false;
     info.num_binary_archives_for_lookup = 0;
     info.binary_archives_for_lookup.set(nullptr);
-    info.keep_for_binary_archive = true;
+    // not kept when as many wait for the archive's thread as may
+    info.keep_for_binary_archive = shards.size() < ShaderCache::kMaxArchivedIn && TakeArchivePlace();
     error = {};
     auto made = make(info, error);
-    if (made)
-      ArchivePipeline(made, pipeline);
+    if (info.keep_for_binary_archive) {
+      if (made)
+        ArchivePipeline(made, pipeline);
+      else
+        LeaveArchivePlace();
+    }
     return made;
   }
-  // the device's archive in shards, the last one added to, opened on a compile thread when the device is made; none
-  // without a shader cache (ShaderCacheDirectory)
-  virtual std::span<const obj_handle_t> PipelineArchives() = 0;
+  // a file of the archive, opened by the first lookup that names it
+  struct ArchiveShard {
+    uint64_t file;
+    std::once_flag opened;
+    WMT::Reference<WMT::BinaryArchive> archive;
+  };
+  // whether pipelines are archived: not without a shader cache (ShaderCacheDirectory)
+  virtual bool KeepsArchive() = 0;
+  // the archive's files that hold Metal pipelines of a D3D12 pipeline of this key, opened; those Metal cannot read are
+  // left out
+  virtual std::vector<std::shared_ptr<ArchiveShard>> ArchiveShards(const Sha1Digest &key) = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
   virtual void ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) = 0;
+  // a place among the pipelines that wait for the archive's thread, for one about to be made to go there: false when
+  // all are taken. ArchivePipeline passes it on, and LeaveArchivePlace gives it back when no pipeline was made
+  virtual bool TakeArchivePlace() = 0;
+  virtual void LeaveArchivePlace() = 0;
+  // whether fewer than half of the places are taken, for a pipeline that is made only to be archived
+  virtual bool ArchiveHasRoom() = 0;
   // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
   virtual bool InArchive(const Sha1Digest &key) = 0;
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
@@ -930,8 +956,6 @@ public:
     if (!InArchive(key))
       DeferredPipeline::Queue(std::move(pipeline));
   }
-  // pipelines are looked up under it shared, and the archive is written under it whole
-  mullion::shared_mutex archive_lock;
   // Metal 4's flexible pipelines (MULLION_D3D12_FLEXIBLE=1 turns them on): one pipeline of each state but its targets'
   // formats, write masks and blending, compiled once while a pipeline holds it, and its specializations to those
   struct Flexible {
@@ -1029,6 +1053,9 @@ public:
 
   // the width of the GPU's SIMD groups, which run D3D12's waves
   virtual uint32_t GetSIMDWidth() = 0;
+  // the GPU by its model, for what is kept past the process: its registry ID is another one after each restart of the
+  // Mac, so that converted shaders kept under it were all converted again
+  virtual uint64_t GetGPUModel() = 0;
   // later GPU errors must not replace the original removal reason (ID3D12Device::GetDeviceRemovedReason)
   virtual void LoseDevice(HRESULT Reason = DXGI_ERROR_DEVICE_HUNG) = 0;
   // the removal reason as it is, for Mullion's own checks. GetDeviceRemovedReason first reads what Metal said of the
