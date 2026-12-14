@@ -7727,7 +7727,7 @@ public:
     pass->props = WMTFXTemporalScalerProps{
         content_width,
         content_height,
-        bool(pDesc->InReset) || std::exchange(cache->fresh, false),
+        std::exchange(cache->fresh, false) || pDesc->InReset,
         bool(pDesc->DepthReversed),
         motion_pass ? 1.0f : pDesc->MotionVectorScaleX,
         motion_pass ? 1.0f : pDesc->MotionVectorScaleY,
@@ -7996,7 +7996,7 @@ public:
     args.aspect_ratio = pDesc->AspectRatio;
     args.jitter_offset_x = pDesc->JitterOffsetX;
     args.jitter_offset_y = pDesc->JitterOffsetY;
-    args.reset = pDesc->InReset || std::exchange(cache->interpolator_fresh, false);
+    args.reset = std::exchange(cache->interpolator_fresh, false) || pDesc->InReset;
     args.depth_reversed = pDesc->DepthReversed;
     args.ui_composited = ui && pDesc->UIComposited;
     memcpy(args.world_to_view, pDesc->WorldToView, sizeof(args.world_to_view));
