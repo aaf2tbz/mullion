@@ -1162,6 +1162,11 @@ public:
   ) {
     MTL4CommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence, content_width, content_height);
   }
+  // resolve a counter heap's entries into a buffer on the GPU, in this buffer's order
+  void
+  resolveCounterHeap(CounterSampleBuffer heap, uint32_t start, uint32_t len, Buffer buffer, uint64_t offset) {
+    MTL4CommandBuffer_resolveCounterHeap(handle, heap, start, len, buffer, offset);
+  }
   void
   encodeTemporalScale(
       FXTemporalScaler scaler, Texture color, Texture output, Texture depth, Texture motion, Texture exposure,

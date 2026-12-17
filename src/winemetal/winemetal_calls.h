@@ -295,7 +295,8 @@
       [(id<MTLDevice>)params->handle maxBufferLength])                                                                \
   X(MTLDevice_newBufferMapped)                                                                                         \
   X(MTL4CommandBuffer_encodeRenderPass)                                                                                \
-  X(WMTGetScreenTiming)
+  X(WMTGetScreenTiming)                                                                                                \
+  X(MTL4CommandBuffer_resolveCounterHeap)
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,
