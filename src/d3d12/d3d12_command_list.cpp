@@ -1290,7 +1290,7 @@ public:
           stays = true;
           continue;
         }
-        if (color->load_action == WMTLoadActionLoad) {
+        if (color->load_action != WMTLoadActionClear) {
           color->load_action = WMTLoadActionClear;
           color->clear_color = cleared.clear_color;
         }
@@ -1301,11 +1301,11 @@ public:
         if (!is_kept(textures.back()) && !render->dsv_readonly_flags &&
             (!clear->depth.attachment || clear->depth.attachment == render->depth.attachment) &&
             (!clear->stencil.attachment || clear->stencil.attachment == render->stencil.attachment)) {
-          if (clear->depth.attachment && render->depth.load_action == WMTLoadActionLoad) {
+          if (clear->depth.attachment && render->depth.load_action != WMTLoadActionClear) {
             render->depth.load_action = WMTLoadActionClear;
             render->depth.clear_depth = clear->depth.clear_depth;
           }
-          if (clear->stencil.attachment && render->stencil.load_action == WMTLoadActionLoad) {
+          if (clear->stencil.attachment && render->stencil.load_action != WMTLoadActionClear) {
             render->stencil.load_action = WMTLoadActionClear;
             render->stencil.clear_stencil = clear->stencil.clear_stencil;
           }
@@ -4489,6 +4489,9 @@ public:
     }
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures.back() = AttachmentDesc.Texture;
+    // Joining an existing clear pass leaves allocator_->encoder_last unchanged, so clear any prior DiscardResource
+    // entry for this allocation; otherwise the next render pass would treat the cleared view as DontCare.
+    std::erase(discarded_, AttachmentDesc.Texture->current());
     if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) {
       auto &rt = encoder_info->depth;
       rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
@@ -4571,6 +4574,9 @@ public:
     }
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures[slot] = AttachmentDesc.Texture;
+    // Joining an existing clear pass leaves allocator_->encoder_last unchanged, so clear any prior DiscardResource
+    // entry for this allocation; otherwise the next render pass would treat the cleared view as DontCare.
+    std::erase(discarded_, AttachmentDesc.Texture->current());
     auto &rt = encoder_info->colors[slot];
     rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
     rt.depth_plane = AttachmentDesc.DepthPlane;
