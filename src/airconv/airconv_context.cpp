@@ -1,3 +1,4 @@
+#include <optional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -507,13 +508,18 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     }
   };
   thread_local ThreadLocalPassPipelines tl_pipelines;
-  auto &FAM = tl_pipelines.FAM;
-  auto &MAM = tl_pipelines.MAM;
-  auto &PB = tl_pipelines.PB;
+  // a pass gate (DevPassGate) registers its callbacks on the instrumentation, which outlive the compile in the
+  // thread's pipelines: a compile with one has pipelines of its own
+  auto Gate = DevPassGate::fromEnvironment();
+  std::optional<ThreadLocalPassPipelines> gated_pipelines;
+  ThreadLocalPassPipelines &pipelines = Gate ? gated_pipelines.emplace() : tl_pipelines;
+  auto &FAM = pipelines.FAM;
+  auto &MAM = pipelines.MAM;
+  auto &PB = pipelines.PB;
   struct ClearGuard {
     ThreadLocalPassPipelines &p;
     ~ClearGuard() { p.clearAnalyses(); }
-  } clear_guard{tl_pipelines};
+  } clear_guard{pipelines};
 
   bool has_always_inline = false;
   bool has_internal_def = false;
@@ -636,12 +642,11 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // MPM.addPass(VerifierPass());
 
   // Optimize the IR!
-  auto Gate = DevPassGate::fromEnvironment();
   OptPassGateInstrumentation GateInstrumentation(M.getContext());
   if (Gate) {
     Gate->M = &M;
     M.getContext().setOptPassGate(*Gate);
-    GateInstrumentation.registerCallbacks(PIC);
+    GateInstrumentation.registerCallbacks(pipelines.PIC);
   }
   MPM.run(M, MAM);
 

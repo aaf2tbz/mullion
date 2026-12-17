@@ -12,7 +12,6 @@
 #endif
 
 #include "winemetal_calls.h"
-#include "winemetal_memory.h"
 
 #ifdef _WIN32
 #define WINEMETAL_IMPORT __declspec(dllimport)
