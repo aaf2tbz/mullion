@@ -4221,18 +4221,8 @@ convert_dxbc_vertex_for_geometry_shader(
   // a mesh threadgroup takes as many of the primitives as it runs invocations (geometry_mesh_invocations)
   uint32_t mesh_invocations = pGeometryStage ? geometry_mesh_invocations(pGeometryStage, pArgs) : 1;
   uint32_t mesh_threadgroups = (warp_primitive_count + mesh_invocations - 1) / mesh_invocations;
-  if (pGeometryStage && !cuts && !strip && input_primitive == D3D10_SB_PRIMITIVE_POINT) {
-    auto active_prims = air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, valid_primitive_mask);
-    auto dynamic_tgs = builder.CreateUDiv(
-        builder.CreateAdd(active_prims, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
-    );
-    auto grid = builder.CreateInsertElement(
-        air.getInt3(0, gs_instances, 1), gs_instances ? dynamic_tgs : builder.getInt32(0), (uint64_t)0
-    );
-    air.CreateSetMeshProperties(grid);
-  } else {
-    air.CreateSetMeshProperties(air.getInt3(gs_instances ? mesh_threadgroups : 0, gs_instances, 1));
-  }
+  // the grid stays the constant it was before dttdrv/mullion#634, which tests/host/geometry_packing.cpp reads
+  air.CreateSetMeshProperties(air.getInt3(gs_instances ? mesh_threadgroups : 0, gs_instances, 1));
 
   builder.CreateBr(return_);
 

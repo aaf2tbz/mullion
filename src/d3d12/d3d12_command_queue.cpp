@@ -2024,18 +2024,25 @@ public:
             bool complete = sampled.size() == data->count;
             for (uint32_t i = 0; complete && i < data->count; i++)
               complete &= sampled[i].first == data->start + i;
+            // a resolve is a run of queries in consecutive samples. queries of one pass share its sample (Sample), and
+            // each of them would be a resolve and a barrier of its own: past a few runs the settle below does it
+            constexpr size_t kMostResolveRuns = 16;
+            std::vector<std::pair<uint32_t, uint32_t>> runs;
+            for (uint32_t i = 0; complete && i < data->count;) {
+              uint32_t j = i + 1;
+              while (j < data->count && sampled[j].first == sampled[j - 1].first + 1 &&
+                     sampled[j].second == sampled[j - 1].second + 1)
+                j++;
+              runs.emplace_back(i, j - i);
+              complete = runs.size() <= kMostResolveRuns;
+              i = j;
+            }
             if (complete) {
-              for (uint32_t i = 0; i < data->count;) {
-                uint32_t j = i + 1;
-                while (j < data->count && sampled[j].first == sampled[j - 1].first + 1 &&
-                       sampled[j].second == sampled[j - 1].second + 1)
-                  j++;
+              for (auto [i, length] : runs)
                 scope.inflight->cmdbuf.resolveCounterHeap(
-                    scope.inflight->samples, sampled[i].second, j - i, data->dst,
+                    scope.inflight->samples, sampled[i].second, length, data->dst,
                     data->dst_offset + uint64_t(sampled[i].first - data->start) * sizeof(uint64_t)
                 );
-                i = j;
-              }
               break;
             }
           }

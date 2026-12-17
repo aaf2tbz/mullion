@@ -701,15 +701,23 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   info.gpu_resource_id = 0;
 
   // room for kIndexedCommands commands per indexed command of an ordinary pipeline: its draw, and past all the draws,
-  // its extra commands, should it have any (IndirectRenderCommandData::zeros, extras_claimed). cap extra headroom on
-  // large MaxCount so huge indirect buffers do not multiply Metal ICB memory by 4x; extras past icb_capacity clamp
+  // its extra commands, should it have any (IndirectRenderCommandData::zeros, extras_claimed). where Metal has no room
+  // for that many (its indirect command buffers share about 4 GB on a device), the extra headroom is capped instead,
+  // and extras past icb_capacity are left out
   constexpr size_t kMaxIndexedExtras = 16384;
   bool indexed = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-  size_t needed = indexed ? MaxCount + std::min<size_t>(MaxCount * (kIndexedCommands - 1), kMaxIndexedExtras) : MaxCount;
+  size_t needed = indexed ? MaxCount * kIndexedCommands : MaxCount;
+  size_t capped = indexed ? MaxCount + std::min<size_t>(MaxCount * (kIndexedCommands - 1), kMaxIndexedExtras) : MaxCount;
   uint64_t icb_capacity = MaxCount;
   WMT::IndirectCommandBuffer icb;
-  if (!draws)
+  if (!draws) {
+    bool was_exhausted = exhausted_;
     icb = AcquireICB(info, needed, WMTResourceStorageModePrivate, &icb_capacity);
+    if (!icb && capped < needed) {
+      exhausted_ = was_exhausted;
+      icb = AcquireICB(info, capped, WMTResourceStorageModePrivate, &icb_capacity);
+    }
+  }
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
   if (records_)
