@@ -893,6 +893,7 @@ struct MTLD3D12SamplerKeyHash {
 
 namespace replay {
 struct Recorder;
+bool Active();
 }
 
 class MTLD3D12Device : public ID3D12Device15 {
@@ -1015,10 +1016,11 @@ public:
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
   // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
   // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released
-  // or not (macOS 27.3)
+  // or not (macOS 27.3). during pipeline replay, the replay thread waits immediately anyway, so keep it lazy to avoid
+  // contending with draw-critical jobs on DeferredPipeline::Pool
   void
   Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
-    if (!InArchive(key))
+    if (!replay::Active() && !InArchive(key))
       DeferredPipeline::Queue(std::move(pipeline));
   }
 
