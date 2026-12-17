@@ -56,6 +56,9 @@ subdir('d3d10')
 if get_option('enable_nvapi')
   subdir('nvapi')
 endif
+if get_option('enable_d3d9')
+  subdir('d3d9')
+endif
 # the host's own tests build against the macOS LLVM, which a 32-bit build does not make
 if is_variable('llvm_include_path_darwin')
   subdir('host')

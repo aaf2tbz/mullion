@@ -13,3 +13,5 @@ option('enable_d3d12', type : 'boolean', value : true)
 # a d3dmetal-native source tree (https://github.com/utmapp/d3dmetal-native): tests/compare then also builds its cases
 # for macOS, to run on D3DMetal
 option('d3dmetal_native', type : 'string', value : '')
+# Direct3D 9 is being implemented (src/d3d9/README): off, so a build that does not ask for it is the one it was
+option('enable_d3d9', type : 'boolean', value : false)
