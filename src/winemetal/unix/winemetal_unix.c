@@ -5785,6 +5785,9 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   bool shared_vs_fs;
   uint64_t vs_mask, fs_mask;
   void (*set_addr_imp[Metal4BindingStageCount])(id, SEL, MTLGPUAddress, NSUInteger);
+  // whether endEncoding has already been sent to `encoder`, so teardown after OOM/DEVICE_REMOVED never releases an
+  // active Metal command encoder without endEncoding
+  bool ended;
 }
 @end
 
@@ -5793,6 +5796,10 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   [encoder setLabel:label];
 }
 - (void)dealloc {
+  if (encoder && !ended) {
+    [encoder endEncoding];
+    ended = true;
+  }
   if (bases != inline_bases)
     free(bases);
   [encoder release];
@@ -5891,10 +5898,13 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
   MullionMetal4Encoder *state = compute;
   if (!state)
     return;
-  if (!state->overlaps)
-    [state->encoder updateFence:fence
-             afterEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
-  [state->encoder endEncoding];
+  if (state->encoder && !state->ended) {
+    if (!state->overlaps)
+      [state->encoder updateFence:fence
+               afterEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
+    [state->encoder endEncoding];
+    state->ended = true;
+  }
   compute = nil;
   compute_aliases = false;
   stamp_heap = 0;
@@ -5997,6 +6007,7 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
 - (void)dealloc {
   if (feedback_ready)
     dispatch_release(feedback_ready);
+  [self closeCompute];
   if (finished && !feedback.error && residency)
     [self recycleParts];
   [prefix_subs release];
@@ -6592,10 +6603,12 @@ _MTL4CommandBuffer_encoder(void *obj) {
         [descriptor release];
     } else {
       state->encoder = [[owner->buffer computeCommandEncoder] retain];
-      [state->encoder waitForFence:owner->fence
-               beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
-      owner->compute = state;
-      owner->compute_aliases = owner->order_aliases;
+      if (state->encoder) {
+        [state->encoder waitForFence:owner->fence
+                 beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
+        owner->compute = state;
+        owner->compute_aliases = owner->order_aliases;
+      }
     }
     if (!state->encoder) {
       [owner fail:[NSError errorWithDomain:MTL4CommandQueueErrorDomain
@@ -6683,7 +6696,10 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
         owner->buffers_mask[stage] = 0;
         owner->buffers_set[stage] = owner->textures_set[stage] = 0;
       }
-      [state->encoder endEncoding];
+      if (state->encoder && !state->ended) {
+        [state->encoder endEncoding];
+        state->ended = true;
+      }
     } else if (!p->arg)
       [state->owner closeCompute];
   }
@@ -6709,11 +6725,13 @@ static NTSTATUS
 _MTL4CommandBuffer_commit(void *obj) {
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)*(obj_handle_t *)obj;
-    // a buffer that failed to begin is never ended (MTL4CommandBuffer: begin before end)
+    // a buffer that failed to begin is never ended (MTL4CommandBuffer: begin before end), but any compute encoder
+    // that was already opened on it before an error occurred must still be closed before release
     @synchronized(state) {
       if (state->feedback.error) {
         state->feedback.status = WMTCommandBufferStatusError;
         state->finished = true;
+        [state closeCompute];
         return STATUS_SUCCESS;
       }
       state->feedback.status = WMTCommandBufferStatusCommitted;
@@ -8147,6 +8165,7 @@ API_AVAILABLE(macos(26.0)) metal4_prepare_render_enc(MullionMetal4Buffer *owner,
   }
   state->owner = owner;
   state->encoder = enc;
+  state->ended = false;
   state->render = true;
   state->shared_vs_fs = true;
   state->vs_mask = 0;

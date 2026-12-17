@@ -468,7 +468,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   }
 
   // a render pass the next one goes on in (Continues): its encoder, the fence its end updates, and the rectangles
-  // its draws have set, of WMT::kPassRectangles
+  // its draws have set, of WMT::kPassRectangles. ends the encoder on destruction so early exits (e.g. DEVICE_REMOVED
+  // or OOM in EncodePass / EncodeParallel) never release a command encoder without endEncoding
   struct OpenPass {
     decltype(std::declval<MetalCommandBuffer &>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>())) encoder{};
     WMT::Fence update;
@@ -481,6 +482,32 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     unsigned waited = 0;
     std::vector<const wmtcmd_base *> cmds;
     bool active() const { return encoder.handle || deferred; }
+
+    OpenPass() = default;
+    OpenPass(const OpenPass &) = delete;
+    OpenPass &operator=(const OpenPass &) = delete;
+
+    void
+    Reset() {
+      encoder = {};
+      update = {};
+      scissors = 0;
+      viewports = 0;
+      deferred = false;
+      pass_info = {};
+      sample_info = {};
+      sparse_mappings = {};
+      waits = {};
+      waited = 0;
+      cmds.clear();
+    }
+
+    ~OpenPass() {
+      if (encoder.handle) {
+        encoder.endEncoding();
+        encoder = {};
+      }
+    }
   };
 
   // whether render pass `b`, a list's first, goes on in the encoder of `a`, the last of the list before, as one pass
@@ -1194,6 +1221,13 @@ private:
     WMT::Reference<MetalCommandBuffer>
     End() {
       auto ended = inflight->cmdbuf;
+      if (!ended) {
+        inflight = nullptr;
+        pool = nullptr;
+        queue->inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
+        queue->inflight_cmdbuf_count_.notify_one();
+        return ended;
+      }
       if constexpr (!Metal4)
         if ((++queue->ends_since_signal_ == queue->ends_between_signals_ || inflight->presents)) {
           // last, after all the buffer's work; the slot is the sequence number's until it retires
@@ -2157,7 +2191,7 @@ public:
         if (open.update.handle)
           encoder.updateFence(open.update, WMTRenderStageFragment);
         encoder.endEncoding();
-        open = {};
+        open.Reset();
       };
       if (open.deferred) {
         if constexpr (Metal4) {
@@ -2169,7 +2203,7 @@ public:
                 open.waited ? open.waits.data() : nullptr, open.cmds.data(), open.cmds.size(), open.sparse_mappings,
                 kSparseBufferArgumentIndex, open.update
             );
-            open = {};
+            open.Reset();
           }
           break;
         }
