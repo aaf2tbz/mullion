@@ -136,6 +136,7 @@ HRESULT
 MTLD3D9Query::Issue(DWORD flags) {
   if ((flags & ~(DWORD)(D3DISSUE_BEGIN | D3DISSUE_END)) || !(flags & (D3DISSUE_BEGIN | D3DISSUE_END)))
     return D3DERR_INVALIDCALL;
+  cached_ = false;
   if (flags & D3DISSUE_BEGIN) {
     // a begin is taken for every type: the event, timestamp, timestamp-freq and timestamp-disjoint brackets read
     // nothing into their begin, and Wine device.c test_timestamp queries read D3D_OK for their D3DISSUE_BEGIN (the
@@ -195,11 +196,21 @@ MTLD3D9Query::GetData(void *data, DWORD size, DWORD flags) {
     return S_OK;
   }
   const DWORD write_size = size;
-  if (flags & D3DGETDATA_FLUSH)
-    context_->Flush();
+  if (cached_) {
+    if (data && size)
+      std::memcpy(data, cache_, std::min(write_size, cache_size_));
+    return S_OK;
+  }
+  // D3DGETDATA_FLUSH sends the work the query ended in to the GPU when its result is not there yet: the context's
+  // GetData without DONOTFLUSH commits the open chunk only when the query ended in it (d3d11_context_imm.cpp), as
+  // DXVK's GetData considers a flush only for a result that is not ready. A flush on every poll ended the render pass
+  // wherever a game polled, a dozen times a frame in Source's
   const UINT get_flags = flags & D3DGETDATA_FLUSH ? 0u : (UINT)D3D11_ASYNC_GETDATA_DONOTFLUSH;
 
   auto write_bytes = [&](const void *src, DWORD src_size) {
+    cache_size_ = std::min<DWORD>(src_size, sizeof(cache_));
+    std::memcpy(cache_, src, cache_size_);
+    cached_ = true;
     if (!data || !size)
       return;
     std::memcpy(data, src, std::min(write_size, src_size));

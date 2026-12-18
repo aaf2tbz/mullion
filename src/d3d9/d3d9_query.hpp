@@ -47,6 +47,11 @@ private:
   // QUERY_CREATED → never Issue; QUERY_BUILDING → BEGIN without END; QUERY_SIGNALLED → END issued
   bool begun_ = false;
   bool issued_ = false;
+  // the result once a GetData read it, given again until the next Issue without asking the context (DXVK
+  // D3D9Query's D3D9_VK_QUERY_CACHED): a game polls a finished query many times a frame
+  bool cached_ = false;
+  DWORD cache_size_ = 0;
+  BYTE cache_[16] = {};
   // Cleared at occlusion BEGIN; updated by d3d9_note_gpu_draw while this query is the active occlusion bracket.
   bool seen_draw_in_bracket_ = false;
   UINT draws_in_bracket_ = 0;
