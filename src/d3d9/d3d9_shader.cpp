@@ -95,11 +95,14 @@ bool supported(bool pixel, UINT major, UINT minor) {
     return minor == 0;
   if (pixel && major == 1)
     return minor >= 1 && minor <= 4;
+  // 2.1 is vs_2_x and ps_2_x, which ps_2_a and ps_2_b compile to (D3DPS_VERSION(2, 1)): shader model 2 with the
+  // extended instructions the translator already reads for 3.0 (predicates, dsx/dsy, texldd, more temporaries).
+  // Source games ship their ps20b programs this way
+  if (major == 2)
+    return minor <= 1;
   if (pixel)
-    return major == 2 && minor == 0;
-  if (major == 1)
-    return minor == 1;
-  return major == 2 && minor == 0;
+    return false;
+  return major == 1 && minor == 1;
 }
 
 } // namespace

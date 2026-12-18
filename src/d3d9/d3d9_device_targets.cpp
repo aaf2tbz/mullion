@@ -625,12 +625,16 @@ MTLD3D9Device::clip_rect() const {
 
 HRESULT
 MTLD3D9Device::SetRenderState(D3DRENDERSTATETYPE state, DWORD value) {
+  // D3DRS_DEBUGMONITORTOKEN only means something to the debug runtime: the retail one, and Wine, take it and do
+  // nothing with it (Source games set it at start)
+  if (state == D3DRS_DEBUGMONITORTOKEN)
+    return D3D_OK;
   if (!RenderState::supported(state)) {
-    ERR_ONCE("D3D9: render state {} is not honored yet; the call is refused rather than ignored.", (int)state);
+    ERR_ONCE("D3D9: render state ", (int)state, " is not honored yet; the call is refused rather than ignored.");
     return D3DERR_INVALIDCALL;
   }
   if (!RenderState::usable_value(state, value)) {
-    ERR_ONCE("D3D9: render state {} cannot take {}; the device keeps the value it had.", (int)state, value);
+    ERR_ONCE("D3D9: render state ", (int)state, " cannot take ", value, "; the device keeps the value it had.");
     return D3DERR_INVALIDCALL;
   }
   const HRESULT hr = state_.render().set(state, value);
