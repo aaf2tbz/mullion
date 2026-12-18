@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include <fstream>
 #include <string>
 
@@ -87,6 +89,19 @@ private:
 #define WARN(...) Logger::warn(str::format(__VA_ARGS__))
 
 #define ERR(...) Logger::err(str::format(__VA_ARGS__))
+
+// once a call site: a message a frame would repeat
+#define ERR_ONCE(...)                                                                                                  \
+  static bool s_errorShown = false;                                                                                    \
+  if (!std::exchange(s_errorShown, true)) {                                                                            \
+    Logger::err(str::format(__VA_ARGS__));                                                                             \
+  }
+
+#define WARN_ONCE(...)                                                                                                 \
+  static bool s_warningShown = false;                                                                                  \
+  if (!std::exchange(s_warningShown, true)) {                                                                          \
+    Logger::warn(str::format(__VA_ARGS__));                                                                            \
+  }
 
 #define FAIL(code) Logger::fail(code, #code, __func__, __FILE_NAME__, __LINE__)
 // a failure logged under the name of the entry point `function` that a shared helper fails for

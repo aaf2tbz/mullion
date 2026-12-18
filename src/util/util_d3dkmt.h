@@ -393,11 +393,6 @@ typedef struct _D3DKMT_CREATEALLOCATION
   HANDLE hPrivateRuntimeResourceHandle;
 } D3DKMT_CREATEALLOCATION;
 
-typedef struct _D3DKMT_CLOSEADAPTER
-{
-  D3DKMT_HANDLE hAdapter;
-} D3DKMT_CLOSEADAPTER;
-
 // DDI formats used by D3DKMTCreateDCFromMemory (subset matching D3D9 GetDC formats).
 typedef enum _D3DDDIFORMAT {
   D3DDDIFMT_UNKNOWN = 0,

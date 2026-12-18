@@ -139,6 +139,7 @@ main() {
       CHECK(device->SetTextureStageState(stage, D3DTSS_COLORARG2, D3DTA_CURRENT));
       CHECK(device->SetTextureStageState(stage, D3DTSS_RESULTARG, D3DTA_CURRENT));
     }
+    return 0;
   };
   const auto base_states = [&]() {
     disable_stages(2);
@@ -146,6 +147,7 @@ main() {
     CHECK(device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
     CHECK(device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE));
     CHECK(device->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT));
+    return 0;
   };
 
   // a one-texel texture per colour the cases read
