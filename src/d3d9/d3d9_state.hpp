@@ -141,6 +141,14 @@ public:
   // D3D9 clips z only while a depth test is active; without a depth-stencil target (or with ZENABLE off) the
   // rasterizer keeps the fragment and clamps its z. Wine visual.c zenable_test draws z -0.5..1.5 with no depth
   // buffer and expects the whole quad.
+  // the depth a D3DRS_DEPTHBIAS of 1 is in steps of the bound depth buffer (2^16 for D16, 2^24 for D24, 2^23 for a
+  // float one, as DXVK's GetDepthBufferRValue)
+  void set_depth_bias_scale(float scale) {
+    if (depth_bias_scale_ != scale) {
+      depth_bias_scale_ = scale;
+      rasterizer_current_ = false;
+    }
+  }
   void set_depth_clip(bool enabled) {
     if (depth_clip_ != enabled) {
       depth_clip_ = enabled;
@@ -219,6 +227,7 @@ private:
   ComPtr<ID3D11BlendState> blend_;
   bool rasterizer_current_ = false;
   bool depth_clip_ = true;
+  float depth_bias_scale_ = 16777216.0f;
   bool depth_stencil_current_ = false;
   bool blend_current_ = false;
 };

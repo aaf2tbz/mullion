@@ -110,6 +110,9 @@ DXGI_FORMAT stage0_dxgi_of(IMTLD3D9Texture *source) {
 // to_typeless_depth_format), and a pixel shader of model 2.0 and above comparison-samples it (d3d9_shader.hpp
 // ShadowState; Wine wined3d glsl_is_shadow_sampler)
 bool stage_binds_depth(IMTLD3D9Texture *source) {
+  // INTZ, DF16 and DF24 are read for their depth, not compared against (DXVK D3D9CommonTexture::DetermineShadowState)
+  if (source && is_depth_fetch_format(source->d3d9_format()))
+    return false;
   switch (stage0_dxgi_of(source)) {
   case DXGI_FORMAT_R16_TYPELESS:
   case DXGI_FORMAT_R24G8_TYPELESS:
@@ -503,7 +506,7 @@ MTLD3D9Device::prepare_shader_draw() {
     ID3D11ShaderResourceView *views[kTextureStages]{};
     ID3D11SamplerState *samplers[kTextureStages]{};
     for (UINT stage = 0; stage < kTextureStages; stage++) {
-      views[stage] = texture_sources_[stage] ? texture_sources_[stage]->view() : nullptr;
+      views[stage] = texture_sources_[stage] ? texture_sources_[stage]->view(sampler_states_[stage].srgb()) : nullptr;
       samplers[stage] = sampler_states_[stage].state(d3d11_device_.Get());
     }
     HRESULT tex_hr = ensure_default_texture();
@@ -717,7 +720,7 @@ MTLD3D9Device::prepare_shader_draw() {
     ID3D11ShaderResourceView *views[kTextureStages] = {};
     ID3D11SamplerState *samplers[kTextureStages] = {};
     for (UINT stage = 0; stage < kTextureStages; stage++) {
-      views[stage] = texture_sources_[stage] ? texture_sources_[stage]->view() : default_texture_view_.Get();
+      views[stage] = texture_sources_[stage] ? texture_sources_[stage]->view(sampler_states_[stage].srgb()) : default_texture_view_.Get();
       samplers[stage] = sampler_states_[stage].state(d3d11_device_.Get());
       if (!samplers[stage]) {
         ERR_ONCE("D3D9: the sampler state stage ", stage, " holds makes no D3D11 sampler, so a sampling draw has "
@@ -734,7 +737,7 @@ MTLD3D9Device::prepare_shader_draw() {
       ID3D11SamplerState *vertex_samplers[kVertexTextureStages] = {};
       for (UINT at = 0; at < kVertexTextureStages; at++) {
         const UINT stage = kTextureStages + at;
-        vertex_views[at] = texture_sources_[stage] ? texture_sources_[stage]->view() : default_texture_view_.Get();
+        vertex_views[at] = texture_sources_[stage] ? texture_sources_[stage]->view(sampler_states_[stage].srgb()) : default_texture_view_.Get();
         vertex_samplers[at] = sampler_states_[stage].state(d3d11_device_.Get());
         if (!vertex_samplers[at]) {
           ERR_ONCE("D3D9: the vertex sampler state stage ", stage, " holds makes no D3D11 sampler.");
