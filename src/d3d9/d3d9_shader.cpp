@@ -539,7 +539,8 @@ MTLD3D9PixelShader::QueryInterface(REFIID riid, void **object) {
 HRESULT
 MTLD3D9PixelShader::compiled(
     ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
-    const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat, ID3D11PixelShader **shader
+    const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat, ID3D11PixelShader **shader,
+    bool srgb
 ) {
   if (!device || !shader)
     return D3DERR_INVALIDCALL;
@@ -555,7 +556,7 @@ MTLD3D9PixelShader::compiled(
   for (const Variant &variant : variants_) {
     if (variant.alpha == wanted && variant.fog == wanted_fog && variant.project == wanted_project &&
         variant.bump == wanted_bump && variant.shadow == wanted_shadow && variant.texcoord_slot == texcoord_slot &&
-        variant.flat == flat) {
+        variant.flat == flat && variant.srgb == srgb) {
       if (!variant.shader)
         return D3DERR_INVALIDCALL;
       *shader = variant.shader.Get();
@@ -575,6 +576,7 @@ MTLD3D9PixelShader::compiled(
     refused.shadow = wanted_shadow;
     refused.texcoord_slot = texcoord_slot;
     refused.flat = flat;
+    refused.srgb = srgb;
     refused.inputs = pixel_inputs_;
     variants_.push_back(std::move(refused));
     return D3DERR_INVALIDCALL;
@@ -584,7 +586,7 @@ MTLD3D9PixelShader::compiled(
   std::string reason;
   if (!translate_shader(
           code_, nullptr, nullptr, &wanted, &wanted_fog, &wanted_project, &wanted_bump, false, program, reason,
-          texcoord_slot, flat, wanted_shadow.mask
+          texcoord_slot, flat, wanted_shadow.mask, srgb
       )) {
     if (log_every_refusal()) {
       Logger::err(str::format("D3D9: a draw with this pixel shader is refused: ", reason));
@@ -621,6 +623,7 @@ MTLD3D9PixelShader::compiled(
   variant.shadow = wanted_shadow;
   variant.texcoord_slot = texcoord_slot;
   variant.flat = flat;
+  variant.srgb = srgb;
   variant.inputs = pixel_inputs_;
   HRESULT hr = device->CreatePixelShader(
       program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &variant.shader

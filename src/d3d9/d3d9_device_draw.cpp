@@ -462,6 +462,20 @@ MTLD3D9Device::prepare_draw() {
   // writes and blends in linear space (DXVK binds the sRGB image view of the target)
   DWORD srgb_write = FALSE;
   state_.render().get(D3DRS_SRGBWRITEENABLE, &srgb_write);
+  // a game pixel program drawing into one 8-bit target encodes its colour to sRGB itself, so the draw keeps the plain
+  // view and the render pass: D3D9 converts before blending on a device without D3DPMISCCAPS_POSTBLENDSRGBCONVERT,
+  // which this one does not report (DXVK reports it only for 9Ex). MULLION_D3D9_SRGB_VIEWS=1 binds the sRGB view
+  // instead, which blends in linear space and ends the pass at each switch
+  static const bool srgb_views = [] {
+    const char *value = getenv("MULLION_D3D9_SRGB_VIEWS");
+    return value && *value == '1';
+  }();
+  srgb_in_shader_ = false;
+  if (srgb_write && !srgb_views && pixel_shader_ && render_target_count_ == 1 && render_target_views_[0] &&
+      srgb_target_view(0) != render_target_views_[0].Get()) {
+    srgb_in_shader_ = true;
+    srgb_write = FALSE;
+  }
   if (bool(srgb_write) != bound_srgb_) {
     // the other view of the same targets ends Metal's render pass (its attachments are fixed), and every pass stores
     // and loads the targets again. a draw that writes no colour (COLORWRITEENABLE 0 for each target it has: Source's

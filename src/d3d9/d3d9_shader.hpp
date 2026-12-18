@@ -156,7 +156,7 @@ struct IMTLD3D9PixelShader {
   virtual HRESULT compiled(
       ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
       const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat,
-      ID3D11PixelShader **shader
+      ID3D11PixelShader **shader, bool srgb = false
   ) = 0;
   // the registers this shader reads its inputs at, which the vertex shader it draws with writes to
   virtual const std::vector<PixelInputSlot> &pixel_inputs() = 0;
@@ -319,7 +319,7 @@ public:
   HRESULT compiled(
       ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
       const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat,
-      ID3D11PixelShader **shader
+      ID3D11PixelShader **shader, bool srgb = false
   ) override;
   const std::vector<PixelInputSlot> &pixel_inputs() override;
   bool samples() override {
@@ -348,6 +348,7 @@ private:
     ShadowState shadow;
     UINT texcoord_slot = 3;
     bool flat = false;
+    bool srgb = false;
     std::vector<PixelInputSlot> inputs;
     ComPtr<ID3D11PixelShader> shader;
   };

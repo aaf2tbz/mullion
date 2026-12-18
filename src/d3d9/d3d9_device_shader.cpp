@@ -488,7 +488,7 @@ MTLD3D9Device::prepare_shader_draw() {
   ComPtr<ID3D11PixelShader> compiled_pixel;
   hr = pixel->compiled(
       d3d11_device_.Get(), alpha, fog, project, bump, shadow, texcoord_slot, state_.render().flat_shaded(),
-      &compiled_pixel
+      &compiled_pixel, srgb_in_shader_
   );
   if (FAILED(hr))
     return hr;
@@ -573,7 +573,8 @@ MTLD3D9Device::prepare_shader_draw() {
     alpha.func = state_.render().alpha_func();
     // a game's vertex shader is translated against this signature, where the translator writes TEXCOORD0 at 3
     HRESULT hr = pixel->compiled(
-        d3d11_device_.Get(), alpha, fog, project, bump, shadow, 3, state_.render().flat_shaded(), &compiled_pixel
+        d3d11_device_.Get(), alpha, fog, project, bump, shadow, 3, state_.render().flat_shaded(), &compiled_pixel,
+        srgb_in_shader_
     );
     if (FAILED(hr))
       return hr;
