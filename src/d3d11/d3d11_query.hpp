@@ -204,8 +204,9 @@ public:
   virtual TimestampQuery *End() = 0;
 };
 
-// whether timestamp queries sample the GPU's clock (d3d11.timestampQueries, on by default). sampling one ends the pass
-// and waits for the work before it; without it a query reads zero at once
+// whether timestamp queries sample the GPU's clock (d3d11.timestampQueries, on by default). one asked for inside a
+// render pass is sampled as that pass ends; any other waits for the work before it. without it a query reads zero at
+// once
 bool TimestampQueriesSampled();
 
 HRESULT CreateTimestampQuery(MTLD3D11Device *pDevice,

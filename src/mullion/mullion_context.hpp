@@ -1056,6 +1056,12 @@ public:
 
   Rc<TimestampQuery> *deferred_timestamp_queries = nullptr;
   void sampleTimestamp(Rc<TimestampQuery> &&query);
+  // a timestamp asked for inside an open pass. the clock is "at the instant that the GPU is finished with all the
+  // preceding workload" (D3D11.3 20.4.3): the pass goes on and samples the clock as it ends, later than the query but
+  // not by more than the pass's own work, as Direct3D 12's timestamps in a pass are. ending the pass for the query
+  // costs a pass: the store and load of every attachment. with no pass open the clock is sampled at once
+  void stampPass(Rc<TimestampQuery> &&query);
+  std::vector<Rc<TimestampQuery>> pass_stamps_;
 
   void barrierOnQueue(WMT::CommandBuffer cmdbuf) {
     barrier_index_++;

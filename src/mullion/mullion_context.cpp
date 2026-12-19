@@ -896,6 +896,13 @@ ArgumentEncodingContext::endPass() {
         copyBufferRenderTarget(texture, false);
     }
   }
+  // the timestamps asked for while the pass was open: its end is their clock (stampPass)
+  if (!pass_stamps_.empty()) {
+    auto stamps = std::move(pass_stamps_);
+    pass_stamps_.clear();
+    for (auto &query : stamps)
+      sampleTimestamp(std::move(query));
+  }
 }
 
 void
@@ -1045,6 +1052,15 @@ ArgumentEncodingContext::bumpVisibilityResultOffset() {
 FrameStatistics&
 ArgumentEncodingContext::currentFrameStatistics() {
   return queue_.statistics.at(frame_id_);
+}
+
+void
+ArgumentEncodingContext::stampPass(Rc<TimestampQuery> &&query) {
+  if (!encoder_current) {
+    sampleTimestamp(std::move(query));
+    return;
+  }
+  pass_stamps_.push_back(std::move(query));
 }
 
 void

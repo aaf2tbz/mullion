@@ -1037,8 +1037,10 @@ private:
         for (auto &allocator : inflight.allocators)
           if (allocator)
             allocator->pending--;
-        if (inflight.semaphore)
+        if (inflight.semaphore) {
           ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+          WMTLatencyFinished();
+        }
         inflight = {};
         retired_.Reach(internal_seq);
         inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
@@ -1208,6 +1210,8 @@ private:
         if (diag::profile)
           diag::LatencyReleased(inflight.semaphore);
         ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+        // Metal Reflex: the GPU finished a presented frame
+        WMTLatencyFinished();
       }
 
       inflight = {};

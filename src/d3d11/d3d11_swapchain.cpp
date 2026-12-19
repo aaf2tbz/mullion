@@ -425,6 +425,8 @@ public:
     lock.unlock(); // since PresentBoundary() will and should only stall current thread
 
     cmd_queue.PresentBoundary();
+    // Metal Reflex: a frame is made. with the mode forced (METALSHARP_REFLEX) this returns when the next should begin
+    WMTLatencyPresented();
     if (window_occluded)
       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
     if (diag::profile) {
