@@ -8,6 +8,8 @@
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_query
 // independently sampled Metal pass time bounds the enclosing query interval from below; CPU time from
 // before submission until all results are ready bounds it from above, on fast and slow GPUs alike. timestamps'
+// queries inside an open render pass do not end it: the pass samples the clock as it ends, later than the query but
+// not by more than the pass's own work, as Direct3D 12's are (ending a pass costs the store and load of its targets).
 // unspecified initial value is not compared. the profile run checks that query positions share a command buffer.
 // "The number of nanoseconds for a point in absolute time or Mach absolute time." (Apple, MTLTimestamp).
 // https://developer.apple.com/documentation/metal/mtltimestamp
@@ -300,7 +302,7 @@ RWBuffer<uint> result : register(u0);
           for (std::string field; std::getline(stream, field, '\t');)
             fields.push_back(field);
           if (fields.size() == 11 && fields[0] == "cmdbuf")
-            together |= std::stoul(fields[10]) >= work_count + 1;
+            together |= std::stoul(fields[10]) >= (target ? 1 : work_count + 1);
           if (!fields.empty() && fields[0] == "pass" &&
               ((fields.size() == 9 && fields[4] == (variant == 8 ? "Compute" : "Blit") && !target) ||
                (fields.size() == 11 && fields[4] == "Render" && target))) {
@@ -309,7 +311,16 @@ RWBuffer<uint> result : register(u0);
           }
         }
       }
-      if (expect(passes.size() == work_count * (replay ? 2 : 1), "Metal work pass count %zu", passes.size()))
+      if (target) {
+        // queries inside one render pass leave it whole: the pass's end is their clock, so the draws between them
+        // stay in one Metal pass, the queries read in order, and the first to the last spans the pass
+        if (expect(passes.size() == 1, "Metal work pass count %zu", passes.size())) {
+          for (UINT i = 0; i < work_count; i++)
+            expect(values[i] <= values[i + 1], "query %u [%llu] reads later than query %u [%llu]", i, values[i], i + 1,
+                   values[i + 1]);
+          lower = passes.back().second - passes.back().first;
+        }
+      } else if (expect(passes.size() == work_count * (replay ? 2 : 1), "Metal work pass count %zu", passes.size()))
         for (UINT i = 0; i < work_count; i++) {
           auto [start, end] = passes[passes.size() - work_count + i];
           expect(start < end && values[i] < values[i + 1] &&

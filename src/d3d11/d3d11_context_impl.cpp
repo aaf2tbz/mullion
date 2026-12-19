@@ -3527,6 +3527,20 @@ public:
     ReadbackBlitEncoderActive
   };
 
+  // whether a render pass is open: what is recorded next goes into it
+  bool
+  RenderPassOpen() const {
+    switch (cmdbuf_state) {
+    case CommandBufferState::RenderEncoderActive:
+    case CommandBufferState::RenderPipelineReady:
+    case CommandBufferState::TessellationRenderPipelineReady:
+    case CommandBufferState::GeometryRenderPipelineReady:
+      return true;
+    default:
+      return false;
+    }
+  }
+
 #pragma region ShaderCommon
 
   template <PipelineStage stage, typename IShader>

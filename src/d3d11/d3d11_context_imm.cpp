@@ -412,9 +412,11 @@ public:
       break;
     case D3D11_QUERY_TIMESTAMP: {
       if (auto query = static_cast<MTLD3D11TimestampQuery *>(pAsync)->End()) {
-        InvalidateCurrentPass(true);
+        // an open render pass goes on and samples the clock as it ends (ArgumentEncodingContext::stampPass)
+        if (!RenderPassOpen())
+          InvalidateCurrentPass(true);
         EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
-          enc.sampleTimestamp(std::move(query));
+          enc.stampPass(std::move(query));
         });
       }
       break;

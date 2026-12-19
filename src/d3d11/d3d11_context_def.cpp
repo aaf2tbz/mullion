@@ -375,9 +375,10 @@ public:
       auto &queries = ctx_state.current_cmdlist->regions.back().issued_timestamp_query;
       auto query_id = queries.size();
       queries.push_back(static_cast<MTLD3D11TimestampQuery *>(pAsync));
-      InvalidateCurrentPass(true);
+      if (!RenderPassOpen())
+        InvalidateCurrentPass(true);
       EmitST([query_id](ArgumentEncodingContext &enc) {
-        enc.sampleTimestamp(Rc(enc.deferred_timestamp_queries[query_id]));
+        enc.stampPass(Rc(enc.deferred_timestamp_queries[query_id]));
       });
       break;
     }
