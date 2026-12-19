@@ -296,7 +296,8 @@
   X(MTLDevice_newBufferMapped)                                                                                         \
   X(MTL4CommandBuffer_encodeRenderPass)                                                                                \
   X(WMTGetScreenTiming)                                                                                                \
-  X(MTL4CommandBuffer_resolveCounterHeap)
+  X(MTL4CommandBuffer_resolveCounterHeap)                                                                              \
+  D(WMTSetLatencyBoost, obj_noret, (uint64_t on), (on), wmt_latency_boost(params->handle))
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

@@ -462,6 +462,32 @@ WINEMETAL_API void
 WMTFlightDump(const char *reason) {
   (void)reason;
 }
+
+/* Native: no Metal Reflex (winemetal_latency.c is the Wine build's): the mode is not taken and nothing sleeps */
+WINEMETAL_API void
+WMTLatencySetSleepMode(bool low_latency, bool boost, uint32_t min_interval_us) {
+  (void)low_latency, (void)boost, (void)min_interval_us;
+}
+
+WINEMETAL_API void
+WMTLatencyGetSleepMode(bool *low_latency, bool *boost, uint32_t *min_interval_us) {
+  *low_latency = *boost = false;
+  *min_interval_us = 0;
+}
+
+WINEMETAL_API void
+WMTLatencySleep(void) {}
+
+WINEMETAL_API void
+WMTLatencyPresented(void) {}
+
+WINEMETAL_API void
+WMTLatencyFinished(void) {}
+
+WINEMETAL_API void
+WMTLatencyGetStatistics(struct WMTLatencyStatistics *statistics) {
+  memset(statistics, 0, sizeof(*statistics));
+}
 #endif
 
 WINEMETAL_API void
