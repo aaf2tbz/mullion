@@ -2,11 +2,11 @@
 # D3DFVF_XYZ draw is transformed by the identity the device started with
 --- a/src/d3d9/d3d9_device_targets.cpp
 +++ b/src/d3d9/d3d9_device_targets.cpp
-@@ -332,7 +332,6 @@
-              "and no texture coordinate transform, so that transform would be one no draw reads.");
+@@ -541,7 +541,6 @@
      return D3DERR_INVALIDCALL;
    }
--  *slot = *matrix;
-   if (recording_)
-     record(StateKey{StateKey::Transform, (UINT)state, 0});
-   return S_OK;
+   if (memcmp(held, matrix, sizeof(*matrix))) {
+-    *state_.transform(state) = *matrix;
+     // the lights are kept in eye space
+     touch_fixed(state == D3DTS_VIEW ? Stale::Constants : Stale::Matrices, Stale::No);
+   }

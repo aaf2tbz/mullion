@@ -1,10 +1,9 @@
 #pragma once
 #include <array>
-#include <functional>
+#include <cstring>
 
 #include "Metal.hpp"
 #include "dxgi.h"
-#include <map>
 
 namespace mullion {
 
@@ -26,17 +25,21 @@ enum class FormatCapability : int {
   TextureBufferReadWrite = 0x800
 };
 
-class FormatCapabilityInspector {
+inline constexpr auto kPixelFormatCount = WMTPixelFormatBGR10_XR_sRGB + 1;
+
+class FormatCapabilities {
 public:
-  std::map<WMTPixelFormat, FormatCapability> textureCapabilities{};
-  void Inspect(WMT::Device device);
+  [[nodiscard]] bool Inspect(WMT::Device device);
+  FormatCapability operator[](WMTPixelFormat format) const;
+
+private:
+  std::array<FormatCapability, kPixelFormatCount> capabilities_{};
 };
 
 WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format);
 bool IsFlipSwapChainFormat(DXGI_FORMAT format);
 
 WMTPixelFormat Forget_sRGB(WMTPixelFormat format);
-WMTPixelFormat Recall_sRGB(WMTPixelFormat format);
 
 uint32_t DXGIFormatType(uint32_t format);
 
@@ -44,8 +47,6 @@ inline bool
 Is_sRGBVariant(WMTPixelFormat format) {
   return Forget_sRGB(format) != format;
 }
-
-bool IsBlockCompressionFormat(WMTPixelFormat format);
 
 // mipmap generation of a8unorm is borked, so it goes through an r8unorm view
 inline WMTPixelFormat
@@ -71,10 +72,7 @@ struct MTL_DXGI_FORMAT_DESC {
   WMTPixelFormat PixelFormat;
   WMTPixelFormat BufferPixelFormat;
   WMTAttributeFormat AttributeFormat;
-  union {
-    uint32_t BytesPerTexel;
-    uint32_t BlockSize;
-  };
+  uint32_t BytesPerTexel; // one 4x4 block for BC formats
   uint16_t PlanarCount;
   uint16_t Flag;
   uint32_t PlaneFormat = 0;
@@ -87,13 +85,27 @@ int32_t MTLQueryDXGIFormat(
 );
 
 int32_t MTLQueryDXGIFormatSupport(
-    WMT::Device device, uint32_t format, const std::function<FormatCapability(WMTPixelFormat)> &GetMTLPixelFormatCapability,
-    uint32_t &support1, uint32_t &support2
+    WMT::Device device, uint32_t format, const FormatCapabilities &format_caps, uint32_t &support1, uint32_t &support2
 );
+
+inline void
+CopyTextureRows(void *destination, size_t dst_pitch, const void *source, size_t src_pitch, size_t bytes, size_t rows) {
+  if (dst_pitch == bytes && src_pitch == bytes) {
+    memcpy(destination, source, bytes * rows);
+    return;
+  }
+  auto dst = static_cast<uint8_t *>(destination);
+  auto src = static_cast<const uint8_t *>(source);
+  for (size_t y = 0; y < rows; y++)
+    memcpy(dst + y * dst_pitch, src + y * src_pitch, bytes);
+}
 
 void CopyRGB32(void *dst, const void *src, size_t count, bool expand);
 
 uint32_t MTLGetTexelSize(WMTPixelFormat format);
+
+// the texels on a side of what MTLGetTexelSize measures: a compressed format's block, or one
+uint32_t BlockExtent(WMTPixelFormat format);
 
 FormatCapability MTLGetDXGIFormatCapability(const MTL_DXGI_FORMAT_DESC &format, FormatCapability capability);
 
@@ -115,8 +127,6 @@ WMTPixelFormat MTLGetTexelBitsFormat(WMTPixelFormat format);
 enum class UIntClearWrite { IntegerView, Unorm, Half, Float, SmallFloat };
 UIntClearWrite GetUIntClearWrite(WMTPixelFormat format);
 
-bool IsUnorm8RenderTargetFormat(WMTPixelFormat format);
-
 bool IsIntegerFormat(WMTPixelFormat format);
 
 // the float format MetalFX's temporal scaler reads motion vectors through, or Invalid where it takes none: DLSS takes
@@ -125,10 +135,13 @@ bool IsIntegerFormat(WMTPixelFormat format);
 // its inputs (3.3)
 WMTPixelFormat MotionVectorFormat(WMTPixelFormat format);
 
-// whether a texture of the format may be viewed in another of its type group that Metal reinterprets only through a
-// pixel format view, which it waives for sRGB twins. `fully_typed` takes D3D12's casts of fully typed resources, which
-// keep _FLOAT and other formats apart (DirectX-Specs, D3D12 Relaxed Format Casting Rules)
-bool CastsAcrossLayouts(WMT::Device device, uint32_t format, bool fully_typed);
+// depth and exposure as MetalFX reads them: a 32- or 16-bit texture a game created typeless is held as unsigned
+// integers, and MetalFX reads those bits as the float they hold (Starfield's depth and exposure are R32_TYPELESS)
+WMTPixelFormat ScalarFloatFormat(WMTPixelFormat format);
+
+// typeless resources and D11 back buffers take the whole type group. sRGB twins share one Metal layout.
+enum class FormatCasts : uint8_t { None, FamilyOnly, FullyTyped };
+FormatCasts CastsAcrossLayouts(uint32_t format);
 
 // whether a texture of the format takes an R32_UINT, R32_SINT or R32_FLOAT unordered access view, though R32 is not
 // of its type group: "D3D allows Texture1D/2D/3D resources created with any of the following small set of 32-bit per
@@ -141,8 +154,6 @@ void SanitizeRTVClearColor(WMTPixelFormat format, WMTClearColor &color);
 // the stored channel red, green, blue and alpha each land in: a view's component swizzle is undone for render target
 // writes, clears and write masks, which bypass it (B4G4R4A4 stores its channels rotated)
 std::array<uint8_t, 4> RenderTargetChannels(WMTPixelFormat format);
-
-WMTColorWriteMask RenderTargetWriteMask(WMTPixelFormat format, WMTColorWriteMask mask);
 
 // a clear color in the channels a render target stores
 std::array<float, 4> RenderTargetColor(WMTPixelFormat format, const float color[4]);

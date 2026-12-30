@@ -9,7 +9,6 @@ d3d11_src = [
   'd3d11_shader.cpp',
   'd3d11_state_object.cpp',
   'd3d11_swapchain.cpp',
-  'd3d11_texture.cpp',
   'd3d11_buffer.cpp',
   'd3d11.cpp',
   'd3d11_resource_helper.cpp',
@@ -19,9 +18,6 @@ d3d11_src = [
   'd3d11_texture_dynamic.cpp',
   'd3d11_resource_staging.cpp',
   'd3d11_pipeline.cpp',
-  'd3d11_pipeline_gs.cpp',
-  'd3d11_pipeline_ts.cpp',
-  'd3d11_enumerable.cpp',
   'd3d11_pipeline_cache.cpp',
   'd3d11_context_imm.cpp',
   'd3d11_context_def.cpp',
@@ -43,15 +39,15 @@ d3d11_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force
 d3d11_link_depends = []
 
 d3d11_deps = [
-  dxgi_dep,
-  dxbc_parser_dep,
-  airconv_forward_dep,
-  mullion_dep,
-  winemetal_dep,
-  util_dep ]
+    dxgi_dep,
+    dxbc_parser_dep,
+    airconv_forward_dep,
+    mullion_dep,
+    winemetal_dep,
+    util_dep ]
 
 if mullion_crossbuild
-  d3d11_lib = shared_library('d3d11', d3d11_src, d3d10_src, d3d11_res,
+  d3d11_dll = shared_library('d3d11', d3d11_src, d3d10_src, d3d11_res,
     name_prefix         : '',
     dependencies        : d3d11_deps,
     include_directories : [ mullion_include_path ],
@@ -63,23 +59,23 @@ if mullion_crossbuild
   )
 else
   # Native: linked into the single dylib (see src/mullion-native).
-  d3d11_lib = static_library('d3d11', d3d11_src, d3d10_src, d3d11_res,
+  d3d11_dll = static_library('d3d11', d3d11_src, d3d10_src, d3d11_res,
     dependencies        : d3d11_deps,
     include_directories : [ mullion_include_path ],
   )
 endif
 
 d3d11_dep = declare_dependency(
-  link_with           : [ d3d11_lib ],
+  link_with           : [ d3d11_dll ],
   include_directories : [ mullion_include_path ],
 )
 
 if wine_builtin_dll
-custom_target('postprocess_libd3d11',
-  input : d3d11_lib,
+d3d11_builtin = custom_target('postprocess_libd3d11',
+  input : d3d11_dll,
   output: 'd3d11.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : d3d11_lib,
+  depends : dxgi_builtin,
   build_by_default : true
 )
 endif

@@ -1,46 +1,28 @@
 #include "air_typed.hpp"
-#include "llvm/IR/Constants.h"
-#include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
-#include "llvm/IR/Operator.h"
 #include "llvm/IR/TypedPointerType.h"
-#include "llvm/Support/ErrorHandling.h"
-#include <mutex>
-#include <unordered_map>
+#include <cassert>
 
 using namespace llvm;
 
 namespace mullion::air::typed {
 
-namespace {
+// the CLI can enter a second context while reading a DXIL shader.
+static thread_local Scope *Active;
 
-struct Registry {
-  // an IR struct and its typed body, both ways
-  DenseMap<StructType *, StructType *> Bodies, Owners;
-  DenseMap<const Function *, FunctionType *> Signatures;
-  DenseMap<const Value *, Type *> Pointees;
-  // what Lower made of each type
-  DenseMap<Type *, Type *> Lowered;
-};
-
-std::mutex Lock;
-std::unordered_map<const LLVMContext *, Registry> Registries;
-
-// the registry of `Context`: each conversion's context is used by one thread, and only Scope adds or removes one
-Registry &
-Of(LLVMContext &Context) {
-  std::lock_guard<std::mutex> Guard(Lock);
-  return Registries[&Context];
+Scope::Scope(LLVMContext &Context) : Context(Context), Previous(Active) {
+  Active = this;
 }
 
-} // namespace
-
-Scope::Scope(LLVMContext &Context) : Context(Context) { Of(Context); }
-
 Scope::~Scope() {
-  std::lock_guard<std::mutex> Guard(Lock);
-  Registries.erase(&Context);
+  assert(Active == this);
+  Active = Previous;
+}
+
+static Scope &
+Of([[maybe_unused]] LLVMContext &Context) {
+  assert(Active && &Active->Context == &Context);
+  return *Active;
 }
 
 Type *
@@ -140,7 +122,7 @@ Function *
 CreateFunction(FunctionType *Type, GlobalValue::LinkageTypes Linkage, const Twine &Name, Module *M) {
   auto F = Function::Create(cast<FunctionType>(Lower(Type)), Linkage, Name, M);
   if (IsTyped(Type))
-    SetSignature(F, Type);
+    Of(F->getContext()).Signatures[F] = Type;
   return F;
 }
 
@@ -152,8 +134,8 @@ CreateFunction(FunctionType *Type, GlobalValue::LinkageTypes Linkage, const Twin
 FunctionCallee
 GetOrInsertFunction(Module &M, StringRef Name, FunctionType *Type, AttributeList Attributes) {
   auto Callee = M.getOrInsertFunction(Name, cast<FunctionType>(Lower(Type)), Attributes);
-  if (auto F = dyn_cast<Function>(Callee.getCallee()); F && IsTyped(Type) && !Signature(F))
-    SetSignature(F, Type);
+  if (auto F = dyn_cast<Function>(Callee.getCallee()); F && IsTyped(Type))
+    Of(F->getContext()).Signatures.try_emplace(F, Type);
   return Callee;
 }
 
@@ -163,87 +145,4 @@ Signature(const Function *F) {
   auto Found = R.Signatures.find(F);
   return Found == R.Signatures.end() ? nullptr : Found->second;
 }
-
-void
-SetSignature(Function *F, FunctionType *Type) {
-  Of(F->getContext()).Signatures[F] = Type;
-}
-
-void
-SetPointee(Value *V, Type *Pointee) {
-  Of(V->getContext()).Pointees[V] = Pointee;
-}
-
-Value *
-Cast(IRBuilderBase &Builder, Value *V, Type *To, unsigned AddressSpace) {
-  auto IR = PointerType::get(V->getContext(), AddressSpace);
-  Instruction *Result;
-  if (V->getType()->getPointerAddressSpace() == AddressSpace)
-    Result = new BitCastInst(V, IR);
-  else
-    Result = new AddrSpaceCastInst(V, IR);
-  Builder.Insert(Result);
-  SetPointee(Result, Typed(To));
-  return Result;
-}
-
-Type *
-ResultElement(const GEPOperator *GEP) {
-  Type *T = Typed(GEP->getSourceElementType());
-  for (unsigned i = 2; i < GEP->getNumOperands(); i++) {
-    if (auto S = dyn_cast<StructType>(T)) {
-      auto Index = dyn_cast<ConstantInt>(GEP->getOperand(i));
-      if (!Index)
-        return Typed(GEP->getResultElementType());
-      T = Typed(S->getElementType(Index->getZExtValue()));
-    } else if (auto A = dyn_cast<ArrayType>(T))
-      T = Typed(A->getElementType());
-    else if (auto V = dyn_cast<VectorType>(T))
-      T = V->getElementType();
-    else
-      return Typed(GEP->getResultElementType());
-  }
-  return T;
-}
-
-Type *
-Pointee(const Value *V) {
-  auto &R = Of(V->getContext());
-  if (auto Found = R.Pointees.find(V); Found != R.Pointees.end())
-    return Found->second;
-  if (auto Alloca = dyn_cast<AllocaInst>(V))
-    return Typed(Alloca->getAllocatedType());
-  if (auto Global = dyn_cast<GlobalVariable>(V))
-    return Typed(Global->getValueType());
-  if (auto GEP = dyn_cast<GEPOperator>(V))
-    return ResultElement(GEP);
-  if (auto Argument = dyn_cast<llvm::Argument>(V)) {
-    if (auto Type = Signature(Argument->getParent()))
-      if (auto Pointer = dyn_cast<TypedPointerType>(Type->getParamType(Argument->getArgNo())))
-        return Pointer->getElementType();
-    return nullptr;
-  }
-  if (auto Load = dyn_cast<LoadInst>(V)) {
-    // a pointer loaded from a typed struct's field
-    if (auto GEP = dyn_cast<GEPOperator>(Load->getPointerOperand()))
-      if (auto Pointer = dyn_cast<TypedPointerType>(ResultElement(GEP)))
-        return Pointer->getElementType();
-    return nullptr;
-  }
-  if (auto Cast = dyn_cast<Operator>(V);
-      Cast && (Cast->getOpcode() == Instruction::BitCast || Cast->getOpcode() == Instruction::AddrSpaceCast))
-    return Pointee(Cast->getOperand(0));
-  return nullptr;
-}
-
-Type *
-PointeeIR(const Value *V) {
-  if (auto Type = Pointee(V))
-    return Lower(Type);
-  std::string Name;
-  raw_string_ostream OS(Name);
-  V->printAsOperand(OS, true);
-  report_fatal_error(Twine("airconv: what the pointer ") + OS.str() + " points to is not known");
-}
-
 } // namespace mullion::air::typed

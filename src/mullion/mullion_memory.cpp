@@ -30,8 +30,13 @@ OverLimitPanics() {
 }
 
 uint64_t
-Pressure() {
-  static std::atomic<uint64_t> level{1};
+TexturePoolLimit(WMT::Device device) {
+  return std::min<uint64_t>(512ull << 20, Limit(device) / 16);
+}
+
+bool
+Governing() {
+  static std::atomic<bool> governing{false};
   static std::atomic<int64_t> asked{0};
   int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
   int64_t last = asked.load(std::memory_order_relaxed);
@@ -40,35 +45,26 @@ Pressure() {
     if (asked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
       uint64_t pressure = 1, available = 0;
       WMTGetMemoryState(&pressure, &available);
-      level.store(pressure, std::memory_order_relaxed);
+      const bool short_of_memory = pressure >= 2;
+      if (governing.exchange(short_of_memory, std::memory_order_relaxed) != short_of_memory)
+        TRACE_IN(
+            Memory, short_of_memory ? "pressure governor: macOS is short of memory, pools and heartbeat give it back"
+                                    : "pressure governor: memory pressure is normal again"
+        );
     }
   }
-  return level.load(std::memory_order_relaxed);
-}
-
-bool
-Governing() {
-  static std::atomic<bool> was{false};
-  bool now = Pressure() >= 2;
-  if (was.exchange(now, std::memory_order_relaxed) != now)
-    TRACE_IN(Memory, now ? "pressure governor: macOS is short of memory, pools and heartbeat give it back"
-                         : "pressure governor: memory pressure is normal again");
-  return now;
+  return governing.load(std::memory_order_relaxed);
 }
 
 namespace {
 
 // the share of recommendedMaxWorkingSetSize the budget is at normal pressure, in hundredths of a percent
 uint64_t
-Factor(WMT::Device device) {
-  static const uint64_t factor = [device] {
+Factor() {
+  static const uint64_t factor = [] {
     auto value = env::getEnvVar("MULLION_BUDGET_FACTOR");
-    if (value.empty()) {
-      // On <= 16 GiB unified-memory Macs (working set <= 13 GiB), cap the default normal-pressure GPU budget at 45%
-      // (~4.8 GiB on 16 GiB) so D3D12 residency managers leave enough unified memory for macOS, Wine/FEX, launchers,
-      // and game CPU heaps while staying above 4 GiB minimum checks.
-      return device.recommendedMaxWorkingSetSize() <= (uint64_t(13) << 30) ? uint64_t(4500) : uint64_t(7000);
-    }
+    if (value.empty())
+      return uint64_t(7000);
     double f = atof(value.c_str());
     if (!(f >= 0.25 && f <= 0.95)) {
       WARN("MULLION_BUDGET_FACTOR=", value, " is not between 0.25 and 0.95: 0.95 is used");
@@ -80,7 +76,7 @@ Factor(WMT::Device device) {
 }
 
 struct Watched {
-  uint64_t budget = 0, pressure = 1;
+  uint64_t budget = 0;
   std::chrono::steady_clock::time_point asked{};
 };
 
@@ -95,8 +91,7 @@ Compute(WMT::Device device, uint64_t &pressure_out) {
   if (!fixed)
     WMTGetMemoryState(&pressure, &available);
   pressure_out = pressure;
-  const uint64_t factor = Factor(device);
-  const uint64_t share = factor == 9500 ? limit : device.recommendedMaxWorkingSetSize() / 10000 * factor;
+  const uint64_t share = Factor() == 9500 ? limit : device.recommendedMaxWorkingSetSize() / 10000 * Factor();
   return BudgetAt(limit, share, pressure, pressure >= 2 ? device.currentAllocatedSize() : 0, available);
 }
 
@@ -112,16 +107,9 @@ Budget(WMT::Device device) {
     if (watched.budget && budget != watched.budget)
       TRACE_IN(Memory, "budget ", budget >> 20, " MB at memory pressure ", pressure, " (was ", watched.budget >> 20,
                " MB)");
-    watched = {budget, pressure, now};
+    watched = {budget, now};
   }
   return watched.budget;
-}
-
-bool
-Short(WMT::Device device) {
-  Budget(device);
-  std::lock_guard lock(state_mutex);
-  return watched.pressure >= 2;
 }
 
 namespace {

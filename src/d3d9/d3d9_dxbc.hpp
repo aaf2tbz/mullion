@@ -31,6 +31,7 @@ struct SignatureElement {
   UINT reg = 0;
   UINT mask = 0xF;
   UINT system_value = D3D_NAME_UNDEFINED;
+  UINT component_type = D3D_REGISTER_COMPONENT_FLOAT32;
 };
 
 namespace detail {
@@ -127,13 +128,13 @@ inline std::vector<DWORD> src_input(
   );
 }
 
-// the resource (texture) and sampler a sampling instruction reads: a program's own registers, named by number. both are
-// read with their components in order, as a compiler writes them
-inline std::vector<DWORD> src_resource(UINT reg) {
+// the resource (texture) and sampler a sampling instruction reads: a program's own registers, named by number. the
+// texel's components are read through the resource's swizzle
+inline std::vector<DWORD> src_resource(UINT reg, DWORD swizzle = 0xE4) {
   return {detail::operand_token(
               D3D10_SB_OPERAND_TYPE_RESOURCE,
               ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
-                  detail::swizzle_bits(0xE4),
+                  detail::swizzle_bits(swizzle),
               D3D10_SB_OPERAND_INDEX_1D
           ),
           reg};
@@ -144,6 +145,17 @@ inline std::vector<DWORD> src_sampler(UINT reg) {
               D3D10_SB_OPERAND_TYPE_SAMPLER,
               ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
                   detail::swizzle_bits(0xE4),
+              D3D10_SB_OPERAND_INDEX_1D
+          ),
+          reg};
+}
+
+// the sampler of a gather, which names the one channel it reads
+inline std::vector<DWORD> src_gather_sampler(UINT reg, UINT channel) {
+  return {detail::operand_token(
+              D3D10_SB_OPERAND_TYPE_SAMPLER,
+              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(channel),
               D3D10_SB_OPERAND_INDEX_1D
           ),
           reg};
@@ -296,6 +308,20 @@ public:
     program_.push_back(reg);
     program_.push_back(name);
   }
+  // the face of the triangle the pixel is on, all bits set for the front one
+  void declare_input_front_face(UINT reg) {
+    program_.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_DCL_INPUT_PS_SGV) |
+                       ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(4) |
+                       ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(D3D10_SB_INTERPOLATION_CONSTANT));
+    program_.push_back(detail::operand_token(
+        D3D10_SB_OPERAND_TYPE_INPUT,
+        ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+            ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(0x10),
+        D3D10_SB_OPERAND_INDEX_1D
+    ));
+    program_.push_back(reg);
+    program_.push_back(D3D10_SB_NAME_IS_FRONT_FACE);
+  }
   // a pixel shader's depth: oDepth is declared as DCL_OUTPUT with the depth operand type, which is what a compiler
   // emits for SV_Depth and what the shader converter turns into the Metal fragment function's depth output
   void declare_output_depth() {
@@ -353,40 +379,66 @@ public:
   void declare_texture3d(UINT reg) { declare_texture(reg, D3D10_SB_RESOURCE_DIMENSION_TEXTURE3D); }
   // the constant buffer at `slot`, holding `count` four-component registers. DYNAMIC_INDEXED so c[a0.x] is a legal
   // index (Microsoft Learn, dcl_constantbuffer; d3d12tokenizedprogramformat.hpp D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED)
-  void declare_constant_buffer(UINT slot, UINT count) {
-    program_.push_back(
+  UINT declare_constant_buffer(UINT slot, UINT count) {
+    if (buffer_mask_ & (1u << slot))
+      return slot;
+    buffer_mask_ |= 1u << slot;
+    buffers_.push_back(
         ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER) |
         ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(4) |
         ENCODE_D3D10_SB_D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN(D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED)
     );
-    program_.push_back(detail::operand_token(
+    buffers_.push_back(detail::operand_token(
         D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER,
         ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
             ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(0xF0),
         D3D10_SB_OPERAND_INDEX_2D
     ));
-    program_.push_back(slot);
-    program_.push_back(count);
+    buffers_.push_back(slot);
+    buffers_.push_back(count);
+    return slot;
   }
 
+  UINT buffer_mask() const { return buffer_mask_; }
+
   // a texture sample: the texels the resource holds at the coordinate, read through the sampler
-  void sample(const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler) {
-    instruction(D3D10_SB_OPCODE_SAMPLE, false, {dest, coord, src_resource(resource), src_sampler(sampler)});
+  void sample(
+      const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler, DWORD swizzle = 0xE4
+  ) {
+    instruction(D3D10_SB_OPCODE_SAMPLE, false, {dest, coord, src_resource(resource, swizzle), src_sampler(sampler)});
+  }
+  // one channel of the four texels around the coordinate
+  void gather4(
+      const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler, UINT channel,
+      DWORD swizzle
+  ) {
+    instruction(
+        D3D10_1_SB_OPCODE_GATHER4, false,
+        {dest, coord, src_resource(resource, swizzle), src_gather_sampler(sampler, channel)}
+    );
+  }
+  // the size of a texel of the top level, in coordinates
+  void texel_size(const std::vector<DWORD> &dest, UINT resource) {
+    const auto start = program_.size();
+    instruction(D3D10_SB_OPCODE_RESINFO, false, {dest, src_immediate_int(0), src_resource(resource)});
+    program_[start] |= ENCODE_D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE(D3D10_SB_RESINFO_INSTRUCTION_RETURN_RCPFLOAT);
   }
   // texldl: the texels at an explicit level of detail (Microsoft Learn, texldl)
   void sample_l(
       const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler,
-      const std::vector<DWORD> &lod
+      const std::vector<DWORD> &lod, DWORD swizzle
   ) {
-    instruction(D3D10_SB_OPCODE_SAMPLE_L, false, {dest, coord, src_resource(resource), src_sampler(sampler), lod});
+    instruction(
+        D3D10_SB_OPCODE_SAMPLE_L, false, {dest, coord, src_resource(resource, swizzle), src_sampler(sampler), lod}
+    );
   }
   // texldd: the texels at an explicit gradient (Microsoft Learn, texldd)
   void sample_d(
       const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler,
-      const std::vector<DWORD> &ddx, const std::vector<DWORD> &ddy
+      const std::vector<DWORD> &ddx, const std::vector<DWORD> &ddy, DWORD swizzle
   ) {
     instruction(
-        D3D10_SB_OPCODE_SAMPLE_D, false, {dest, coord, src_resource(resource), src_sampler(sampler), ddx, ddy}
+        D3D10_SB_OPCODE_SAMPLE_D, false, {dest, coord, src_resource(resource, swizzle), src_sampler(sampler), ddx, ddy}
     );
   }
 
@@ -459,28 +511,33 @@ public:
   void instruction(
       D3D10_SB_OPCODE_TYPE opcode, bool saturate, std::initializer_list<std::vector<DWORD>> operands
   ) {
-    std::vector<DWORD> tokens;
+    const auto start = program_.size();
+    program_.push_back(0);
     for (const auto &operand : operands)
-      tokens.insert(tokens.end(), operand.begin(), operand.end());
-    const DWORD head = ENCODE_D3D10_SB_OPCODE_TYPE(opcode) |
-                       ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH((DWORD)(1 + tokens.size())) |
-                       ENCODE_D3D10_SB_INSTRUCTION_SATURATE(saturate);
-    program_.push_back(head);
-    program_.insert(program_.end(), tokens.begin(), tokens.end());
+      program_.insert(program_.end(), operand.begin(), operand.end());
+    program_[start] = ENCODE_D3D10_SB_OPCODE_TYPE(opcode) |
+                      ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH((DWORD)(program_.size() - start)) |
+                      ENCODE_D3D10_SB_INSTRUCTION_SATURATE(saturate) |
+                      // factors stay in the order written: rcp(0) * 0 * 2 is 0, and (rcp(0) * 2) * 0 is NaN
+                      ENCODE_D3D11_SB_INSTRUCTION_PRECISE_VALUES(opcode == D3D10_SB_OPCODE_MUL ? 0xF : 0);
   }
 
   // the container: the two signatures, then the program and its ret
   std::vector<DWORD> container() const {
-    std::vector<DWORD> program = program_;
-    program.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_RET) |
-                      ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1));
-
-    // the SHEX chunk: the program's version token (which stage it is of, and shader model 5.0), the length of what
-    // follows in words (which counts the two, as a compiler's own container has it), then the instructions
+    // buffer references become known while emitting the body. declarations precede its first instruction.
+    const auto words = 2 + 1 + buffers_.size() + program_.size() + 1;
     std::vector<DWORD> shex;
+    shex.reserve(words);
     shex.push_back(ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN((UINT)stage_, 5, 0));
-    shex.push_back((DWORD)(2 + program.size()));
-    shex.insert(shex.end(), program.begin(), program.end());
+    shex.push_back((DWORD)words);
+    // as HLSL's compiler declares unless it is told /Gis. a position is still computed as written (airconv's UseFastMath)
+    shex.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS) |
+                   ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1) |
+                   ENCODE_D3D10_SB_GLOBAL_FLAGS(D3D10_SB_GLOBAL_FLAG_REFACTORING_ALLOWED));
+    shex.insert(shex.end(), buffers_.begin(), buffers_.end());
+    shex.insert(shex.end(), program_.begin(), program_.end());
+    shex.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_RET) |
+                   ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1));
 
     const auto isgn = signature(inputs_, true);
     const auto osgn = signature(outputs_, false);
@@ -494,7 +551,7 @@ public:
     // 'DXBC', the checksum (filled in below), the version, the container's size, and the offsets of the chunks
     constexpr UINT kHeaderWords = 4 + 1 + 1 + 1 + 1;
     std::vector<DWORD> container;
-    container.reserve(kHeaderWords + 3 * 2 + 64);
+    container.reserve(kHeaderWords + std::size(chunks) * 3 + isgn.size() + osgn.size() + shex.size());
     container.push_back(0x43425844); // 'DXBC', little endian
     container.push_back(0);          // checksum[0]
     container.push_back(0);          // checksum[1]
@@ -553,7 +610,7 @@ private:
       chunk.push_back(name_offset);
       chunk.push_back(elements[at].index);
       chunk.push_back(elements[at].system_value);
-      chunk.push_back(elements[at].semantic.empty() ? D3D_REGISTER_COMPONENT_UNKNOWN : D3D_REGISTER_COMPONENT_FLOAT32);
+      chunk.push_back(elements[at].semantic.empty() ? D3D_REGISTER_COMPONENT_UNKNOWN : elements[at].component_type);
       chunk.push_back(elements[at].reg);
       const BYTE mask = (BYTE)elements[at].mask;
       // an input's second mask byte says which components the shader always reads, an output's which it never writes
@@ -579,7 +636,8 @@ private:
   Stage stage_;
   std::vector<SignatureElement> inputs_;
   std::vector<SignatureElement> outputs_;
-  std::vector<DWORD> program_;
+  UINT buffer_mask_ = 0;
+  std::vector<DWORD> buffers_, program_;
 };
 
 } // namespace mullion::d3d9::dxbc

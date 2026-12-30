@@ -1,15 +1,15 @@
 # a pooled allocation keeps the views the released texture made, under that texture's view numbers
 # family native
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index a7a6c5b..bf577ec 100644
 --- a/src/d3d11/d3d11_texture_device.cpp
 +++ b/src/d3d11/d3d11_texture_device.cpp
-@@ -747,8 +747,8 @@
-     Rc<TextureAllocation> reused = recyclable ? pool->take(texture->info()) : nullptr;
-     Rc<TextureAllocation> allocation;
-     if (reused) {
--      std::vector<TextureViewRef> retired;
--      texture->rename(std::move(reused), retired);
-+      reused->descriptor = texture.ptr();
-+      texture->rename(std::move(reused));
-       allocation = texture->current();
+@@ -666,7 +666,7 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
+       pool->age();
+     Rc<TextureAllocation> allocation = recyclable ? pool->take(texture->info()) : nullptr;
+     if (allocation) {
+-      allocation->rebind(*texture);
++      allocation->descriptor = texture.ptr();
      } else {
-       uint64_t before = recyclable ? pDevice->GetMTLDevice().currentAllocatedSize() : 0;
+       allocation = texture->allocate(flags);
+       if (recyclable && allocation->texture() && TexturePool::describe(*allocation, texture->info()))

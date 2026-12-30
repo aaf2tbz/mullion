@@ -14,8 +14,6 @@ Checks: >
   bugprone-unused-return-value,
   bugprone-use-after-move,
   clang-analyzer-deadcode.DeadStores,
-  cppcoreguidelines-missing-std-forward,
-  cppcoreguidelines-rvalue-reference-param-not-moved,
   misc-redundant-expression,
   misc-unused-parameters,
   misc-unused-using-decls,

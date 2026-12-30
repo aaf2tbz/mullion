@@ -3,7 +3,6 @@
 #include "air_builder.hpp"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Value.h"
-#include "llvm/IR/TypedPointerType.h"
 #include <optional>
 
 namespace mullion::dxbc {
@@ -13,6 +12,7 @@ struct ConstantBufferDescriptor {
   llvm::Value *Metadata; // may be null
   // root constants: the root signature's 64-bit fields, each read whole (LoadConstantBuffer)
   bool Fields = false;
+  llvm::ConstantInt *ResidentRow = nullptr;
 };
 
 struct SamplerDescriptor {
@@ -89,8 +89,6 @@ protected:
   TouchIndirectBufferArg(llvm::Function *Fn, uint32_t ArgIndex, llvm::IRBuilder<> &Builder) {
     if (~ArgIndex == 0)
       return;
-    // pointers are opaque (LLVM 23): the argument is loaded as an i32 as it is; a bitcast to a typed pointer fails
-    // the verifier
     Builder.CreateLoad(Builder.getInt32Ty(), Fn->getArg(ArgIndex), /*isVolatile=*/true);
   }
 };

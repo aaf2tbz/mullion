@@ -2,30 +2,23 @@
 // run while the application still holds the implicit chain's back buffer or a depth-stencil surface.
 // - Reset with a back buffer or a depth-stencil surface still referenced by the application is D3DERR_INVALIDCALL, and
 //   the chain is as it was; after the references are released it succeeds.
-// - a windowed BackBufferFormat of D3DFMT_UNKNOWN is legal: the chain keeps the format it had (Microsoft Learn,
+// - a windowed BackBufferFormat of D3DFMT_UNKNOWN is legal and is the desktop's format (Microsoft Learn,
 //   IDirect3DDevice9::Reset: "D3DFMT_UNKNOWN can be specified for the windowed mode back buffer format").
 // - a width or height of zero is the window's client area.
-// - the caller's structure reports BackBufferWidth, BackBufferHeight and BackBufferCount as zero and BackBufferFormat
-//   as D3DFMT_UNKNOWN when the call returns; the back buffer, the viewport and the swap chain's present parameters are
-//   the new size.
+// - the caller's structure reports the chain's size, format and back buffer count when the call returns; the back
+//   buffer, the viewport and the swap chain's present parameters are the new size.
 // - all state is lost: the render states are the defaults, the textures, streams and shaders set are unbound, and a
 //   chain with EnableAutoDepthStencil has a depth-stencil surface of the new size with depth testing on.
 // - a fullscreen Reset is DXGI's SetFullscreenState (then Reset back to windowed); a multisampled chain that is not a
 //   discard chain, a swap effect that is not one and a format this build has none are refused and leave the chain as it
 //   was (the FLIP, COPY and multisampled chains that are accepted are tests/d3d9/d3d9_chain.cpp's).
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 struct Vertex {
   float x, y, z, rhw;
@@ -166,7 +159,7 @@ main() {
     expect(device->Reset(&bad_format) == D3DERR_INVALIDCALL, "Reset to a format this build has none of succeeded");
   }
 
-  // a windowed format of UNKNOWN keeps the format the chain had, and 0x0 is the window's client area
+  // a windowed format of UNKNOWN is the desktop's, and 0x0 is the window's client area
   {
     D3DPRESENT_PARAMETERS windowed = present;
     windowed.BackBufferWidth = 0;
@@ -174,10 +167,9 @@ main() {
     windowed.BackBufferFormat = D3DFMT_UNKNOWN;
     windowed.BackBufferCount = 0;
     CHECK(device->Reset(&windowed));
-    expect(windowed.BackBufferWidth == 0 && windowed.BackBufferHeight == 0,
-           "Reset left the caller's back buffer size set");
-    expect(windowed.BackBufferCount == 0, "Reset left the caller's back buffer count set");
-    expect(windowed.BackBufferFormat == D3DFMT_UNKNOWN, "Reset left the caller's back buffer format set");
+    // Windows writes what the chain was made with, not the zeros Microsoft Learn documents (Wine device.c test_reset)
+    expect(windowed.BackBufferCount == 1, "Reset did not report the chain's back buffer count");
+    expect(windowed.BackBufferFormat == D3DFMT_X8R8G8B8, "Reset did not report the chain's format");
 
     ComPtr<IDirect3DSurface9> resized;
     CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &resized));
@@ -187,9 +179,11 @@ main() {
     GetClientRect(window, &client);
     const UINT client_width = (UINT)(client.right - client.left);
     const UINT client_height = (UINT)(client.bottom - client.top);
+    expect(windowed.BackBufferWidth == client_width && windowed.BackBufferHeight == client_height,
+           "Reset did not report the chain's size");
     expect(resized_desc.Width == client_width && resized_desc.Height == client_height,
            "a 0x0 Reset did not take the window's client area");
-    expect(resized_desc.Format == D3DFMT_X8R8G8B8, "a UNKNOWN windowed format did not keep the chain's format");
+    expect(resized_desc.Format == D3DFMT_X8R8G8B8, "a UNKNOWN windowed format is not the desktop's");
 
     D3DVIEWPORT9 viewport{};
     CHECK(device->GetViewport(&viewport));
@@ -249,8 +243,7 @@ main() {
     explicit_parameters.EnableAutoDepthStencil = FALSE;
     explicit_parameters.AutoDepthStencilFormat = D3DFMT_UNKNOWN;
     CHECK(device->Reset(&explicit_parameters));
-    expect(explicit_parameters.BackBufferFormat == D3DFMT_UNKNOWN,
-           "Reset left the caller's explicit back buffer format set");
+    expect(explicit_parameters.BackBufferFormat == D3DFMT_A8R8G8B8, "Reset did not keep the format it was given");
 
     ComPtr<IDirect3DSurface9> resized;
     CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &resized));

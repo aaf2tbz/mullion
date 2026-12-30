@@ -45,19 +45,21 @@ if test_d3d12
   configure_file(output: 'feature_levels.hpp', configuration: data)
   subdir('d3d12')
   subdir('dxgi')
-  subdir('perf')
   subdir('compare')
 endif
 test('com_pointer', executable('com_pointer', 'com_pointer.cpp', override_options : ['cpp_std=c++20']))
 test('util_env', executable('util_env', 'util_env.cpp', dependencies : util_dep))
+test('config_integer', executable('config_integer', 'config_integer.cpp', dependencies : util_dep))
 subdir('d3d11')
 subdir('d3d10')
+
+if is_variable('d3d9_dep')
+subdir('d3d9')
+endif
+subdir('perf')
 # as the library builds NVAPI (src/meson.build)
 if get_option('enable_nvapi')
   subdir('nvapi')
-endif
-if get_option('enable_d3d9')
-  subdir('d3d9')
 endif
 # the host's own tests build against the macOS LLVM, which a 32-bit build does not make
 if is_variable('llvm_include_path_darwin')

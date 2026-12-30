@@ -2,18 +2,29 @@
 // enumerates and the devices it makes.
 #pragma once
 #include "d3d9_common.hpp"
+#include "d3d9_on12.hpp"
+#include <optional>
+#include <span>
 
 namespace mullion::d3d9 {
 
-// a new Direct3D 9 object over DXGI's adapters, which is where this build's
-// Metal devices are; null when DXGI has no factory, which is what a machine
-// without Metal looks like here. `extended` is what Direct3DCreate9Ex asks for:
-// the same object also answers IDirect3D9Ex, and CreateDeviceEx makes a device
-// that answers IDirect3DDevice9Ex.
-IDirect3D9 *create_direct3d(bool extended = false);
+inline constexpr UINT presentation_intervals = D3DPRESENT_INTERVAL_IMMEDIATE | D3DPRESENT_INTERVAL_ONE;
+D3DCAPS9 caps_of(UINT adapter, D3D_FEATURE_LEVEL level);
+struct Adapter9 {
+  struct On12 {
+    ComPtr<IUnknown> device;
+    ComPtr<IUnknown> queue;
+    UINT node;
+  };
+  ComPtr<IDXGIAdapter1> dxgi;
+  std::optional<On12> on12;
 
-// Fullscreen exclusive mode tracking for GetAdapterDisplayMode (Wine device.c test_display_modes).
-void d3d9_enter_exclusive_mode(IDirect3D9 *d3d, UINT width, UINT height);
-void d3d9_leave_exclusive_mode(IDirect3D9 *d3d);
+  HRESULT configure(std::span<const D3D9ON12_ARGS> overrides);
+  HRESULT native(ID3D11Device **device, D3D_FEATURE_LEVEL *feature) const;
+  HRESULT create(ID3D11Device **device) const;
+};
+
+HRESULT create_direct3d(bool extended, const D3D9ON12_ARGS *args, UINT count, IDirect3D9Ex **out);
+
 
 } // namespace mullion::d3d9

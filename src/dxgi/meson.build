@@ -14,7 +14,7 @@ dxgi_link_depends = []
 dxgi_deps = [ mullion_dep, util_dep, winemetal_dep ]
 
 if mullion_crossbuild
-  dxgi_lib = shared_library('dxgi', dxgi_src, dxgi_res,
+  dxgi_dll = shared_library('dxgi', dxgi_src, dxgi_res,
     name_prefix         : '',
     dependencies        : dxgi_deps,
     include_directories : [ mullion_include_path ],
@@ -26,23 +26,23 @@ if mullion_crossbuild
   )
 else
   # Native: linked into the single dylib (see src/mullion-native).
-  dxgi_lib = static_library('dxgi', dxgi_src, dxgi_res,
+  dxgi_dll = static_library('dxgi', dxgi_src, dxgi_res,
     dependencies        : dxgi_deps,
     include_directories : [ mullion_include_path ],
   )
 endif
 
 dxgi_dep = declare_dependency(
-  link_with           : [ dxgi_lib ],
+  link_with           : [ dxgi_dll ],
   include_directories : [ mullion_include_path, include_directories('.') ],
 )
 
 if wine_builtin_dll
-custom_target('postprocess_libdxgi',
-  input : dxgi_lib,
+dxgi_builtin = custom_target('postprocess_libdxgi',
+  input : dxgi_dll,
   output: 'dxgi.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : dxgi_lib,
+  depends : winemetal_builtin,
   build_by_default : true
 )
 endif

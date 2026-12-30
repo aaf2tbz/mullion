@@ -2,6 +2,7 @@
 // states this fixed-function path can honour (d3d9_state.cpp turns their values into the D3D11 state objects a draw
 // binds), the depth-stencil surfaces, the render targets, and the viewport a draw is placed and clipped by.
 #include "d3d9_device.hpp"
+#include <utility>
 #include <vector>
 
 namespace mullion::d3d9 {
@@ -53,19 +54,56 @@ ID3D11DepthStencilView *
 MTLD3D9Device::bound_depth_stencil() const {
   if (!depth_stencil_view_ || !depth_stencil_)
     return nullptr;
-  D3D11_TEXTURE2D_DESC desc{};
-  depth_stencil_->texture()->GetDesc(&desc);
-  if (desc.Width != target_width_ || desc.Height != target_height_ || desc.SampleDesc.Count != target_samples_)
-    return nullptr;
-  return depth_stencil_view_.Get();
+  // a NULL target alone is no attachment: the draw is the depth surface's, whatever size either has (Wine visual.c
+  // test_null_format)
+  if (render_target_count_ == 1 && null_target())
+    return depth_stencil_view_.Get();
+  D3DSURFACE_DESC desc{};
+  depth_stencil_->GetDesc(&desc);
+  const UINT samples = std::max<UINT>(desc.MultiSampleType, 1);
+  return desc.Width >= target_width_ && desc.Height >= target_height_ && samples == target_samples_
+             ? depth_stencil_view_.Get()
+             : nullptr;
+}
+
+bool
+MTLD3D9Device::null_target() const {
+  D3DSURFACE_DESC desc{};
+  return render_targets_[0] && SUCCEEDED(render_targets_[0]->GetDesc(&desc)) && DWORD(desc.Format) == kNULLFormat;
+}
+
+void
+MTLD3D9Device::bind_targets(bool srgb) {
+  ID3D11DepthStencilView *depth_stencil = bound_depth_stencil();
+  ID3D11RenderTargetView *targets[kMaxRenderTargets]{};
+  for (UINT at = 0; at < render_target_count_; at++) {
+    if (!render_target_objects_[at])
+      continue;
+    render_target_objects_[at]->invalidate_readback();
+    D3DSURFACE_DESC desc{};
+    render_targets_[at]->GetDesc(&desc);
+    // a higher slot of another size or sample count stays set, and a draw leaves it as it was. a surface in two slots
+    // is drawn through the lower one: D3D11 refuses the pair and would keep the targets of the draw before
+    if (!at || (desc.Width == target_width_ && desc.Height == target_height_ &&
+                std::max<UINT>(desc.MultiSampleType, 1) == target_samples_ &&
+                std::find(render_targets_, render_targets_ + at, render_targets_[at]) == render_targets_ + at))
+      targets[at] = srgb ? srgb_target_view(at) : render_target_views_[at].Get();
+  }
+  if (depth_stencil) {
+    depth_stencil_->invalidate_readback();
+    if (null_target())
+      targets[0] = nullptr;
+  }
+  context_->OMSetRenderTargets(render_target_count_, targets, depth_stencil);
 }
 
 // a clear of the whole target or of the rectangles the call names, as D3D9's is: `count` rectangles of `rects`, each
-// clipped to the viewport, the scissor rectangle while the scissor test is on, and the target, and a rectangle that
-// names no pixel clears none. No rectangles at all (`rects` NULL) is the whole of what those clips leave; `count` of 0
-// with rectangles named clears none of them (Wine visual.c clear_test). Colour and depth have a D3D11 clear of a part
-// of a view (ID3D11DeviceContext1::ClearView); the stencil of part of a surface has none, so a rectangle's stencil is a
-// scissored draw that replaces it (clear_stencil_rects).
+// clipped to the viewport, the scissor rectangle while the scissor test is on, and each surface it clears, whose sizes
+// may differ (Wine visual.c test_clear_different_size_surfaces), and a rectangle that names no pixel clears none. No
+// rectangles at all (`rects` NULL) is the whole of what those clips leave; `count` of 0 with rectangles named clears
+// none of them (Wine visual.c clear_test). Colour and depth have a D3D11 clear of a part of a view
+// (ID3D11DeviceContext1::ClearView); the stencil of part of a surface has none, so a rectangle's stencil is a draw over
+// it that replaces it (clear_stencil_rects).
 HRESULT
 MTLD3D9Device::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR colour, float depth, DWORD stencil) {
   if (HRESULT lost = lost_reason(); FAILED(lost))
@@ -90,38 +128,32 @@ MTLD3D9Device::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR co
 
   // D3D9 clips a clear to the viewport, narrowed by the scissor rectangle while the scissor test is on (Wine visual.c
   // clear_test: a clear with a viewport set leaves the pixels outside it as they were, and a scissor clips both a full
-  // clear and a rectangle of one). The target is the last clip.
-  RECT clip = clip_rect();
-  clip.left = std::max<LONG>(clip.left, 0);
-  clip.top = std::max<LONG>(clip.top, 0);
-  clip.right = std::min<LONG>(clip.right, (LONG)target_width_);
-  clip.bottom = std::min<LONG>(clip.bottom, (LONG)target_height_);
-
+  // clear and a rectangle of one). The surface it clears is the last clip
+  const RECT clip = clip_rect();
   std::vector<D3D11_RECT> regions;
-  if (!rects) {
-    if (clip.right > clip.left && clip.bottom > clip.top)
-      regions.push_back(D3D11_RECT{clip.left, clip.top, clip.right, clip.bottom});
-  } else if (count) {
-    regions.reserve(count);
-    for (DWORD at = 0; at < count; at++) {
-      const int64_t left = std::max<int64_t>(rects[at].x1, clip.left);
-      const int64_t top = std::max<int64_t>(rects[at].y1, clip.top);
-      const int64_t right = std::min<int64_t>(rects[at].x2, clip.right);
-      const int64_t bottom = std::min<int64_t>(rects[at].y2, clip.bottom);
-      if (right <= left || bottom <= top)
-        continue;
-      regions.push_back(D3D11_RECT{(LONG)left, (LONG)top, (LONG)right, (LONG)bottom});
-    }
-  }
-  // every named rectangle was empty, or the call named rectangles but no count: there is nothing to clear, and the
-  // target is as the call found it
-  if (regions.empty())
-    return S_OK;
-  const UINT region_count = (UINT)regions.size();
-  const D3D11_RECT *region_data = regions.data();
-  // a single region that covers the target is the plain clear of the whole view
-  const bool whole_target = region_count == 1 && region_data[0].left == 0 && region_data[0].top == 0 &&
-                            region_data[0].right == (LONG)target_width_ && region_data[0].bottom == (LONG)target_height_;
+  enum class Cover { None, Part, Whole };
+  auto cover = [&](const D3DSURFACE_DESC &surface) {
+    regions.clear();
+    auto add = [&](const D3DRECT &rect) {
+      const D3D11_RECT region{std::max<LONG>({rect.x1, clip.left, 0}), std::max<LONG>({rect.y1, clip.top, 0}),
+                              std::min<LONG>({rect.x2, clip.right, (LONG)surface.Width}),
+                              std::min<LONG>({rect.y2, clip.bottom, (LONG)surface.Height})};
+      if (region.left < region.right && region.top < region.bottom)
+        regions.push_back(region);
+    };
+    if (!rects)
+      add({clip.left, clip.top, clip.right, clip.bottom});
+    else
+      std::for_each(rects, rects + count, add);
+    if (regions.empty())
+      return Cover::None;
+    // a single region that covers the surface is the plain clear of the whole view
+    const D3D11_RECT &first = regions.front();
+    return regions.size() == 1 && !first.left && !first.top && first.right == (LONG)surface.Width &&
+                   first.bottom == (LONG)surface.Height
+               ? Cover::Whole
+               : Cover::Part;
+  };
 
   if (flags & D3DCLEAR_TARGET) {
     float rgba[4] = {channel(colour, 16), channel(colour, 8), channel(colour, 0), channel(colour, 24)};
@@ -138,14 +170,26 @@ MTLD3D9Device::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR co
     for (UINT at = 0; at < render_target_count_ && at < kMaxRenderTargets; at++) {
       if (!render_target_views_[at])
         continue;
-      if (whole_target || !context1_)
+      D3DSURFACE_DESC surface{};
+      render_targets_[at]->GetDesc(&surface);
+      const Cover covered = cover(surface);
+      if (covered == Cover::None)
+        continue;
+      render_target_objects_[at]->invalidate_readback();
+      if (covered == Cover::Whole || !context1_)
         context_->ClearRenderTargetView(render_target_views_[at].Get(), rgba);
       else
-        context1_->ClearView(render_target_views_[at].Get(), rgba, region_data, region_count);
+        context1_->ClearView(render_target_views_[at].Get(), rgba, regions.data(), (UINT)regions.size());
     }
   }
-  if (dsv && (clear_depth || clear_stencil)) {
-    if (whole_target) {
+  if (clear_depth || clear_stencil) {
+    D3DSURFACE_DESC surface{};
+    depth_stencil_->GetDesc(&surface);
+    const Cover covered = cover(surface);
+    if (covered == Cover::None)
+      return S_OK;
+    depth_stencil_->invalidate_readback();
+    if (covered == Cover::Whole) {
       UINT surfaces = 0;
       if (clear_depth)
         surfaces |= D3D11_CLEAR_DEPTH;
@@ -157,16 +201,14 @@ MTLD3D9Device::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR co
       // whose depth-stencil branch clears the depth of each rectangle it is given, at the depth it is given)
       if (clear_depth) {
         if (context1_) {
-          context1_->ClearView(dsv, &depth, region_data, region_count);
+          context1_->ClearView(dsv, &depth, regions.data(), (UINT)regions.size());
         } else {
           ERR_ONCE("D3D9: clearing the depth of part of a surface needs the context's ClearView, which this device's "
                    "Direct3D 11 context has not.");
         }
       }
-      // a rectangle's stencil: ClearView writes a DSV's depth, not its stencil, so the stencil of each rectangle is a
-      // scissored draw that always replaces (Microsoft Learn, IDirect3DDevice9::Clear)
       if (clear_stencil)
-        clear_stencil_rects(region_data, region_count, (UINT8)stencil);
+        return clear_stencil_rects(regions.data(), (UINT)regions.size(), (UINT8)stencil);
     }
   }
   return S_OK;
@@ -248,24 +290,11 @@ MTLD3D9Device::CreateRenderTarget(UINT width, UINT height, D3DFORMAT format, D3D
   if (FAILED(d3d11_device_->CreateTexture2D(&desc, nullptr, &texture)))
     return D3DERR_INVALIDCALL;
 
-  // a lockable target also has the CPU's copy its lock goes through: a staging texture of the same size and format
-  ComPtr<ID3D11Texture2D> staging;
-  if (lockable) {
-    D3D11_TEXTURE2D_DESC staging_desc = desc;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.BindFlags = 0;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(d3d11_device_->CreateTexture2D(&staging_desc, nullptr, &staging)))
-      return D3DERR_INVALIDCALL;
-  }
-
   ComPtr<MTLD3D9Surface> result;
   result.Attach(new MTLD3D9Surface(
-      static_cast<IDirect3DDevice9 *>(this), texture, format, D3DPOOL_DEFAULT, false, context_, D3DUSAGE_RENDERTARGET,
-      false, nullptr, 0, nullptr, 0, nullptr, 0, false, true
+      static_cast<IDirect3DDevice9 *>(this), texture, format, D3DPOOL_DEFAULT, lockable, context_, D3DUSAGE_RENDERTARGET,
+      false, nullptr, 0, nullptr, 0, false, true
   ));
-  if (staging)
-    result->set_render_target_staging(staging);
   *surface = result.Detach();
   return S_OK;
 }
@@ -279,7 +308,7 @@ MTLD3D9Device::CreateDepthStencilSurface(UINT width, UINT height, D3DFORMAT form
 
 HRESULT
 MTLD3D9Device::create_depth_stencil_surface(UINT width, UINT height, D3DFORMAT format,
-                                            D3DMULTISAMPLE_TYPE multisample, DWORD multisample_quality, WINBOOL,
+                                            D3DMULTISAMPLE_TYPE multisample, DWORD multisample_quality, WINBOOL discard,
                                             DWORD extra_usage, IDirect3DSurface9 **surface,
                                             HANDLE *shared_handle, bool implicit) {
   if (!surface || !width || !height)
@@ -318,12 +347,14 @@ MTLD3D9Device::create_depth_stencil_surface(UINT width, UINT height, D3DFORMAT f
 
   ComPtr<MTLD3D9Surface> result;
   result.Attach(new MTLD3D9Surface(
-      static_cast<IDirect3DDevice9 *>(this), texture, format, D3DPOOL_DEFAULT, false, context_,
-      D3DUSAGE_DEPTHSTENCIL | extra_usage, true, nullptr, 0, static_cast<IDirect3DDevice9 *>(this), 0, nullptr, 0, true,
-      !implicit
+      static_cast<IDirect3DDevice9 *>(this), texture, format, D3DPOOL_DEFAULT,
+      sample_count == 1 && is_lockable_depth_stencil_format(format), context_, D3DUSAGE_DEPTHSTENCIL | extra_usage,
+      true, nullptr, 0, static_cast<IDirect3DDevice9 *>(this), 0, true, !implicit
   ));
   if (implicit)
     result->set_implicit_surface();
+  if (discard)
+    result->set_undefined_after_present();
   *surface = result.Detach();
   return S_OK;
 }
@@ -331,7 +362,8 @@ MTLD3D9Device::create_depth_stencil_surface(UINT width, UINT height, D3DFORMAT f
 // D3D9's NumSimultaneousRTs targets: a pixel shader writes oC0 to slot 0 and oC3 to slot 3 (Microsoft Learn,
 // IDirect3DDevice9::SetRenderTarget and D3DCAPS9::NumSimultaneousRTs). The slots are independent: slot 2 may be set
 // with slot 1 empty, and clearing slot 1 leaves slot 2's target bound. Slot 0 is the frame's target and cannot be
-// empty, and every target has slot 0's size (the depth-stencil surface may be larger, and is clipped to it).
+// empty. A target of another size is taken in any slot: a clear reaches it (Wine visual.c
+// test_clear_different_size_surfaces), and a draw writes the slots of slot 0's size (bind_targets).
 HRESULT
 MTLD3D9Device::SetRenderTarget(DWORD index, IDirect3DSurface9 *surface) {
   if (index >= kMaxRenderTargets)
@@ -364,12 +396,6 @@ MTLD3D9Device::SetRenderTarget(DWORD index, IDirect3DSurface9 *surface) {
   const UINT level = ours->level();
   const UINT target_width = std::max(1u, desc.Width >> level);
   const UINT target_height = std::max(1u, desc.Height >> level);
-  // slot 0 defines the set's size (a new slot 0 resets the slots above it, whose views are of the old size); every
-  // other slot is slot 0's size
-  if (index != 0 && (target_width != target_width_ || target_height != target_height_)) {
-    ERR_ONCE("D3D9: a render target of another size than the first one is not taken.");
-    return D3DERR_INVALIDCALL;
-  }
   // the depth-stencil surface may be larger or smaller than the incoming target (Wine device.c sets a 128x128
   // depth surface while the back buffer is larger); sample counts must still match. The incoming target's
   // dimensions are the ones validated, not the slot-0 target being replaced
@@ -385,49 +411,23 @@ MTLD3D9Device::SetRenderTarget(DWORD index, IDirect3DSurface9 *surface) {
       return D3DERR_INVALIDCALL;
     }
   }
-  // every target of the set has slot 0's sample count, and a new slot 0 brings its own
   if (index != 0 && desc.SampleDesc.Count > 1 && target_samples_ > 1 && desc.SampleDesc.Count != target_samples_) {
     ERR_ONCE("D3D9: a render target with another sample count than the first one is not taken.");
     return D3DERR_INVALIDCALL;
   }
 
-  // the view of that level, not of the top one: a render target of a mipmapped texture draws into the level its surface
-  // is, at the level's size
-  D3D11_RENDER_TARGET_VIEW_DESC view_desc{};
-  view_desc.Format = desc.Format;
-  if (desc.SampleDesc.Count > 1) {
-    view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
-  } else {
-    view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    view_desc.Texture2D.MipSlice = level;
-  }
-  ComPtr<ID3D11RenderTargetView> view;
-  if (FAILED(d3d11_device_->CreateRenderTargetView(ours->texture(), &view_desc, &view)))
+  ID3D11RenderTargetView *view = surface_render_view(ours.Get());
+  if (!view)
     return D3DERR_INVALIDCALL;
   release_render_target(index);
-  // Application-created targets need a private ref while bound so public Release cannot free them mid-draw.
-  // Implicit surfaces (device back buffer, additional-chain buffers, auto DS) stay alive via their owner until
-  // destroy_implicit — a private ref must not be the thing that deletes them on unbind (Wine stateblock
-  // rendertarget_switch: Release additional chain after SetRenderTarget back to the original).
-  if (!ours->implicit_surface() && surface != static_cast<IDirect3DSurface9 *>(back_buffer_surface_)) {
-    ours->add_private_ref();
-    render_target_objects_[index] = ours.Get();
-    render_target_held_[index] = true;
-  }
+  ours->add_private_ref();
+  render_target_objects_[index] = ours.Get();
   render_targets_[index] = surface;
   render_target_views_[index] = view;
   if (render_target_count_ <= index)
     render_target_count_ = index + 1;
   if (index != 0)
     return S_OK;
-  if (target_width_ != target_width || target_height_ != target_height || target_samples_ != desc.SampleDesc.Count) {
-    // the higher slots were views of the old size or sample count, and D3D11 needs every target of a draw to match
-    for (UINT at = 1; at < kMaxRenderTargets; at++) {
-      release_render_target(at);
-      render_target_views_[at].Reset();
-    }
-    render_target_count_ = 1;
-  }
   target_width_ = target_width;
   target_height_ = target_height;
   target_samples_ = desc.SampleDesc.Count;
@@ -441,6 +441,7 @@ MTLD3D9Device::SetRenderTarget(DWORD index, IDirect3DSurface9 *surface) {
   // device_reset_viewport_state, dlls/d3d9/device.c), so a game that switches targets and draws without another
   // SetViewport draws over the new target rather than over the old one's place in it
   viewport_ = D3DVIEWPORT9{0, 0, target_width, target_height, 0.0f, 1.0f};
+  state_.render().invalidate(RenderState::Binding::Viewport);
   return S_OK;
 }
 
@@ -468,23 +469,22 @@ MTLD3D9Device::SetDepthStencilSurface(IDirect3DSurface9 *surface) {
     return D3DERR_INVALIDCALL;
   }
 
-  // a depth texture is typeless so that it can be sampled as well, so the view names the concrete depth format
-  D3DSURFACE_DESC bound_desc{};
-  if (FAILED(surface->GetDesc(&bound_desc)))
-    return D3DERR_INVALIDCALL;
-  D3D11_DEPTH_STENCIL_VIEW_DESC depth_view_desc{};
-  depth_view_desc.Format = to_dxgi_depth_format(bound_desc.Format);
-  if (depth_view_desc.Format == DXGI_FORMAT_UNKNOWN)
-    depth_view_desc.Format = desc.Format;
-  if (desc.SampleDesc.Count > 1) {
-    depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
-  } else {
-    depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-    depth_view_desc.Texture2D.MipSlice = ours->level();
+  auto &view = ours->views().depth;
+  if (!view) {
+    // a depth texture is typeless so that it can be sampled as well, so the view names the concrete depth format
+    D3D11_DEPTH_STENCIL_VIEW_DESC depth_view_desc{};
+    depth_view_desc.Format = to_dxgi_depth_format(ours->format());
+    if (depth_view_desc.Format == DXGI_FORMAT_UNKNOWN)
+      depth_view_desc.Format = desc.Format;
+    if (desc.SampleDesc.Count > 1) {
+      depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    } else {
+      depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+      depth_view_desc.Texture2D.MipSlice = ours->level();
+    }
+    if (FAILED(d3d11_device_->CreateDepthStencilView(ours->texture(), &depth_view_desc, &view)))
+      return D3DERR_INVALIDCALL;
   }
-  ComPtr<ID3D11DepthStencilView> view;
-  if (FAILED(d3d11_device_->CreateDepthStencilView(ours->texture(), &depth_view_desc, &view)))
-    return D3DERR_INVALIDCALL;
   clear_depth_stencil();
   depth_stencil_ = static_cast<MTLD3D9Surface *>(ours.Get());
   // an application-created depth-stencil surface is kept alive by a private reference while it is bound; the automatic
@@ -520,6 +520,7 @@ MTLD3D9Device::SetViewport(const D3DVIEWPORT9 *viewport) {
   // target, an empty one and an inverted Z range are all kept, and the raster clips the draw at the target (Wine
   // device.c test_set_viewport sets one as wide as the maximum texture, over a much smaller one)
   viewport_ = *viewport;
+  state_.render().invalidate(RenderState::Binding::Viewport);
   if (recording_)
     record(StateKey{StateKey::Viewport, 0, 0});
   return S_OK;
@@ -537,12 +538,16 @@ HRESULT
 MTLD3D9Device::SetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX *matrix) {
   if (!matrix)
     return D3DERR_INVALIDCALL;
-  D3DMATRIX *slot = state_.transform(state);
-  if (!slot) {
+  const D3DMATRIX *held = std::as_const(state_).transform(state);
+  if (!held) {
     ERR_ONCE("D3D9: only the 256 world matrices, the view, the projection and texture 0..7 transforms are kept.");
     return D3DERR_INVALIDCALL;
   }
-  *slot = *matrix;
+  if (memcmp(held, matrix, sizeof(*matrix))) {
+    *state_.transform(state) = *matrix;
+    // the lights are kept in eye space
+    touch_fixed(state == D3DTS_VIEW ? Stale::Constants : Stale::Matrices, Stale::No);
+  }
   if (recording_)
     record(StateKey{StateKey::Transform, (UINT)state, 0});
   return S_OK;
@@ -568,13 +573,14 @@ HRESULT
 MTLD3D9Device::MultiplyTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX *matrix) {
   if (!matrix)
     return D3DERR_INVALIDCALL;
-  if (!state_.transform(state)) {
+  if (!std::as_const(state_).transform(state)) {
     ERR_ONCE("D3D9: only the 256 world matrices, the view, the projection and texture 0..7 transforms are kept.");
     return D3DERR_INVALIDCALL;
   }
   // Wine device.c test_multiply_transform: MultiplyTransform writes the primary device state even during
   // BeginStateBlock recording and is not captured into the recorded block (unlike SetTransform).
   state_.multiply(state, *matrix);
+  touch_fixed(state == D3DTS_VIEW ? Stale::Constants : Stale::Matrices, Stale::No);
   return S_OK;
 }
 
@@ -594,6 +600,9 @@ MTLD3D9Device::SetScissorRect(const RECT *rect) {
     return D3DERR_INVALIDCALL;
   }
   scissor_rect_ = *rect;
+  state_.render().invalidate(RenderState::Binding::Viewport);
+  if (recording_)
+    record(StateKey{StateKey::Scissor, 0, 0});
   return S_OK;
 }
 
@@ -629,15 +638,15 @@ MTLD3D9Device::SetRenderState(D3DRENDERSTATETYPE state, DWORD value) {
   // nothing with it (Source games set it at start)
   if (state == D3DRS_DEBUGMONITORTOKEN)
     return D3D_OK;
-  if (!RenderState::supported(state)) {
-    ERR_ONCE("D3D9: render state ", (int)state, " is not honored yet; the call is refused rather than ignored.");
-    return D3DERR_INVALIDCALL;
-  }
-  if (!RenderState::usable_value(state, value)) {
-    ERR_ONCE("D3D9: render state ", (int)state, " cannot take ", value, "; the device keeps the value it had.");
-    return D3DERR_INVALIDCALL;
-  }
+  // kept beside the point size, in a state of the same blocks that means nothing without N-patches, which are not offered
+  if (state == D3DRS_POINTSIZE && (value == kAlphaToCoverageOn || value == kAlphaToCoverageOff))
+    state = D3DRS_ADAPTIVETESS_Y;
+  DWORD before = 0, after = 0;
+  state_.render().get(state, &before);
   const HRESULT hr = state_.render().set(state, value);
+  state_.render().get(state, &after);
+  if (after != before)
+    touch_fixed(fixed_vertex_reads(state), fixed_pixel_reads(state));
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::Render, (UINT)state, 0});
   return hr;
@@ -645,8 +654,6 @@ MTLD3D9Device::SetRenderState(D3DRENDERSTATETYPE state, DWORD value) {
 
 HRESULT
 MTLD3D9Device::GetRenderState(D3DRENDERSTATETYPE state, DWORD *value) {
-  if (!value || !RenderState::supported(state))
-    return D3DERR_INVALIDCALL;
   return state_.render().get(state, value);
 }
 
@@ -666,7 +673,8 @@ MTLD3D9Device::record(StateKey key) {
     // Apply skips a NULL vertex declaration; the BeginStateBlock snapshot still needs the device cleared back to
     // that NULL (Wine stateblock.c abort chain expects DEFAULT after End).
     StateValue decl;
-    if (SUCCEEDED(recording_snapshot_->stored_key(StateKey{StateKey::Declaration, 0, 0}, decl)) && !decl.object)
+    if (SUCCEEDED(recording_snapshot_->stored_key(StateKey{StateKey::Declaration, 0, 0}, decl)) &&
+        !std::get<ComPtr<IDirect3DVertexDeclaration9>>(decl))
       SetVertexDeclaration(nullptr);
     recording_ = was_recording;
   };
@@ -763,88 +771,27 @@ MTLD3D9Device::CreateQuery(D3DQUERYTYPE type, IDirect3DQuery9 **query) {
 }
 
 HRESULT
-MTLD3D9Device::ensure_stencil_fill_target() {
-  if (stencil_fill_target_ && stencil_fill_width_ == target_width_ && stencil_fill_height_ == target_height_)
-    return S_OK;
-  stencil_fill_target_.Reset();
-  HRESULT hr = CreateRenderTarget(
-      target_width_, target_height_, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &stencil_fill_target_, nullptr
-  );
-  if (FAILED(hr))
-    return hr;
-  stencil_fill_width_ = target_width_;
-  stencil_fill_height_ = target_height_;
-  return S_OK;
-}
-
-HRESULT
 MTLD3D9Device::clear_stencil_rects(const D3D11_RECT *rects, UINT count, UINT8 stencil) {
-  if (!rects || !count || !depth_stencil_view_)
-    return S_OK;
-  HRESULT hr = ensure_stencil_fill_target();
-  if (FAILED(hr))
+  if (HRESULT hr = ensure_blit_objects(); FAILED(hr))
     return hr;
-
-  // the targets the fill draws over: it writes one, and the set the application had is put back afterwards
-  IDirect3DSurface9 *previous_targets[kMaxRenderTargets]{};
-  const UINT previous_count = render_target_count_;
-  for (UINT at = 0; at < previous_count; at++)
-    previous_targets[at] = render_targets_[at];
-  DWORD color_write = 0, stencil_enable = 0, stencil_func = 0, stencil_pass = 0, stencil_ref = 0;
-  DWORD z_enable = 0, z_func = 0, z_write = 0, cull = 0, fvf = 0;
-  RECT scissor{};
-  GetRenderState(D3DRS_COLORWRITEENABLE, &color_write);
-  GetRenderState(D3DRS_STENCILENABLE, &stencil_enable);
-  GetRenderState(D3DRS_STENCILFUNC, &stencil_func);
-  GetRenderState(D3DRS_STENCILPASS, &stencil_pass);
-  GetRenderState(D3DRS_STENCILREF, &stencil_ref);
-  GetRenderState(D3DRS_ZENABLE, &z_enable);
-  GetRenderState(D3DRS_ZFUNC, &z_func);
-  GetRenderState(D3DRS_ZWRITEENABLE, &z_write);
-  GetRenderState(D3DRS_CULLMODE, &cull);
-  GetFVF(&fvf);
-  GetScissorRect(&scissor);
-
-  for (DWORD at = kMaxRenderTargets - 1; at >= 1; at--)
-    SetRenderTarget(at, nullptr);
-  SetRenderTarget(0, stencil_fill_target_.Get());
-  SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-  SetRenderState(D3DRS_STENCILENABLE, TRUE);
-  SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
-  SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
-  SetRenderState(D3DRS_STENCILREF, stencil);
-  SetRenderState(D3DRS_ZENABLE, TRUE);
-  SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
-  SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-  SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-  SetFVF(kPreTransformedFVF);
-
+  state_.render().invalidate();
+  context_->OMSetRenderTargets(0, nullptr, depth_stencil_view_.Get());
+  context_->OMSetBlendState(blit_blend_.Get(), nullptr, 0xFFFFFFFF);
+  context_->OMSetDepthStencilState(stencil_fill_.Get(), stencil);
+  context_->RSSetState(blit_raster_.Get());
+  context_->IASetInputLayout(nullptr);
+  context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  context_->VSSetShader(blit_vertex_shader_.Get(), nullptr, 0);
+  ID3D11Buffer *constants = blit_constants_.Get();
+  context_->VSSetConstantBuffers(0, 1, &constants);
+  context_->PSSetShader(nullptr, nullptr, 0);
   for (UINT at = 0; at < count; at++) {
-    const RECT clip{(LONG)rects[at].left, (LONG)rects[at].top, (LONG)rects[at].right, (LONG)rects[at].bottom};
-    SetScissorRect(&clip);
-    PreTransformedVertex verts[4] = {
-        {(float)clip.left, (float)clip.top, 0.0f, 1.0f, 0},
-        {(float)clip.right, (float)clip.top, 0.0f, 1.0f, 0},
-        {(float)clip.left, (float)clip.bottom, 0.0f, 1.0f, 0},
-        {(float)clip.right, (float)clip.bottom, 0.0f, 1.0f, 0},
-    };
-    DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts, sizeof(PreTransformedVertex));
+    const D3D11_RECT &rect = rects[at];
+    const D3D11_VIEWPORT viewport{(float)rect.left, (float)rect.top, (float)(rect.right - rect.left),
+                                  (float)(rect.bottom - rect.top), 0.0f, 1.0f};
+    context_->RSSetViewports(1, &viewport);
+    context_->Draw(4, 0);
   }
-
-  SetRenderTarget(0, previous_targets[0]);
-  for (UINT at = 1; at < previous_count; at++)
-    SetRenderTarget(at, previous_targets[at]);
-  SetRenderState(D3DRS_COLORWRITEENABLE, color_write);
-  SetRenderState(D3DRS_STENCILENABLE, stencil_enable);
-  SetRenderState(D3DRS_STENCILFUNC, stencil_func);
-  SetRenderState(D3DRS_STENCILPASS, stencil_pass);
-  SetRenderState(D3DRS_STENCILREF, stencil_ref);
-  SetRenderState(D3DRS_ZENABLE, z_enable);
-  SetRenderState(D3DRS_ZFUNC, z_func);
-  SetRenderState(D3DRS_ZWRITEENABLE, z_write);
-  SetRenderState(D3DRS_CULLMODE, cull);
-  SetFVF(fvf);
-  SetScissorRect(&scissor);
   return S_OK;
 }
 

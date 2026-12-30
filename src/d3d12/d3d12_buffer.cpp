@@ -18,19 +18,10 @@
 
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
-#include "d3d12_upload_check.hpp"
 #include "com/com_pointer.hpp"
 #include "mullion_format.hpp"
 
 namespace mullion {
-
-// a view's length in bytes as a descriptor keeps it, in 32 bits: a view of 4 GiB or more is its whole elements below
-// that, which a shader's bounds then hold it to
-static uint32_t
-ViewBytes(uint32_t Elements, uint32_t Stride) {
-  uint64_t bytes = uint64_t(Elements) * Stride;
-  return bytes <= UINT32_MAX ? uint32_t(bytes) : UINT32_MAX / Stride * Stride;
-}
 
 class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
@@ -39,7 +30,6 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   bool reserved_ = false;
   // a Metal buffer of its own over the application's memory (MTLD3D12Device::ImportedBuffer)
   bool imported_ = false;
-  // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
 
@@ -105,11 +95,6 @@ public:
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
     device_->RegisterResidencyAndVA(buffer->current());
-    // memory the CPU writes for the GPU to read (MULLION_D3D12_UPLOAD_CHECK)
-    // upload heaps alone, which the GPU cannot write (no unordered access): a change is the CPU's
-    if (upload_check::Enabled() && !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
-        (heap_props_.Type == D3D12_HEAP_TYPE_UPLOAD || heap_props_.Type == D3D12_HEAP_TYPE(5) /* GPU_UPLOAD */))
-      upload_check::AddUpload(buffer->current());
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
 
@@ -119,16 +104,13 @@ public:
   // the address is another buffer's to have at once, as one placed where this was has it; the buffer itself stays for
   // the work in flight
   ~MTLD3D12Buffer() {
-    if (buffer && upload_check::Enabled())
-      upload_check::RemoveUpload(buffer->current());
     if (imported_)
       device_->ImportedBuffer(false);
     if (!buffer || !buffer->current()->buffer())
       return;
     device_->UnregisterVA(buffer->current());
     EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer)] {
-      if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-        device->UnregisterResidency(buffer->current()->buffer());
+      device->UnregisterResidency(buffer->current()->buffer());
     });
   }
 
@@ -213,7 +195,7 @@ public:
       Slice.firstElement = ViewDesc.Buffer.FirstElement;
       Slice.elementCount = ViewDesc.Buffer.NumElements;
       Slice.byteOffset = ViewDesc.Buffer.FirstElement * Stride;
-      Slice.byteLength = ViewBytes(ViewDesc.Buffer.NumElements, Stride);
+      Slice.byteLength = BufferViewBytes(ViewDesc.Buffer.NumElements, Stride);
       return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice);
     }
 
@@ -232,7 +214,7 @@ public:
     Slice.elementCount = ViewDesc.Buffer.NumElements |
                          (Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32 ? SM50_TEXEL_BUFFER_METADATA_RGB32 : 0);
     Slice.byteOffset = ViewDesc.Buffer.FirstElement * Format.BytesPerTexel;
-    Slice.byteLength = ViewBytes(ViewDesc.Buffer.NumElements, Format.BytesPerTexel);
+    Slice.byteLength = BufferViewBytes(ViewDesc.Buffer.NumElements, Format.BytesPerTexel);
 
     auto view = buffer->createView(view_descriptor);
     return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
@@ -256,20 +238,16 @@ public:
       return FAIL(E_INVALIDARG);
 
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
-    BufferSlice Slice;
 
     if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN || ViewDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) {
       UINT Stride = (ViewDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : ViewDesc.Buffer.StructureByteStride;
-      Slice.firstElement = ViewDesc.Buffer.FirstElement;
-      Slice.elementCount = ViewDesc.Buffer.NumElements;
-      Slice.byteOffset = ViewDesc.Buffer.FirstElement * Stride;
-      Slice.byteLength = ViewBytes(ViewDesc.Buffer.NumElements, Stride);
+      auto range = BufferClearRange::fromElements(ViewDesc.Buffer.FirstElement, ViewDesc.Buffer.NumElements, Stride);
       if (!pCounter)
-        return Heap->AddUnorderedAccessView(Index, buffer.ptr(), Slice, nullptr, 0);
+        return Heap->AddUnorderedAccessView(Index, buffer.ptr(), range, nullptr, 0);
 
       auto Counter = static_cast<MTLD3D12Buffer *>(pCounter);
       return Heap->AddUnorderedAccessView(
-          Index, buffer.ptr(), Slice, Counter->buffer.ptr(), ViewDesc.Buffer.CounterOffsetInBytes
+          Index, buffer.ptr(), range, Counter->buffer.ptr(), ViewDesc.Buffer.CounterOffsetInBytes
       );
     }
 
@@ -288,10 +266,11 @@ public:
         !(support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW))
       return FAIL(E_INVALIDARG);
     BufferViewDescriptor view_descriptor{Format.BufferPixelFormat, true};
+    BufferSlice Slice;
     Slice.firstElement = ViewDesc.Buffer.FirstElement;
     Slice.elementCount = ViewDesc.Buffer.NumElements;
     Slice.byteOffset = ViewDesc.Buffer.FirstElement * Format.BytesPerTexel;
-    Slice.byteLength = ViewBytes(ViewDesc.Buffer.NumElements, Format.BytesPerTexel);
+    Slice.byteLength = BufferViewBytes(ViewDesc.Buffer.NumElements, Format.BytesPerTexel);
 
     auto view = buffer->createView(view_descriptor);
     return Heap->AddUnorderedAccessView(Index, buffer.ptr(), view, Slice);

@@ -115,14 +115,6 @@ SelectFeatureLevel(
   return S_OK;
 }
 
-// the bits this build keeps in D3D11CreateDevice's Flags for itself, set by a layer of this build that makes a Direct3D
-// 11 device to draw over: Direct3D 10 and Direct3D 9. A bit in the call is the only way an entry point in one DLL can
-// learn that the asker is another layer of this build (d3d10core, d3d9): state set in one image is not the state
-// another reads. Both say the router is not asked about a request the application never made.
-inline constexpr UINT MULLION_D3D10_DEVICE = 0x80000000u;
-inline constexpr UINT MULLION_INTERNAL_DEVICE = 0x40000000u;
-inline constexpr UINT MULLION_INTERNAL_MASK = MULLION_D3D10_DEVICE | MULLION_INTERNAL_DEVICE;
-
 // the highest feature level a request names, as the record says it
 static uint32_t
 asked_feature_level(const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels) {
@@ -133,16 +125,10 @@ asked_feature_level(const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels)
   return asked;
 }
 
-extern "C" HRESULT WINAPI
-D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
-                      UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels,
-                      UINT FeatureLevels, ID3D11Device **ppDevice) {
-  InitReturnPtr(ppDevice);
-
-  // every public entry point reaches the device here, so this is the one place one request is decided about once:
-  // `router.d3d11 = False` must not take away the device the Direct3D 10 layer needs, and the bit is what says the
-  // asker is that layer rather than the application
-  if (!(Flags & MULLION_INTERNAL_MASK) &&
+static HRESULT
+CreateCoreDevice(IDXGIAdapter *pAdapter, UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels,
+                 ID3D11Device **ppDevice, D3D_FEATURE_LEVEL &devFeatureLevel) {
+  if (!(Flags & router::layer_mask) &&
       !mullion::router::offered(
           mullion::router::Request{mullion::router::Api::D3D11, false, false, asked_feature_level(pFeatureLevels, FeatureLevels)}))
     return E_NOINTERFACE;
@@ -155,16 +141,17 @@ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
     return E_INVALIDARG;
   }
 
-  D3D_FEATURE_LEVEL devFeatureLevel;
   if (HRESULT hr = SelectFeatureLevel(dxgi_adapter->GetMTLDevice(), pFeatureLevels, FeatureLevels, devFeatureLevel);
       FAILED(hr))
     return hr;
+  if (!ppDevice)
+    return S_FALSE;
 
   try {
     Logger::info(str::format("Using feature level ", devFeatureLevel));
 
     auto device = CreateD3D11Device(
-        CreateMullionDevice({.device = dxgi_adapter->GetMTLDevice()}),
+        std::make_unique<Device>(dxgi_adapter->GetMTLDevice()),
         dxgi_adapter.ptr(), devFeatureLevel, Flags);
 
     return device->QueryInterface(IID_PPV_ARGS(ppDevice));
@@ -174,6 +161,14 @@ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
   } catch (const std::bad_alloc &) {
     return E_OUTOFMEMORY;
   }
+}
+
+extern "C" HRESULT WINAPI
+D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter, UINT Flags,
+                      const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels, ID3D11Device **ppDevice) {
+  InitReturnPtr(ppDevice);
+  D3D_FEATURE_LEVEL level;
+  return CreateCoreDevice(pAdapter, Flags, pFeatureLevels, FeatureLevels, ppDevice, level);
 }
 
 extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
@@ -236,9 +231,10 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
     if (DriverType != D3D_DRIVER_TYPE_UNKNOWN || Software)
       return E_INVALIDARG;
   }
-  // Create the actual device
-  hr = D3D11CoreCreateDevice(dxgiFactory.ptr(), dxgiAdapter.ptr(), Flags,
-                             pFeatureLevels, FeatureLevels, &device);
+  // a caller asking for the feature level alone needs no device, queues or compiler threads
+  D3D_FEATURE_LEVEL level;
+  hr = CreateCoreDevice(dxgiAdapter.ptr(), Flags, pFeatureLevels, FeatureLevels,
+                        ppDevice || ppImmediateContext || ppSwapChain ? &device : nullptr, level);
 
   if (FAILED(hr))
     return hr;
@@ -255,7 +251,7 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
   }
   // Write back whatever info the application requested
   if (pFeatureLevel)
-    *pFeatureLevel = device->GetFeatureLevel();
+    *pFeatureLevel = level;
 
   if (ppDevice)
     *ppDevice = device.ref();
@@ -263,13 +259,7 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
   if (ppImmediateContext)
     device->GetImmediateContext(ppImmediateContext);
 
-  // If we were unable to write back the device and the
-  // swap chain, the application has no way of working
-  // with the device so we should report S_FALSE here.
-  if (!ppDevice && !ppImmediateContext && !ppSwapChain)
-    return S_FALSE;
-
-  return S_OK;
+  return device ? S_OK : S_FALSE;
 }
 
 extern "C" HRESULT WINAPI D3D11CreateDevice(
@@ -297,7 +287,7 @@ extern "C" HRESULT __stdcall D3D11On12CreateDevice(
   if (!pDevice || !ppCommandQueues || !NumQueues || !pFeatureLevels != !FeatureLevels)
     return E_INVALIDARG;
 
-  Com<IMTLD3D11On12Source> source;
+  Com<IMTLD3D11On12Source2> source;
   Com<ID3D12Device> d3d12;
   Com<ID3D12CommandQueue> queue;
   if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&source))) || FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&d3d12)))) {

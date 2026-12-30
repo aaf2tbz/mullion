@@ -1,9 +1,9 @@
 #include "air_builder.hpp"
-#include "llvm/IR/Module.h"
 #include "llvm/IR/TypedPointerType.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -49,14 +49,9 @@ TextureOperationInfo TextureInfo[] = {
 };
 
 std::string
-AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign) {
+AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign, uint32_t PointerAddrSpace) {
   std::string Ret = ".";
-  uint32_t PointerAddrSpace = ~0u;
-  // a pointer's suffix is its pointee's, after its address space: the converter's typed pointer
-  if (auto TyPtr = dyn_cast<TypedPointerType>(Ty)) {
-    PointerAddrSpace = TyPtr->getAddressSpace();
-    Ty = TyPtr->getElementType();
-  }
+  assert(!isa<PointerType>(Ty) && "pass pointee type and PointerAddrSpace explicitly");
   Type *TyScaler = Ty->getScalarType();
   uint32_t VectorSize = 0;
   if (isa<FixedVectorType>(Ty)) {
@@ -98,8 +93,13 @@ AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign) {
 // slot, 0 is returned"). Metal leaves a null texture's functions undefined, so the runtime binds a texture of the
 // slot's type in its place and a select drops what it answers: a branch round each call costs a sampling shader more
 Value *
-AIRBuilder::CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops) {
-  Value *Call = builder.CreateCall(Fn, Ops);
+AIRBuilder::CreateTextureCall(
+    const Texture &Texture, StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs
+) {
+  auto Handle = getTextureHandleType(Texture);
+  Value *Call = Ops.size() > 1 && Ops[1]->getType()->isPointerTy()
+                    ? AirCall(Name, Result, Ops, Attrs, {Handle, getSamplerHandleType()})
+                    : AirCall(Name, Result, Ops, Attrs, {Handle});
   if (!Texture.Unbound || Call->getType()->isVoidTy())
     return Call;
   auto Drop = [&](Value *Answer) {
@@ -131,12 +131,28 @@ AIRBuilder::IsAIR28() {
 // AIR 2.8 takes an offset (Metal 4's texel offset) where a sample takes one: 2D and 3D kinds, not cubes or
 // multisampled kinds
 void
-AIRBuilder::PushTexelOffset(const Texture &Texture, SmallVectorImpl<Type *> &Tys, SmallVectorImpl<Value *> &Ops) {
+AIRBuilder::PushTexelOffset(const Texture &Texture, SmallVectorImpl<Value *> &Ops) {
   auto &Info = TextureInfo[Texture.kind];
   if (Info.coord_dimension < 2 || Info.is_cube || Info.is_ms || !IsAIR28())
     return;
-  Tys.push_back(getTextureRWPositionType(Texture));
-  Ops.push_back(Constant::getNullValue(Tys.back()));
+  Ops.push_back(Constant::getNullValue(getTextureRWPositionType(Texture)));
+}
+
+static std::pair<const char *, Signedness>
+AtomicOpNameAndSign(AtomicRMWInst::BinOp Op) {
+  switch (Op) {
+  case AtomicRMWInst::Add: return {"add", Signedness::Unsigned};
+  case AtomicRMWInst::Sub: return {"sub", Signedness::Unsigned};
+  case AtomicRMWInst::And: return {"and", Signedness::Unsigned};
+  case AtomicRMWInst::Or: return {"or", Signedness::Unsigned};
+  case AtomicRMWInst::Xor: return {"xor", Signedness::Unsigned};
+  case AtomicRMWInst::Max: return {"max", Signedness::Signed};
+  case AtomicRMWInst::Min: return {"min", Signedness::Signed};
+  case AtomicRMWInst::UMax: return {"max", Signedness::Unsigned};
+  case AtomicRMWInst::UMin: return {"min", Signedness::Unsigned};
+  case AtomicRMWInst::Xchg: return {"xchg", Signedness::DontCare};
+  default: return {"<invalid atomic op>", Signedness::Unsigned};
+  }
 }
 
 Value *
@@ -161,38 +177,17 @@ AIRBuilder::CreateAtomicRMW(
     ValVec4 = Constant::getNullValue(ValVec4->getType());
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-      }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}});
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
-
-  Tys.push_back(getTextureRWPositionType(Texture));
-  Ops.push_back(Pos);
+  SmallVector<Value *> Ops{Handle, Pos};
 
   if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
-  PushTexelOffset(Texture, Tys, Ops);
+  PushTexelOffset(Texture, Ops);
 
-  Tys.push_back(getTexelType(Texture));
   Ops.push_back(ValVec4);
-
-  Tys.push_back(getIntTy());
   Ops.push_back(getInt(0)); // memory order relaxed
-
-  Tys.push_back(getIntTy());
   Ops.push_back(getInt(Texture.memory_access));
 
   std::string FnName = "air.atomic_";
@@ -202,50 +197,15 @@ AIRBuilder::CreateAtomicRMW(
     FnName += TexInfo.air_symbol_suffix;
     FnName += getTypeOverloadSuffix(getTexelType(Texture), Signedness::Unsigned);
   } else {
-    Signedness Sign = Signedness::Unsigned;
+    auto [OpName, Sign] = AtomicOpNameAndSign(Op);
     FnName += "fetch_";
-    switch (Op) {
-    case llvm::AtomicRMWInst::Add:
-      FnName += "add";
-      break;
-    case llvm::AtomicRMWInst::Sub:
-      FnName += "sub";
-      break;
-    case llvm::AtomicRMWInst::And:
-      FnName += "and";
-      break;
-    case llvm::AtomicRMWInst::Or:
-      FnName += "or";
-      break;
-    case llvm::AtomicRMWInst::Xor:
-      FnName += "xor";
-      break;
-    case llvm::AtomicRMWInst::Max:
-      Sign = Signedness::Signed;
-      FnName += "max";
-      break;
-    case llvm::AtomicRMWInst::Min:
-      Sign = Signedness::Signed;
-      FnName += "min";
-      break;
-    case llvm::AtomicRMWInst::UMax:
-      FnName += "max";
-      break;
-    case llvm::AtomicRMWInst::UMin:
-      FnName += "min";
-      break;
-    default:
-      FnName += "<invalid atomic op>";
-      break;
-    }
+    FnName += OpName;
     FnName += "_explicit_";
     FnName += TexInfo.air_symbol_suffix;
     FnName += getTypeOverloadSuffix(getTexelType(Texture), Sign);
   }
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getTexelType(Texture), Tys, false), Attrs);
-
-  return CreateTextureCall(Texture, Fn, Ops);
+  return CreateTextureCall(Texture, FnName, getTexelType(Texture), Ops, Attrs);
 }
 
 std::pair<Value *, Value *>
@@ -268,58 +228,35 @@ AIRBuilder::CreateAtomicCmpXchg(
   if (DiscardWrites)
     return {CreateAtomicRMW(Texture, Handle, AtomicRMWInst::Or, Pos, CmpVec4, ArrayIndex), ConstantInt::getFalse(getContext())};
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-      }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
   Type *TyTexel = getTexelType(Texture);
 
-  Tys.push_back(getTextureHandleType(Texture));
   Ops.push_back(Handle);
-
-  Tys.push_back(getTextureRWPositionType(Texture));
   Ops.push_back(Pos);
 
   if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
-  PushTexelOffset(Texture, Tys, Ops);
+  PushTexelOffset(Texture, Ops);
 
   AllocaInst *Alloca = builder.CreateAlloca(TyTexel, 0u);
   Value *Ptr = builder.CreateConstGEP1_64(TyTexel, Alloca, 0u);
   builder.CreateStore(CmpVec4, Ptr);
 
-  Tys.push_back(mullion::air::typed::Pointer(TyTexel, 0));
   Ops.push_back(Alloca);
-
-  Tys.push_back(TyTexel);
   Ops.push_back(NewVec4);
-
-  Tys.push_back(getIntTy()); // success
-  Ops.push_back(getInt(0));  // memory order relaxed
-  Tys.push_back(getIntTy()); // failure
-  Ops.push_back(getInt(0));  // memory order relaxed
-
-  Tys.push_back(getIntTy());
+  Ops.push_back(getInt(0)); // success: memory order relaxed
+  Ops.push_back(getInt(0)); // failure: memory order relaxed
   Ops.push_back(getInt(Texture.memory_access));
 
   std::string FnName = "air.atomic_compare_exchange_weak_explicit_";
   FnName += TexInfo.air_symbol_suffix;
   FnName += getTypeOverloadSuffix(getTexelType(Texture), Signedness::Unsigned);
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getBoolTy(), Tys, false), Attrs);
-
-  auto Ret = CreateTextureCall(Texture, Fn, Ops);
+  auto Ret = CreateTextureCall(Texture, FnName, getBoolTy(), Ops, Attrs);
 
   auto Old = builder.CreateLoad(TyTexel, Ptr);
   return {Texture.Unbound ? builder.CreateSelect(Texture.Unbound, Constant::getNullValue(TyTexel), Old) : Old, Ret};
@@ -381,307 +318,62 @@ AIRBuilder::getTextureRWPositionType(const Texture &Texture) {
 }
 
 std::pair<Value *, Value *>
-AIRBuilder::CreateSampleCommon(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
-    bool ArgsControlBit, Value *Args1, Value *Args2
+AIRBuilder::CreateLookup(
+    Lookup Kind, const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex,
+    Value *Reference, ArrayRef<Value *> Before, Value *Offset, ArrayRef<Value *> After
 ) {
   assert(Texture.kind <= Texture::last_resource_kind);
   auto &TexInfo = TextureInfo[Texture.kind];
+  bool Gathers = Kind == Lookup::Gather;
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-          
-      }
-  );
-
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
-
-  Tys.push_back(getSamplerHandleType());
-  Ops.push_back(Sampler);
-
-  if (TexInfo.is_depth) {
-    Tys.push_back(getIntTy());
-    Ops.push_back(getInt(1));
-  }
-
-  Tys.push_back(getTextureSampleCoordType(Texture));
-  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
-
-  if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  switch (Texture.kind) {
-  case Texture::texture1d:
-  case Texture::texture1d_array:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(false));
-    Tys.push_back(getIntTy());
-    Ops.push_back(Offset);
-    break;
-  case Texture::texture2d:
-  case Texture::texture2d_array:
-  case Texture::depth2d:
-  case Texture::depth2d_array:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(true));
-    Tys.push_back(getIntTy(2));
-    Ops.push_back(Offset);
-    break;
-  case Texture::texture3d:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(true));
-    Tys.push_back(getIntTy(3));
-    Ops.push_back(Offset);
-    break;
-  default:
-    break;
-  }
-
-  Tys.push_back(getBoolTy());
-  Ops.push_back(getBool(ArgsControlBit));
-  Tys.push_back(getFloatTy());
-  Ops.push_back(Args1);
-  Tys.push_back(getFloatTy());
-  Ops.push_back(Args2);
-
-  /* access: always 0 = sample */
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(0));
-
-  std::string FnName = "air.sample_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
-
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, FunctionType::get(getTextureSampleResultType(Texture), Tys, false), Attrs
-  );
-
-  auto Result = CreateTextureCall(Texture, Fn, Ops);
-
-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
-};
-
-std::pair<Value *, Value *>
-AIRBuilder::CreateSampleCmpCommon(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-    Value *Offset, bool ArgsControlBit, Value *Args1, Value *Args2
-) {
-  assert(Texture.kind <= Texture::last_resource_kind);
-  auto &TexInfo = TextureInfo[Texture.kind];
-
-  if (!TexInfo.is_depth) {
+  if (Reference && !TexInfo.is_depth) {
     debug << "invalid operation: compare on non depth texture.\n";
     return {nullptr, nullptr}; // TODO
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-          
-      }
-  );
+  SmallVector<std::pair<unsigned, Attribute::AttrKind>> Marks{
+      {1, Attribute::Captures}, {1, Attribute::ReadOnly}, {2, Attribute::Captures}, {2, Attribute::ReadOnly}};
+  if (Kind == Lookup::Sample)
+    Marks.push_back({~0U, Attribute::Convergent});
+  auto Attrs = AirAttributes(Marks, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
-
-  Tys.push_back(getSamplerHandleType());
-  Ops.push_back(Sampler);
-
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(1));
-
-  Tys.push_back(getTextureSampleCoordType(Texture));
-  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
-
-  if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  Tys.push_back(getFloatTy());
-  Ops.push_back(Reference);
-
-  switch (Texture.kind) {
-  case Texture::depth2d:
-  case Texture::depth2d_array:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(true));
-    Tys.push_back(getIntTy(2));
-    Ops.push_back(Offset);
-    break;
-  default:
-    break;
-  }
-
-  Tys.push_back(getBoolTy());
-  Ops.push_back(getBool(ArgsControlBit));
-  Tys.push_back(getFloatTy());
-  Ops.push_back(Args1);
-  Tys.push_back(getFloatTy());
-  Ops.push_back(Args2);
-
-  /* access: always 0 = sample */
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(0));
-
-  std::string FnName = "air.sample_compare_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
-
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, FunctionType::get(getTextureSampleResultType(Texture), Tys, false), Attrs
-  );
-
-  auto Result = CreateTextureCall(Texture, Fn, Ops);
-
-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
-};
-
-std::pair<Value *, Value *>
-AIRBuilder::CreateSampleGrad(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *DerivX,
-    Value *DerivY, Value *MinLOD, const int32_t Offset[3], Value *Reference
-) {
-  assert(Texture.kind <= Texture::last_resource_kind);
-  auto &TexInfo = TextureInfo[Texture.kind];
-
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-          
-      }
-  );
-
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
-
-  Tys.push_back(getSamplerHandleType());
-  Ops.push_back(Sampler);
-
-  if (TexInfo.is_depth) {
-    Tys.push_back(getIntTy());
+  SmallVector<Value *> Ops{Handle, Sampler};
+  if (TexInfo.is_depth)
     Ops.push_back(getInt(1));
-  }
-
-  Tys.push_back(getTextureSampleCoordType(Texture));
-  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
-
-  if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
+  Ops.push_back(SampleCoord(Coord));
+  if (TexInfo.is_array)
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  if (Reference) {
-    Tys.push_back(getFloatTy());
+  if (Reference)
     Ops.push_back(Reference);
-  }
-
-  Tys.push_back(getTextureSampleCoordType(Texture));
-  Tys.push_back(getTextureSampleCoordType(Texture));
-  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
-    Ops.push_back(getNaNToZero(DerivX));
-    Ops.push_back(getNaNToZero(DerivY));
-  } else {
-    Ops.push_back(DerivX);
-    Ops.push_back(DerivY);
-  }
-
-  Tys.push_back(getFloatTy());
-  Ops.push_back(MinLOD);
-
+  Ops.append(Before.begin(), Before.end());
   switch (Texture.kind) {
   case Texture::texture1d:
   case Texture::texture1d_array:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(false));
-    Tys.push_back(getIntTy());
-    Ops.push_back(GetOffset(Texture, Offset)); // seems to be ignored?
+    Ops.append({getBool(false), Offset}); // seems to be ignored?
     break;
   case Texture::texture2d:
   case Texture::texture2d_array:
   case Texture::depth2d:
   case Texture::depth2d_array:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(true));
-    Tys.push_back(getIntTy(2));
-    Ops.push_back(GetOffset(Texture, Offset));
-    break;
   case Texture::texture3d:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(true));
-    Tys.push_back(getIntTy(3));
-    Ops.push_back(GetOffset(Texture, Offset));
+    Ops.append({getBool(true), Offset});
     break;
-  default:
+  default: // a cube takes no offset
     break;
   }
-
+  Ops.append(After.begin(), After.end());
   /* access: always 0 = sample */
-  Tys.push_back(getIntTy());
   Ops.push_back(getInt(0));
 
-  std::string FnName = Reference ? "air.sample_compare_" : "air.sample_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += "_grad";
-  FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
-
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, FunctionType::get(getTextureSampleResultType(Texture), Tys, false), Attrs
+  // the four results of a comparison are named as one
+  auto Named = Gathers && !Reference ? getTexelGatherType(Texture) : getTexelType(Texture);
+  auto FnName = std::format(
+      "air.{}_{}{}{}{}", Gathers ? "gather" : "sample", Reference ? "compare_" : "", TexInfo.air_symbol_suffix,
+      Kind == Lookup::SampleGradient ? "_grad" : "", getTypeOverloadSuffix(Named, getTexelSign(Texture))
   );
-
-  auto Result = CreateTextureCall(Texture, Fn, Ops);
-
+  auto Result = CreateTextureCall(
+      Texture, FnName, Gathers ? getTextureGatherResultType(Texture) : getTextureSampleResultType(Texture), Ops, Attrs
+  );
   return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
 }
 
@@ -689,10 +381,13 @@ SmallVector<Value *, 2>
 AIRBuilder::Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else) {
   auto Head = builder.GetInsertBlock();
   auto Fn = Head->getParent();
-  auto Tail = builder.GetInsertPoint() == Head->end() ? BasicBlock::Create(getContext(), "", Fn)
-                                                      : Head->splitBasicBlock(builder.GetInsertPoint());
-  if (Head->getTerminatorOrNull())
-    Head->getTerminatorOrNull()->eraseFromParent();
+  BasicBlock *Tail;
+  if (builder.GetInsertPoint() == Head->end()) {
+    Tail = BasicBlock::Create(getContext(), "", Fn);
+  } else {
+    Tail = Head->splitBasicBlock(builder.GetInsertPoint());
+    Head->getTerminator()->eraseFromParent();
+  }
   auto ThenBlock = BasicBlock::Create(getContext(), "", Fn, Tail);
   auto ElseBlock = BasicBlock::Create(getContext(), "", Fn, Tail);
   builder.SetInsertPoint(Head);
@@ -742,10 +437,9 @@ AIRBuilder::CreateRead(
     auto Flat = Native;
     Flat.kind = TexInfo.is_depth ? (TexInfo.is_array ? Texture::depth2d_array : Texture::depth2d)
                                  : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
-    auto Read = [&](const struct Texture &Tex, Value *Pos, Value *ArrayIndex, Value *Sample) {
+    auto Read = [&](const class Texture &Tex, Value *Pos, Value *ArrayIndex, Value *Sample) {
       auto [Texel, Residency] = CreateRead(
-          Tex, Tex.kind == Texture.kind ? Handle : mullion::air::typed::Cast(builder, Handle, llvm::cast<llvm::TypedPointerType>(getTextureHandleType(Tex))->getElementType(), 1), Pos,
-          ArrayIndex, Sample, Sample ? Level : getInt(0), DeviceCoherent
+          Tex, Handle, Pos, ArrayIndex, Sample, Sample ? Level : getInt(0), DeviceCoherent
       );
       return SmallVector<Value *, 2>{Texel, Residency};
     };
@@ -769,70 +463,42 @@ AIRBuilder::CreateRead(
     return {Texel[0], Texel[1]};
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-          
-      }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
+  SmallVector<Value *> Ops{Handle};
 
   // AIR 2.8's reads take the read sampler after the texture, as Apple's compiler writes them
   if (IsAIR28()) {
-    auto ReadSampler = mullion::air::typed::GetOrInsertFunction(*getModule(), 
+    auto ReadSampler = mullion::air::typed::GetOrInsertFunction(*getModule(),
         "air.get_read_sampler", FunctionType::get(getSamplerHandleType(), false),
-        AttributeList::get(
-            Context, {{~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::inaccessibleMemOnly(ModRefInfo::Ref))},
-                      {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                      {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-                      }
-        )
+        AirAttributes({}, MemoryEffects::inaccessibleMemOnly(ModRefInfo::Ref))
     );
-    Tys.push_back(getSamplerHandleType());
     Ops.push_back(builder.CreateCall(ReadSampler));
   }
 
   if (TexInfo.is_depth) {
-    Tys.push_back(getIntTy());
     Ops.push_back(getInt(1));
   }
 
-  Tys.push_back(getTextureRWPositionType(Texture));
   Ops.push_back(Pos);
 
   if (TexInfo.is_cube) {
-    Tys.push_back(getIntTy());
     Ops.push_back(SampleIndexOrCubeFace);
   }
 
   if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
-  PushTexelOffset(Texture, Tys, Ops);
+  PushTexelOffset(Texture, Ops);
 
   if (TexInfo.is_ms) {
-    Tys.push_back(getIntTy());
     Ops.push_back(SampleIndexOrCubeFace);
   }
 
   if (TexInfo.is_mipmaped) {
-    Tys.push_back(getIntTy());
     Ops.push_back(Level);
   }
 
-  Tys.push_back(getIntTy());
   Ops.push_back(getInt(Texture.memory_access));
 
   std::string FnName = "air.read_";
@@ -841,11 +507,7 @@ AIRBuilder::CreateRead(
     FnName += ".device_coherent";
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, FunctionType::get(getTextureSampleResultType(Texture), Tys, false), Attrs
-  );
-
-  auto Result = CreateTextureCall(Texture, Fn, Ops);
+  auto Result = CreateTextureCall(Texture, FnName, getTextureSampleResultType(Texture), Ops, Attrs);
 
   return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
 }
@@ -861,45 +523,24 @@ AIRBuilder::CreateWrite(
   if (DiscardWrites)
     return nullptr;
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-      }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
-
-  Tys.push_back(getTextureRWPositionType(Texture));
-  Ops.push_back(Pos);
+  SmallVector<Value *> Ops{Handle, Pos};
 
   if (TexInfo.is_cube) {
-    Tys.push_back(getIntTy());
     Ops.push_back(CubeFace);
   }
 
   if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
   }
 
-  Tys.push_back(getTexelType(Texture));
   Ops.push_back(ValVec4);
 
   if (TexInfo.is_mipmaped) {
-    Tys.push_back(getIntTy());
     Ops.push_back(Level);
   }
 
-  Tys.push_back(getIntTy());
   Ops.push_back(getInt(Texture.memory_access));
 
   std::string FnName = "air.write_";
@@ -908,182 +549,11 @@ AIRBuilder::CreateWrite(
     FnName += ".device_coherent";
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getVoidTy(), Tys, false), Attrs);
-
-  auto Write = builder.CreateCall(Fn, Ops);
+  auto Write = AirCall(FnName, getVoidTy(), Ops, Attrs, {getTextureHandleType(Texture)});
   if (Texture.memory_access == Texture::acesss_readwrite) // a thread reads what it wrote only past a fence
     CreateTextureFence(Texture, Handle);
   return Write;
 }
-
-std::pair<Value *, Value *>
-AIRBuilder::CreateGather(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
-    Value *Component
-) {
-  assert(Texture.kind <= Texture::last_resource_kind);
-  auto &TexInfo = TextureInfo[Texture.kind];
-
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-          
-      }
-  );
-
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
-
-  Tys.push_back(getSamplerHandleType());
-  Ops.push_back(Sampler);
-
-  if (TexInfo.is_depth) {
-    Tys.push_back(getIntTy());
-    Ops.push_back(getInt(1));
-  }
-
-  Tys.push_back(getTextureSampleCoordType(Texture));
-  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
-
-  if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  switch (Texture.kind) {
-  case Texture::texture2d:
-  case Texture::texture2d_array:
-  case Texture::depth2d:
-  case Texture::depth2d_array:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(true));
-    Tys.push_back(getIntTy(2));
-    Ops.push_back(Offset);
-    break;
-  default: // cube doesn't support offset, and others don't support gather
-    break;
-  }
-
-  if (!TexInfo.is_depth) {
-    Tys.push_back(getIntTy());
-    Ops.push_back(Component);
-  }
-
-  /* access: always 0 = sample */
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(0));
-
-  std::string FnName = "air.gather_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += getTypeOverloadSuffix(getTexelGatherType(Texture), getTexelSign(Texture));
-
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, FunctionType::get(getTextureGatherResultType(Texture), Tys, false), Attrs
-  );
-
-  auto Result = CreateTextureCall(Texture, Fn, Ops);
-
-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
-};
-
-std::pair<Value *, Value *>
-AIRBuilder::CreateGatherCompare(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-    Value *Offset
-) {
-  assert(Texture.kind <= Texture::last_resource_kind);
-  auto &TexInfo = TextureInfo[Texture.kind];
-
-  if (!TexInfo.is_depth) {
-    debug << "invalid operation: compare on non depth texture.\n";
-    return {nullptr, nullptr}; // TODO
-  }
-
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-          
-      }
-  );
-
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
-
-  Tys.push_back(getSamplerHandleType());
-  Ops.push_back(Sampler);
-
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(1));
-
-  Tys.push_back(getTextureSampleCoordType(Texture));
-  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
-
-  if (TexInfo.is_array) {
-    Tys.push_back(getIntTy());
-    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  Tys.push_back(getFloatTy());
-  Ops.push_back(Reference);
-
-  switch (Texture.kind) {
-  case Texture::depth2d:
-  case Texture::depth2d_array:
-    Tys.push_back(getBoolTy());
-    Ops.push_back(getBool(true));
-    Tys.push_back(getIntTy(2));
-    Ops.push_back(Offset);
-    break;
-  default: // cube doesn't support offset, and others don't support gather_c
-    break;
-  }
-
-  /* access: always 0 = sample */
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(0));
-
-  std::string FnName = "air.gather_compare_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += ".f32";
-
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, FunctionType::get(getTextureGatherResultType(Texture), Tys, false), Attrs
-  );
-
-  auto Result = CreateTextureCall(Texture, Fn, Ops);
-
-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
-};
 
 Value *
 AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Query Query, Value *Level) {
@@ -1104,8 +574,8 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
     auto Flat = Native;
     Flat.kind = TexInfo.is_depth ? (TexInfo.is_array ? Texture::depth2d_array : Texture::depth2d)
                                  : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
-    auto Ask = [&](const struct Texture &Tex) {
-      return CreateTextureQuery(Tex, mullion::air::typed::Cast(builder, Handle, llvm::cast<llvm::TypedPointerType>(getTextureHandleType(Tex))->getElementType(), 1), Query, getInt(0));
+    auto Ask = [&](const class Texture &Tex) {
+      return CreateTextureQuery(Tex, Handle, Query, getInt(0));
     };
     auto One = [&]() -> SmallVector<Value *, 2> {
       return {Query == Texture::num_samples ? builder.CreateSelect(builder.CreateIsNull(Handle), getInt(0), getInt(1))
@@ -1130,31 +600,15 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
       "get_width", "get_height", "get_depth", "get_array_size", "get_num_mip_levels", "get_num_samples",
   };
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-          
-      }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
+  SmallVector<Value *> Ops{Handle};
 
   switch (Query) {
   case Texture::width:
   case Texture::height:
   case Texture::depth:
     if (TexInfo.is_mipmaped) {
-      Tys.push_back(getIntTy());
       Ops.push_back(Level);
     }
     break;
@@ -1167,9 +621,7 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
   FnName += "_";
   FnName += TexInfo.air_symbol_suffix;
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getIntTy(), Tys, false), Attrs);
-
-  return CreateTextureCall(Texture, Fn, Ops);
+  return CreateTextureCall(Texture, FnName, getIntTy(), Ops, Attrs);
 }
 
 std::pair<Value *, Value *>
@@ -1177,54 +629,23 @@ AIRBuilder::CreateCalculateLOD(const Texture &Texture, Value *Handle, Value *Sam
   assert(Texture.kind <= Texture::last_resource_kind);
   auto &TexInfo = TextureInfo[Texture.kind];
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
-          
-      }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}, {2, Attribute::Captures}, {2, Attribute::ReadOnly}, {~0U, Attribute::Convergent}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
-
-  Tys.push_back(getSamplerHandleType());
-  Ops.push_back(Sampler);
-
-  Tys.push_back(getTextureSampleCoordType(Texture));
-  if (Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)) {
-    Ops.push_back(getNaNToZero(Coord));
-  } else {
-    Ops.push_back(Coord);
-  }
+  SmallVector<Value *> Ops{Handle, Sampler, SampleCoord(Coord)};
 
   /* access: always 0 = sample */
-  Tys.push_back(getIntTy());
   Ops.push_back(getInt(0));
 
   std::string FnName = "air.calculate_clamped_lod_";
   FnName += TexInfo.air_symbol_suffix;
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getFloatTy(), Tys, false), Attrs);
-
   std::string FnUnclampedName = "air.calculate_unclamped_lod_";
   FnUnclampedName += TexInfo.air_symbol_suffix;
 
-  auto FnUnclamped =
-      mullion::air::typed::GetOrInsertFunction(*getModule(), FnUnclampedName, FunctionType::get(getFloatTy(), Tys, false), Attrs);
-
-  return {CreateTextureCall(Texture, Fn, Ops), CreateTextureCall(Texture, FnUnclamped, Ops)};
+  return {
+      CreateTextureCall(Texture, FnName, getFloatTy(), Ops, Attrs),
+      CreateTextureCall(Texture, FnUnclampedName, getFloatTy(), Ops, Attrs)
+  };
 }
 
 CallInst *
@@ -1232,74 +653,46 @@ AIRBuilder::CreateTextureFence(const Texture &Texture, Value *Handle) {
   assert(Texture.kind <= Texture::last_resource_kind);
   auto &TexInfo = TextureInfo[Texture.kind];
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context,
-      {
-          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::MustProgress)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-      }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {~0U, Attribute::MustProgress}});
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getTextureHandleType(Texture));
-  Ops.push_back(Handle);
+  SmallVector<Value *> Ops{Handle};
 
   std::string FnName = "air.fence_";
   FnName += TexInfo.air_symbol_suffix;
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getVoidTy(), Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  return AirCall(FnName, getVoidTy(), Ops, Attrs, {getTextureHandleType(Texture)});
 }
 
 Value *
 AIRBuilder::CreateGetNumSamples() {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {
-                   {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                   {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                   {~0U, llvm::air::ReadNoneAttribute(Context)},
-               }
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
+  SmallVector<Value *> Ops{getInt(0)};
 
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(0));
-
-  auto Fn =
-      mullion::air::typed::GetOrInsertFunction(*getModule(), "air.get_num_samples.i32", FunctionType::get(getIntTy(), Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  return AirCall("air.get_num_samples.i32", getIntTy(), Ops, Attrs);
 }
 
 // the sample's offset from the pixel center (mullion.sample_pos, linked from air_samplepos.metal). Metal's own
 // get_sample_position fails to compile in pipelines that support indirect command buffers, as Mullion's all do
 Value *
 AIRBuilder::CreateSamplePos(Value *SampleCount, Value *Index) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, llvm::air::ReadNoneAttribute(Context)}}
-  );
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      "mullion.sample_pos.i32", FunctionType::get(getFloatTy(2), {getIntTy(), getIntTy()}, false), Attrs
-  );
-  return builder.CreateCall(Fn, {SampleCount, Index});
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
+  return AirCall("mullion.sample_pos.i32", getFloatTy(2), {SampleCount, Index}, Attrs);
 }
 
 // a render target sample's offset: the pattern of no samples places every one at the center
 Value *
 AIRBuilder::CreateRasterizerSamplePos(Value *Index) {
   return CreateSamplePos(CenteredSamples ? getInt(0) : CreateGetNumSamples(), Index);
+}
+
+Value *
+AIRBuilder::CreateForcedSamplePos(Value *Index) {
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
+  return AirCall(
+      "mullion.forced_sample_pos.i32", getFloatTy(2),
+      {getInt(ForcedSamples), Index, ProgrammedSamples, ProgrammedPattern}, Attrs
+  );
 }
 
 // D3D's sample 2i and 2i + 1 are Metal's i
@@ -1318,24 +711,27 @@ AIRBuilder::MetalSampleIndex(Value *Index) {
   return PairedSamples ? builder.CreateLShr(Index, 1) : Index;
 }
 
-// each of Metal's covered samples covers both of D3D's: bit i to bits 2i and 2i + 1, of at most 4 samples
+// bit i becomes bits 2i and 2i + 1. split the mask into alternating blocks, halving their width each step.
 Value *
 AIRBuilder::D3DCoverage(Value *Mask) {
   if (!PairedSamples)
     return Mask;
-  auto Spread = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateShl(Mask, 2)), 0x33);
-  Spread = builder.CreateAnd(builder.CreateOr(Spread, builder.CreateShl(Spread, 1)), 0x55);
-  return builder.CreateOr(Spread, builder.CreateShl(Spread, 1));
+  uint32_t all = (1u << (PairedSamples * 2)) - 1;
+  for (uint32_t width = PairedSamples / 2; width; width /= 2)
+    Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateShl(Mask, width)), all / ((1u << width) + 1));
+  return builder.CreateOr(Mask, builder.CreateShl(Mask, 1));
 }
 
-// a Metal sample is written where either of its D3D samples is
+// keep a pair where either sample is written, then close the gaps in reverse order.
 Value *
 AIRBuilder::MetalCoverage(Value *Mask) {
   if (!PairedSamples)
     return Mask;
-  auto Folded = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, 1)), 0x55);
-  Folded = builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 1)), 0x33);
-  return builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 2)), 0x0f);
+  uint32_t all = (1u << (PairedSamples * 2)) - 1;
+  Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, 1)), all / 3);
+  for (uint32_t width = 2; width <= PairedSamples; width *= 2)
+    Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, width / 2)), all / ((1u << width) + 1));
+  return Mask;
 }
 
 Value *
@@ -1344,93 +740,45 @@ AIRBuilder::CreateDerivative(Value *Val, bool YAxis) {
     debug << "invalid operation: derivative on non-fp type.\n";
     return nullptr; // TODO
   }
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)}}
-  );
+  auto Attrs = AirAttributes({{~0U, Attribute::Convergent}}, MemoryEffects::none());
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(Val->getType());
-  Ops.push_back(Val);
+  SmallVector<Value *> Ops{Val};
 
   std::string FnName = "air.";
   FnName += YAxis ? "dfdy" : "dfdx";
   FnName += getTypeOverloadSuffix(Val->getType(), Signedness::DontCare);
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(Val->getType(), Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  return AirCall(FnName, Val->getType(), Ops, Attrs);
 }
 
 CallInst *
 AIRBuilder::CreateDiscard() {
   if (Live)
     builder.CreateStore(builder.getFalse(), Live);
-  // a discarded lane is a helper from here on (Apple8 does not order air.simd_is_helper_thread with the discard)
   if (Helper)
     builder.CreateStore(builder.getTrue(), Helper);
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({});
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), "air.discard_fragment", FunctionType::get(getVoidTy(), {}, false), Attrs);
-
-  return builder.CreateCall(Fn, {});
+  return AirCall("air.discard_fragment", getVoidTy(), {}, Attrs);
 }
 
 CallInst *
 AIRBuilder::CreateBarrier(MemFlags Flags, bool SimdGroup) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({{~0U, Attribute::Convergent}});
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(uint32_t(Flags)));
-  Tys.push_back(getIntTy());
+  SmallVector<Value *> Ops{getInt(uint32_t(Flags))};
   Ops.push_back(getInt(1)); // always 1 ?
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      SimdGroup ? "air.simdgroup.barrier" : "air.wg.barrier", FunctionType::get(getVoidTy(), Tys, false), Attrs
-  );
-
-  return builder.CreateCall(Fn, Ops);
+  return AirCall(SimdGroup ? "air.simdgroup.barrier" : "air.wg.barrier", getVoidTy(), Ops, Attrs);
 }
 
 CallInst *
 AIRBuilder::CreateAtomicFence(MemFlags Flags, ThreadScope Scope, bool Relaxed) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::MustProgress)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({{~0U, Attribute::MustProgress}});
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
+  SmallVector<Value *> Ops{getInt(uint32_t(Flags)), getInt(Relaxed ? 0 : 5), getInt(uint32_t(Scope))};
 
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(uint32_t(Flags)));
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(Relaxed ? 0 : 5));
-  Tys.push_back(getIntTy());
-  Ops.push_back(getInt(uint32_t(Scope)));
-
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), "air.atomic.fence", FunctionType::get(getVoidTy(), Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  return AirCall("air.atomic.fence", getVoidTy(), Ops, Attrs);
 }
 
 Value *
@@ -1446,29 +794,14 @@ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
   if (Has(SM50_SHADER_FLAG_DEFUSE_FMA)) {
     return builder.CreateFAdd(builder.CreateFMul(X, Y), Z);
   }
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(X->getType());
-  Ops.push_back(X);
-  Tys.push_back(Y->getType());
-  Ops.push_back(Y);
-  Tys.push_back(Z->getType());
-  Ops.push_back(Z);
+  SmallVector<Value *> Ops{X, Y, Z};
 
   std::string FnName = "air.fma";
   FnName += getTypeOverloadSuffix(X->getType());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(X->getType(), Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  return AirCall(FnName, X->getType(), Ops, Attrs);
 }
 
 Value *
@@ -1487,64 +820,32 @@ AIRBuilder::CreateDotProduct(Value *LHS, Value *RHS) {
     return builder.CreateFMul(LHS, RHS);
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(LHS->getType());
-  Ops.push_back(LHS);
-  Tys.push_back(RHS->getType());
-  Ops.push_back(RHS);
+  SmallVector<Value *> Ops{LHS, RHS};
 
   std::string FnName = "air.dot";
   FnName += getTypeOverloadSuffix(LHS->getType());
 
-  auto Fn =
-      mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(LHS->getType()->getScalarType(), Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  return AirCall(FnName, LHS->getType()->getScalarType(), Ops, Attrs);
 }
 
 Value *
 AIRBuilder::CreateCountZero(Value *Val, bool TrailingZero) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
 
-  SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
-
-  Tys.push_back(Val->getType());
-  Ops.push_back(Val);
-  Tys.push_back(getBoolTy());
-  Ops.push_back(getBool(false));
+  SmallVector<Value *> Ops{Val, getBool(false)};
 
   std::string FnName = "air.";
   FnName += TrailingZero ? "ctz" : "clz";
   FnName += getTypeOverloadSuffix(Val->getType());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(Val->getType(), Tys, false), Attrs);
-
-  return builder.CreateCall(Fn, Ops);
+  return AirCall(FnName, Val->getType(), Ops, Attrs);
 }
 
 Value *
 AIRBuilder::CreateConvertToFloat(Value *Val, Signedness SrcSign) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
 
   Type *TySrc = Val->getType();
   Type *TyDst = isa<FixedVectorType>(TySrc) ? getFloatTy(cast<FixedVectorType>(TySrc)->getNumElements()) : getFloatTy();
@@ -1553,19 +854,12 @@ AIRBuilder::CreateConvertToFloat(Value *Val, Signedness SrcSign) {
   FnName += getTypeOverloadSuffix(TyDst, Signedness::Signed);
   FnName += getTypeOverloadSuffix(TySrc, SrcSign);
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
-
-  return builder.CreateCall(Fn, {Val});
+  return AirCall(FnName, TyDst, {Val}, Attrs);
 }
 
 Value *
 AIRBuilder::CreateConvertToHalf(Value *Val, Signedness SrcSign) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
 
   Type *TySrc = Val->getType();
   Type *TyDst = isa<FixedVectorType>(TySrc) ? getHalfTy(cast<FixedVectorType>(TySrc)->getNumElements()) : getHalfTy();
@@ -1574,19 +868,13 @@ AIRBuilder::CreateConvertToHalf(Value *Val, Signedness SrcSign) {
   FnName += getTypeOverloadSuffix(TyDst, Signedness::Signed);
   FnName += getTypeOverloadSuffix(TySrc, SrcSign);
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
-
-  return builder.CreateCall(Fn, {Val});
+  return AirCall(FnName, TyDst, {Val}, Attrs);
 }
 
 Value *
 AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
   auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
 
   Type *TySrc = Val->getType();
   Type *TyDst = IntegerType::get(Context, Bits);
@@ -1599,90 +887,57 @@ AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
 
   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
 
-  // Metal's compiler takes a conversion of a NaN or of a value past the integer's range as undefined, as LLVM's
-  // fptosi and fptoui: it folds ftou(itof(ftoi(x))) to x, and drops a store of ftou(-FLT_MAX) (measured, the same on
-  // D3DMetal). so the conversion only ever sees a value inside the range. the clamp puts it there: Metal's precise
-  // min and max return the operand that is not a NaN, so a NaN takes the bound it is given, which for an unsigned
-  // conversion is 0, the value D3D asks for; the top of the range is the largest float below Above, whose convert
-  // is in range, and Above itself is chosen after. a signed NaN clamps to the low bound and converts to the least value,
-  // so it is chosen 0 after. a low bound past the source type (a half to i32 or i64) is its infinity; the clamp
-  // then uses the largest finite negation, and anything below it, only the infinity, is chosen the least value after.
+  // Metal may fold an out-of-range conversion away. only convert values strictly between the
+  // endpoints. ordered comparisons give NaN zero and include infinities even for half to i64.
   bool Signed = Sign == Signedness::Signed;
-  // the value of the source type just below `Value` in its bit order: for a negative infinity, the largest finite
-  // negation
-  auto Before = [&](double Value) -> Constant * {
-    auto Pattern = cast<ConstantFP>(ConstantFP::get(TySrc->getScalarType(), Value))->getValueAPF().bitcastToAPInt();
-    auto Scalar =
-        cast<ConstantFP>(ConstantExpr::getBitCast(ConstantInt::get(Context, Pattern - 1), TySrc->getScalarType()));
-    if (auto TyVec = dyn_cast<FixedVectorType>(TySrc))
-      return ConstantVector::getSplat(ElementCount::getFixed(TyVec->getNumElements()), Scalar);
-    return Scalar;
-  };
-  double Low = Signed ? -std::ldexp(1.0, Bits - 1) : 0.0, High = std::ldexp(1.0, Signed ? Bits - 1 : Bits);
-  auto Above = ConstantFP::get(TySrc, High);
-  bool OverflowedBelow = cast<ConstantFP>(ConstantFP::get(TySrc->getScalarType(), Low))->isInfinity();
-  Constant *LowBound = OverflowedBelow ? Before(Low) : ConstantFP::get(TySrc, Low);
-  Constant *Top = Before(High);
-  Value *Clamped = CreateFPBinOp(FPBinOp::fmax, Val, LowBound, false);
-  Clamped = CreateFPBinOp(FPBinOp::fmin, Clamped, Top, false);
-  Value *Converted = builder.CreateCall(Fn, {Clamped});
-  auto Most = ConstantInt::get(TyDst, Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits));
-  Converted = builder.CreateSelect(builder.CreateFCmpOGE(Val, Above), Most, Converted);
-  if (OverflowedBelow) {
-    auto Least = ConstantInt::get(TyDst, Signed ? APInt::getSignedMinValue(Bits) : APInt::getMinValue(Bits));
-    Converted = builder.CreateSelect(builder.CreateFCmpOLT(Val, LowBound), Least, Converted);
+  double Limit = std::ldexp(1.0, Signed ? Bits - 1 : Bits);
+  auto Low = ConstantFP::get(TySrc, Signed ? -Limit : 0.0);
+  auto High = builder.CreateFCmpOGE(Val, ConstantFP::get(TySrc, Limit));
+  auto Zero = Constant::getNullValue(TySrc);
+  auto Safe = builder.CreateSelect(builder.CreateFCmpOGT(Val, Low), Val, Zero);
+  Safe = builder.CreateSelect(High, Zero, Safe);
+  Value *Converted = builder.CreateCall(Fn, {Safe});
+  if (Signed) {
+    auto Least = ConstantInt::get(TyDst, APInt::getSignedMinValue(Bits));
+    Converted = builder.CreateSelect(builder.CreateFCmpOLE(Val, Low), Least, Converted);
   }
-  if (Signed)
-    Converted = builder.CreateSelect(builder.CreateFCmpUNO(Val, Val), Constant::getNullValue(TyDst), Converted);
-  return Converted;
+  auto Most = ConstantInt::get(TyDst, Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits));
+  return builder.CreateSelect(High, Most, Converted);
 }
 
 CallInst *
 AIRBuilder::CreateDeviceCoherentLoad(Type *Ty, Value *Ptr) {
-  auto &Context = getContext();
   // a coherent load may give a word as it was before another threadgroup's store for the rest of a dispatch, also
   // after a fence of the device's scope (Apple GPUs, measured with Metal's own compiler's output); an atomic load
   // does not. Unreal's Nanite polls its work queue so, and threadgroups that never saw the work spun for seconds.
   // named and called as Metal's compiler does for atomic_load_explicit
   if (Ty->isIntegerTy(32))
     return builder.CreateCall(
-        mullion::air::typed::GetOrInsertFunction(*getModule(), 
+        mullion::air::typed::GetOrInsertFunction(*getModule(),
             "air.atomic.global.load.i32",
             FunctionType::get(Ty, {mullion::air::typed::Pointer(Ty, Ptr->getType()->getPointerAddressSpace()), getIntTy(), getIntTy(), getBoolTy()}, false)
         ),
         {Ptr, getInt(0), getInt(uint32_t(ThreadScope::Device)), getBool(true)}
     );
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
-                
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoFree)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoSync)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}, {~0U, Attribute::NoFree}, {~0U, Attribute::NoSync}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
   Type *TyPtr = mullion::air::typed::Pointer(Ty, Ptr->getType()->getPointerAddressSpace());
 
   std::string FnName = "air.load.device_coherent";
   FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare);
-  FnName += getTypeOverloadSuffix(TyPtr, Signedness::DontCare);
+  FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare, Ptr->getType()->getPointerAddressSpace());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(Ty, {TyPtr}, false), Attrs);
-
-  return builder.CreateCall(Fn, {Ptr});
+  return AirCall(FnName, Ty, {Ptr}, Attrs, {TyPtr});
 }
 
 CallInst *
 AIRBuilder::CreateDeviceCoherentStore(Value *Val, Value *Ptr) {
   if (DiscardWrites)
     return nullptr;
-  auto &Context = getContext();
   // and the store that such a load is to see (atomic_store_explicit)
   if (Val->getType()->isIntegerTy(32))
     return builder.CreateCall(
-        mullion::air::typed::GetOrInsertFunction(*getModule(), 
+        mullion::air::typed::GetOrInsertFunction(*getModule(),
             "air.atomic.global.store.i32",
             FunctionType::get(
                 getVoidTy(), {mullion::air::typed::Pointer(Val->getType(), Ptr->getType()->getPointerAddressSpace()), Val->getType(), getIntTy(), getIntTy(), getBoolTy()}, false
@@ -1690,61 +945,33 @@ AIRBuilder::CreateDeviceCoherentStore(Value *Val, Value *Ptr) {
         ),
         {Ptr, Val, getInt(0), getInt(uint32_t(ThreadScope::Device)), getBool(true)}
     );
-  auto Attrs = AttributeList::get(
-      Context, {{2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {2U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoFree)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoSync)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({{2, Attribute::Captures}, {2, Attribute::WriteOnly}, {~0U, Attribute::NoFree}, {~0U, Attribute::NoSync}}, MemoryEffects::argMemOnly());
 
   Type *Ty = Val->getType();
   Type *TyPtr = mullion::air::typed::Pointer(Ty, Ptr->getType()->getPointerAddressSpace());
 
   std::string FnName = "air.store.device_coherent";
   FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare);
-  FnName += getTypeOverloadSuffix(TyPtr, Signedness::DontCare);
+  FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare, Ptr->getType()->getPointerAddressSpace());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getVoidTy(), {Ty, TyPtr}, false), Attrs);
-
-  return builder.CreateCall(Fn, {Val, Ptr});
+  return AirCall(FnName, getVoidTy(), {Val, Ptr}, Attrs, {Ty, TyPtr});
 }
 
 Value *
 AIRBuilder::CreateInterpolateAtCenter(Value *Interpoant, bool Perspective) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))}
-                }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
+  return AirCall(
       Perspective ? "air.interpolate_center_perspective.f32" : "air.interpolate_center_no_perspective.f32",
-      FunctionType::get(getFloatTy(), {getInterpolantType()}, false), Attrs
+      getFloatTy(), {Interpoant}, Attrs, {getInterpolantType()}
   );
-
-  return builder.CreateCall(Fn, {Interpoant});
 }
 
 Value *
 AIRBuilder::CreateInterpolateAtCentroid(Value *Interpoant, bool Perspective) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))}
-                }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       Perspective ? "air.interpolate_centroid_perspective.f32" : "air.interpolate_centroid_no_perspective.f32",
       FunctionType::get(getFloatTy(), {getInterpolantType()}, false), Attrs
   );
@@ -1771,290 +998,155 @@ Value *
 AIRBuilder::CreateCentroidOffset(Value *Coverage) {
   auto [center, first] =
       CreateCentroidSample(CentroidCoverage ? CentroidCoverage : Coverage, CentroidMask ? CentroidMask : getInt(~0u));
-  auto at = ForcedSamples ? CreateSamplePos(getInt(ForcedSamples), first) : CreateRasterizerSamplePos(first);
+  auto at = ForcedSamples ? CreateForcedSamplePos(first) : CreateRasterizerSamplePos(first);
   return builder.CreateSelect(center, ConstantAggregateZero::get(getFloatTy(2)), at);
 }
 
 Value *
 AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective) {
-  if (ForcedSamples)
-    return CreateInterpolateAtOffset(Interpoant, CreateSamplePos(getInt(ForcedSamples), SampleIndex), Perspective);
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  if (ForcedSamples) {
+    // D3D measures from the pixel center, Metal's interpolate_at_offset from its top left.
+    auto offset = builder.CreateFAdd(CreateForcedSamplePos(SampleIndex), getFloat2(0.5f, 0.5f));
+    return CreateInterpolateAtOffset(Interpoant, offset, Perspective);
+  }
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
+  return AirCall(
       Perspective ? "air.interpolate_sample_perspective.f32" : "air.interpolate_sample_no_perspective.f32",
-      FunctionType::get(getFloatTy(), {getInterpolantType(), getIntTy()}, false), Attrs
+      getFloatTy(), {Interpoant, SampleIndex}, Attrs, {getInterpolantType()}
   );
-
-  return builder.CreateCall(Fn, {Interpoant, SampleIndex});
 }
 
 Value *
 AIRBuilder::CreateInterpolateAtOffset(Value *Interpoant, Value *Offset, bool Perspective) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))}
-                }
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
+  return AirCall(
       Perspective ? "air.interpolate_offset_perspective.f32" : "air.interpolate_offset_no_perspective.f32",
-      FunctionType::get(getFloatTy(), {getInterpolantType(), getFloatTy(2)}, false), Attrs
+      getFloatTy(), {Interpoant, Offset}, Attrs, {getInterpolantType()}
   );
-
-  return builder.CreateCall(Fn, {Interpoant, Offset});
 }
 
 Value *
 AIRBuilder::CreateGetVertexValue(Value *VertexValue, Type *Ty, Value *Index) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))}
-                }
-  );
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
+  return AirCall(
       "air.get_vertex_value" +
           getTypeOverloadSuffix(Ty, Ty->isFloatingPointTy() ? Signedness::DontCare : Signedness::Unsigned),
-      FunctionType::get(Ty, {VertexValue->getType(), getIntTy()}, false), Attrs
+      Ty, {VertexValue, Index}, Attrs
   );
-  return builder.CreateCall(Fn, {VertexValue, Index});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshProperties(Value *GridSizeVec3) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::MustProgress)}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}, {~0U, Attribute::MustProgress}}, MemoryEffects::argMemOnly());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      "air.set_threadgroups_per_grid_mesh_properties",
-      FunctionType::get(getVoidTy(), {getMeshGridPropsType(), getIntTy(3)}, false), Attrs
+  return AirCall(
+      "air.set_threadgroups_per_grid_mesh_properties", getVoidTy(), {getMeshGridProps(), GridSizeVec3}, Attrs, {getMeshGridPropsType()}
   );
-
-  return builder.CreateCall(Fn, {getMeshGridProps(), GridSizeVec3});
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  if (ViewLayer)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
+  if (VertexLayers)
+    return builder.CreateStore(ArrayIndex, builder.CreateGEP(getIntTy(), VertexLayers, Vertex));
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
+
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       "air.set_render_target_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
-
-  if (ViewLayer)
-    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  if (ViewViewport)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
+  if (VertexViewports)
+    return builder.CreateStore(ArrayIndex, builder.CreateGEP(getIntTy(), VertexViewports, Vertex));
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
+
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       "air.set_viewport_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
-
-  if (ViewViewport)
-    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshPrimitiveID(Value *Primitive, Value *ID) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      "air.set_primitive_id_mesh", FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false),
-      Attrs
-  );
-  return builder.CreateCall(Fn, {getMeshHandle(), Primitive, ID});
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
+  return AirCall("air.set_primitive_id_mesh", getVoidTy(), {getMeshHandle(), Primitive, ID}, Attrs, {getMeshHandleType()});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshPrimitiveCulled(Value *Primitive, Value *Culled) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      "air.set_primitive_culled_mesh",
-      FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), Type::getInt1Ty(Context)}, false), Attrs
-  );
-  return builder.CreateCall(Fn, {getMeshHandle(), Primitive, Culled});
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
+  return AirCall("air.set_primitive_culled_mesh", getVoidTy(), {getMeshHandle(), Primitive, Culled}, Attrs, {getMeshHandleType()});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshPosition(Value *Vertex, Value *Position) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      "air.set_position_mesh", FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getFloatTy(4)}, false),
-      Attrs
-  );
-
-  return builder.CreateCall(Fn, {getMeshHandle(), Vertex, SanitizePosition(Position)});
+  return AirCall("air.set_position_mesh", getVoidTy(), {getMeshHandle(), Vertex, SanitizePosition(Position)}, Attrs, {getMeshHandleType()});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshClipDistance(Value *Vertex, Value *Index, Value *Value) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      "air.set_clip_distance_mesh",
-      FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy(), getFloatTy()}, false), Attrs
-  );
-
-  return builder.CreateCall(Fn, {getMeshHandle(), Index, Vertex, Value});
+  return AirCall("air.set_clip_distance_mesh", getVoidTy(), {getMeshHandle(), Index, Vertex, Value}, Attrs, {getMeshHandleType()});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshVertexData(Value *Vertex, Value *DataIndex, Value *DataValue) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   std::string FnName = "air.set_vertex_data_mesh";
   FnName += getTypeOverloadSuffix(DataValue->getType());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName,
-      FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy(), DataValue->getType()}, false), Attrs
-  );
-
-  return builder.CreateCall(Fn, {getMeshHandle(), DataIndex, Vertex, DataValue});
+  return AirCall(FnName, getVoidTy(), {getMeshHandle(), DataIndex, Vertex, DataValue}, Attrs, {getMeshHandleType()});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshPrimitiveData(Value *Primitive, Value *DataIndex, Value *DataValue) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   std::string FnName = "air.set_primitive_data_mesh";
   FnName += getTypeOverloadSuffix(DataValue->getType());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName,
-      FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy(), DataValue->getType()}, false), Attrs
-  );
-
-  return builder.CreateCall(Fn, {getMeshHandle(), DataIndex, Primitive, DataValue});
+  return AirCall(FnName, getVoidTy(), {getMeshHandle(), DataIndex, Primitive, DataValue}, Attrs, {getMeshHandleType()});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshIndex(Value *Index, Value *Vertex) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      "air.set_index_mesh", FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getByteTy()}, false), Attrs
+  return AirCall(
+      "air.set_index_mesh", getVoidTy(), {getMeshHandle(), Index, builder.CreateZExtOrTrunc(Vertex, getByteTy())}, Attrs, {getMeshHandleType()}
   );
-
-  return builder.CreateCall(Fn, {getMeshHandle(), Index, builder.CreateZExtOrTrunc(Vertex, getByteTy())});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshPrimitiveCount(Value *Count) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      "air.set_primitive_count_mesh", FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy()}, false), Attrs
-  );
-
-  return builder.CreateCall(Fn, {getMeshHandle(), Count});
+  return AirCall("air.set_primitive_count_mesh", getVoidTy(), {getMeshHandle(), Count}, Attrs, {getMeshHandleType()});
 }
 
 CallInst *
 AIRBuilder::CreateSetMeshPointSize(Value *Vertex, Value *Size) {
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   std::string FnName = "air.set_point_size_mesh";
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getFloatTy()}, false), Attrs
-  );
-
-  return builder.CreateCall(Fn, {getMeshHandle(), Vertex, Size});
+  return AirCall(FnName, getVoidTy(), {getMeshHandle(), Vertex, Size}, Attrs, {getMeshHandleType()});
 }
 
 Value *
@@ -2069,12 +1161,7 @@ AIRBuilder::CreateFPUnOp(FPUnOp Op, Value *Operand, bool FastVariant) {
     return nullptr; // TODO
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, llvm::air::ReadNoneAttribute(Context)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
   auto OperandType = Operand->getType();
 
   std::string FnName = "air.";
@@ -2082,8 +1169,7 @@ AIRBuilder::CreateFPUnOp(FPUnOp Op, Value *Operand, bool FastVariant) {
     FnName += "fast_";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType);
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
-  return builder.CreateCall(Fn, {Operand});
+  return AirCall(FnName, OperandType, {Operand}, Attrs);
 }
 
 Value *
@@ -2127,12 +1213,7 @@ AIRBuilder::CreateFPBinOp(FPBinOp Op, Value *LHS, Value *RHS, bool FastVariant) 
     return nullptr; // TODO
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, llvm::air::ReadNoneAttribute(Context)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
   auto OperandType = LHS->getType();
 
   std::string FnName = "air.";
@@ -2140,10 +1221,7 @@ AIRBuilder::CreateFPBinOp(FPBinOp Op, Value *LHS, Value *RHS, bool FastVariant) 
     FnName += "fast_";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType);
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, llvm::FunctionType::get(OperandType, {OperandType, OperandType}, false), Attrs
-  );
-  return builder.CreateCall(Fn, {LHS, RHS});
+  return AirCall(FnName, OperandType, {LHS, RHS}, Attrs);
 }
 
 Value *
@@ -2158,19 +1236,13 @@ AIRBuilder::CreateIntUnOp(IntUnOp Op, Value *Operand) {
     return nullptr; // TODO
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, llvm::air::ReadNoneAttribute(Context)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
   auto OperandType = Operand->getType();
 
   std::string FnName = "air.";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType);
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
-  return builder.CreateCall(Fn, {Operand});
+  return AirCall(FnName, OperandType, {Operand}, Attrs);
 }
 
 Value *
@@ -2186,21 +1258,13 @@ AIRBuilder::CreateIntBinOp(IntBinOp Op, Value *LHS, Value *RHS, bool Signed) {
     return nullptr; // TODO
   }
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, llvm::air::ReadNoneAttribute(Context)}}
-  );
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
   auto OperandType = LHS->getType();
 
   std::string FnName = "air.";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType, Signed ? Signedness::Signed : Signedness::Unsigned);
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, llvm::FunctionType::get(OperandType, {OperandType, OperandType}, false), Attrs
-  );
-  return builder.CreateCall(Fn, {LHS, RHS});
+  return AirCall(FnName, OperandType, {LHS, RHS}, Attrs);
 }
 
 Value *
@@ -2211,11 +1275,10 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
     debug << "invalid operation: atomicrmw: not a pointer.\n";
     return nullptr; // TODO
   }
-  // the atomic is of the value's type, at a pointer to it
-  auto TyPtr = cast<TypedPointerType>(mullion::air::typed::Pointer(Val->getType(), TyIR->getAddressSpace()));
+  auto TyOp = Val->getType();
   // the atomic's thread scope, as Metal's compiler writes it for memory of each address space
   Value *Scope = nullptr;
-  switch (TyPtr->getAddressSpace()) {
+  switch (TyIR->getAddressSpace()) {
   case 1:
     FnName += "global.";
     Scope = getInt(uint32_t(ThreadScope::Device));
@@ -2232,72 +1295,26 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
     debug << "invalid operation: atomicrmw: not a valid address space.\n";
     return nullptr; // TODO
   }
-  Signedness Sign = Signedness::Unsigned;
-  switch (Op) {
-  case llvm::AtomicRMWInst::Add:
-    FnName += "add";
-    break;
-  case llvm::AtomicRMWInst::Sub:
-    FnName += "sub";
-    break;
-  case llvm::AtomicRMWInst::And:
-    FnName += "and";
-    break;
-  case llvm::AtomicRMWInst::Or:
-    FnName += "or";
-    break;
-  case llvm::AtomicRMWInst::Xor:
-    FnName += "xor";
-    break;
-  case llvm::AtomicRMWInst::Max:
-    Sign = Signedness::Signed;
-    FnName += "max";
-    break;
-  case llvm::AtomicRMWInst::Min:
-    Sign = Signedness::Signed;
-    FnName += "min";
-    break;
-  case llvm::AtomicRMWInst::UMax:
-    FnName += "max";
-    break;
-  case llvm::AtomicRMWInst::UMin:
-    FnName += "min";
-    break;
-  case llvm::AtomicRMWInst::Xchg:
-    FnName += "xchg";
-    Sign = Signedness::DontCare;
-    break;
-  default:
-    FnName += "<invalid atomic op>";
-    break;
-  }
-  auto TyOp = TyPtr->getElementType();
+  auto [OpName, Sign] = AtomicOpNameAndSign(Op);
+  FnName += OpName;
   FnName += getTypeOverloadSuffix(TyOp, Sign);
 
-  auto &Context = getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = AirAttributes({{1, Attribute::Captures}});
 
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      FnName, llvm::FunctionType::get(TyOp, {TyPtr, TyOp, getIntTy(), getIntTy(), getBoolTy()}, false), Attrs
+  return AirCall(
+      FnName, TyOp, {Ptr, Val, getInt(0), Scope, getBool(true)}, Attrs,
+      {mullion::air::typed::Pointer(TyOp, TyIR->getAddressSpace())}
   );
-  return builder.CreateCall(Fn, {Ptr, Val, getInt(0), Scope, getBool(true)});
 }
 
 void
 AIRBuilder::CreateAtomicMinMax64(bool Max, Value *Ptr, Value *Val) {
   if (DiscardWrites)
     return;
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
-      Max ? "air.atomic.global.max.u.i64" : "air.atomic.global.min.u.i64",
-      llvm::FunctionType::get(
-          builder.getVoidTy(), {mullion::air::typed::Pointer(Val->getType(), Ptr->getType()->getPointerAddressSpace()), Val->getType(), getIntTy(), getIntTy(), getBoolTy()}, false
-      )
+  AirCall(
+      Max ? "air.atomic.global.max.u.i64" : "air.atomic.global.min.u.i64", builder.getVoidTy(),
+      {Ptr, Val, getInt(0), getInt(2), getBool(true)}, {}, {mullion::air::typed::Pointer(Val->getType(), 1)}
   );
-  builder.CreateCall(Fn, {Ptr, Val, getInt(0), getInt(2), getBool(true)});
 }
 
 void
@@ -2310,21 +1327,16 @@ AIRBuilder::CreateAtomicMinMax64(
   SmallVector<Value *> Ops{Handle, Pos};
   if (TexInfo.is_array)
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
+  PushTexelOffset(Texture, Ops);
   Ops.push_back(builder.CreateInsertElement(
       Constant::getNullValue(FixedVectorType::get(builder.getInt64Ty(), 4)), Val, (uint64_t)0
   ));
   Ops.push_back(getInt(0)); // memory order relaxed
   Ops.push_back(getInt(Texture.memory_access));
-  // the handle is typed as the texture it is, as the other texture calls': with opaque pointers its IR type says only
-  // `ptr addrspace(1)`, which Metal does not take as a texture
-  SmallVector<Type *> Tys{getTextureHandleType(Texture.kind)};
-  for (auto Op : ArrayRef(Ops).drop_front())
-    Tys.push_back(Op->getType());
-  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
+  AirCall(
       std::string("air.atomic_") + (Max ? "max" : "min") + "_explicit_" + TexInfo.air_symbol_suffix + ".u.v4i64",
-      FunctionType::get(builder.getVoidTy(), Tys, false)
+      builder.getVoidTy(), Ops, {}, {getTextureHandleType(Texture)}
   );
-  builder.CreateCall(Fn, Ops);
 }
 
 llvm::Value *

@@ -2,18 +2,12 @@
 # game authored before the reset are not
 --- a/src/d3d9/d3d9_texture.cpp
 +++ b/src/d3d9/d3d9_texture.cpp
-@@ -216,13 +216,9 @@
-   }
-   texture_ = texture;
-   view_ = view;
-   context_ = context;
--  for (UINT level = 0; level < levels_.size(); level++) {
--    const Level &one = levels_[level];
--    if (!one.bytes.empty())
--      context_->UpdateSubresource(texture_.Get(), level, nullptr, one.bytes.data(), one.pitch, 0);
--  }
-+  // the levels the game authored are not put back: the texture is the new device's, and its contents are not
-   return S_OK;
- }
- 
- HRESULT
+@@ -303,7 +303,7 @@
+   data.reserve(levels_.size());
+   for (auto &level : levels_)
+     data.push_back({level_bits(level), level.pitch, 0});
+-  if (HRESULT hr = device->CreateTexture2D(&desc_, generates_levels_ ? nullptr : data.data(), &texture_); FAILED(hr))
++  if (HRESULT hr = device->CreateTexture2D(&desc_, nullptr, &texture_); FAILED(hr))
+     return hr;
+   if (generates_levels_) {
+     for (UINT level = 0; level < levels_.size(); level++)

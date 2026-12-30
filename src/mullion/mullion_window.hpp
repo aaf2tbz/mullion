@@ -4,7 +4,7 @@
 #include "mullion_pacing.hpp"
 #include "winemetal.h"
 #include <algorithm>
-#include <cmath>
+#include <chrono>
 #include <cstring>
 #include <windows.h>
 #include "util_win32_compat.h"
@@ -75,16 +75,19 @@ private:
 };
 
 // the screen a swap chain's window is on, whose refreshes its frames are paced on (WMTGetScreenTiming). it is read
-// at the first frame, and again every 64 frames and after reread(): a window moves to another screen, and a screen
-// changes its mode, without telling the swap chain
+// at the first frame, again once kScreenReread has passed, and after reread(): a window moves to another screen, and
+// a screen changes its mode, without telling the swap chain
 class WindowScreen {
 public:
   // before each frame. without a view (frames drawn through GDI), the display the window's monitor is: the primary
   // one or the other
-  void
+  bool
   follow(HWND hWindow, WMT::Object view) {
-    if (frames_++ % 64)
-      return;
+    auto now = std::chrono::steady_clock::now();
+    if (!ScreenRereadDue(!read_, std::chrono::duration<double>(now - read_at_).count()))
+      return false;
+    read_ = true;
+    read_at_ = now;
     timing_ = {};
     if (!view) {
       bool primary = true;
@@ -95,11 +98,12 @@ public:
       timing_.display_id = primary ? WMTGetPrimaryDisplayId() : WMTGetSecondaryDisplayId();
     }
     WMTGetScreenTiming(view.handle, &timing_);
+    return true;
   }
   // read it again at the next frame: the buffers, and with them maybe the display mode, changed
   void
   reread() {
-    frames_ = 0;
+    read_ = false;
   }
   // the rate the screen refreshes at; 0 unknown
   double
@@ -122,15 +126,9 @@ public:
 
 private:
   WMTScreenTiming timing_{};
-  uint64_t frames_ = 0;
+  bool read_ = false;
+  std::chrono::steady_clock::time_point read_at_{};
 };
-
-inline uint32_t
-occludedPresentIntervalMs(double refresh_rate_hz) {
-  if (!(refresh_rate_hz >= 1.0 && refresh_rate_hz <= 1000.0))
-    return 16;
-  return std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(1000.0 / refresh_rate_hz)), 1u, 100u);
-}
 
 inline bool
 isWindowOccluded(WMT::Object view, bool minimized) {

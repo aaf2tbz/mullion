@@ -19,7 +19,6 @@
 #include "Metal.hpp"
 #include "mullion_resource_initializer.hpp"
 #include <cstring>
-#include <vector>
 #include "mullion_format.hpp"
 #include "util_math.hpp"
 #include <cstdint>
@@ -27,20 +26,20 @@
 
 namespace mullion {
 
-ResourceInitializer::ResourceInitializer(WMT::Device device) :
-    device_(device),
-    gpu_command_heap_allocator(StagingBufferBlockAllocator(
-        device, WMTResourceStorageModeManaged | WMTResourceHazardTrackingModeUntracked, false
-    )) {
+ResourceInitializer::ResourceInitializer(WMT::Device device) : device_(device), uploads_(device) {
   upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
   upload_queue_event_ = device.newSharedEvent();
 
-  cpu_command_heap_size = kResourceInitializerCpuCommandHeapSize;
-  cpu_command_heap = malloc(cpu_command_heap_size);
+  cpu_command_heap = malloc(kResourceInitializerCpuCommandHeapSize);
   reset();
 }
 
 ResourceInitializer::~ResourceInitializer() {
+  // a committed blit retains its Metal buffer, but not the pages the upload ring owns.
+  const auto submitted = current_seq_id_ - 1;
+  if (cached_coherent_seq_id < submitted && !wait(submitted))
+    ERR("Texture upload ", submitted, " did not complete before device teardown");
+  ref_tracker.clear();
   free(cpu_command_heap);
 }
 
@@ -63,123 +62,78 @@ ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uin
   });
 }
 
-uint64_t
-ResourceInitializer::initDepthStencilWithZero(
-    const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, uint32_t dsv_planar
+// a texture's level, its texels packed: rows of texels or of a compressed format's blocks, a multisampled texel its
+// samples
+struct PackedLevel {
+  WMTSize size;
+  size_t rows, bytes_per_row, bytes_per_image, bytes;
+
+  PackedLevel(const Texture &texture, uint32_t level) :
+      size{std::max(1u, texture.width() >> level), std::max(1u, texture.height() >> level),
+           std::max(1u, texture.depth() >> level)} {
+    const size_t extent = BlockExtent(texture.pixelFormat());
+    rows = (size.height + extent - 1) / extent;
+    bytes_per_row = MTLGetTexelSize(texture.pixelFormat()) * texture.sampleCount() * ((size.width + extent - 1) / extent);
+    if (__builtin_mul_overflow(bytes_per_row, rows, &bytes_per_image) ||
+        __builtin_mul_overflow(bytes_per_image, size.depth, &bytes))
+      throw std::bad_alloc();
+  }
+};
+
+static void
+CopyToLevel(
+    wmtcmd_blit_copy_from_buffer_to_texture &copy, TextureAllocation *allocation, uint32_t slice, uint32_t level,
+    WMTSize size, size_t bytes_per_row, size_t bytes_per_image, WMTBlitOption options = WMTBlitOptionNone
 ) {
-  auto width_sub = std::max(1u, texture->width() >> level);
-  auto height_sub = std::max(1u, texture->height() >> level);
-
-  return retryWithFlush([&] {
-    CommandTransaction tx(*this);
-    if (!retainAllocation(allocation))
-      return false;
-    WMTRenderPassInfo *info = nullptr;
-    if (!allocateClear(&info))
-      return false;
-
-    info->render_target_array_length = 0;
-    info->render_target_width = width_sub;
-    info->render_target_height = height_sub;
-    if (dsv_planar & 1) {
-      info->depth.texture = allocation->texture();
-      info->depth.clear_depth = 0;
-      info->depth.load_action = WMTLoadActionClear;
-      info->depth.store_action = WMTStoreActionStore;
-      info->depth.slice = slice;
-      info->depth.level = level;
-    }
-    if (dsv_planar & 2) {
-      info->stencil.texture = allocation->texture();
-      info->stencil.clear_stencil = 0;
-      info->stencil.load_action = WMTLoadActionClear;
-      info->stencil.store_action = WMTStoreActionStore;
-      info->stencil.slice = slice;
-      info->stencil.level = level;
-    }
-
-    tx.commit();
-    return true;
-  });
-}
-
-uint64_t
-ResourceInitializer::initRenderTargetWithZero(
-    const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level
-) {
-  auto width_sub = std::max(1u, texture->width() >> level);
-  auto height_sub = std::max(1u, texture->height() >> level);
-
-  return retryWithFlush([&] {
-    CommandTransaction tx(*this);
-    if (!retainAllocation(allocation))
-      return false;
-    WMTRenderPassInfo *info = nullptr;
-    if (!allocateClear(&info))
-      return false;
-
-    info->render_target_array_length = texture->textureType() == WMTTextureType3D ? (texture->depth() >> level) : 0;
-    info->render_target_width = width_sub;
-    info->render_target_height = height_sub;
-    info->colors[0].texture = allocation->texture();
-    info->colors[0].load_action = WMTLoadActionClear;
-    info->colors[0].clear_color = {0, 0, 0, 0};
-    info->colors[0].store_action = WMTStoreActionStore;
-    info->colors[0].slice = slice;
-    info->colors[0].level = level;
-
-    tx.commit();
-    return true;
-  });
+  copy.type = WMTBlitCommandCopyFromBufferToTexture;
+  copy.options = options;
+  copy.bytes_per_row = bytes_per_row;
+  copy.bytes_per_image = bytes_per_image;
+  copy.size = size;
+  copy.dst = allocation->texture();
+  copy.slice = slice;
+  copy.level = level;
+  copy.origin = {0, 0, 0};
 }
 
 uint64_t
 ResourceInitializer::initWithZero(
     const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level
 ) {
-  if (auto dsv_planar = DepthStencilPlanarFlags(texture->pixelFormat())) {
-    return initDepthStencilWithZero(texture, allocation, slice, level, dsv_planar);
-  }
-  if (texture->usage() & WMTTextureUsageRenderTarget) {
-    return initRenderTargetWithZero(texture, allocation, slice, level);
-  }
+  const auto planes = DepthStencilPlanarFlags(texture->pixelFormat());
+  const bool is_3d = texture->textureType() == WMTTextureType3D;
+  const PackedLevel packed(*texture, level);
 
-  auto width_sub = std::max(1u, texture->width() >> level);
-  auto height_sub = std::max(1u, texture->height() >> level);
-  auto depth_sub = std::max(1u, texture->depth() >> level);
-
-  auto block_size = 1u;
-
-  switch (texture->pixelFormat()) {
-  case WMTPixelFormatBC1_RGBA:
-  case WMTPixelFormatBC1_RGBA_sRGB:
-  case WMTPixelFormatBC2_RGBA:
-  case WMTPixelFormatBC2_RGBA_sRGB:
-  case WMTPixelFormatBC3_RGBA:
-  case WMTPixelFormatBC3_RGBA_sRGB:
-  case WMTPixelFormatBC4_RSnorm:
-  case WMTPixelFormatBC4_RUnorm:
-  case WMTPixelFormatBC5_RGUnorm:
-  case WMTPixelFormatBC5_RGSnorm:
-  case WMTPixelFormatBC6H_RGBUfloat:
-  case WMTPixelFormatBC6H_RGBFloat:
-  case WMTPixelFormatBC7_RGBAUnorm:
-  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
-    block_size = 4u;
-    break;
-  default:
-    break;
-  }
-
-  bool is_3d_tex = texture->textureType() == WMTTextureType3D;
-  // a multisampled texel is its samples
-  size_t texel_size = MTLGetTexelSize(texture->pixelFormat()) * texture->sampleCount();
-  size_t bytes_per_row_needed = texel_size * align(width_sub, block_size) / block_size;
-  size_t bytes_per_image_needed = bytes_per_row_needed * align(height_sub, block_size) / block_size;
-  size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
+  if (planes || texture->usage() & WMTTextureUsageRenderTarget)
+    return retryWithFlush([&] {
+      CommandTransaction tx(*this);
+      if (!retainAllocation(allocation))
+        return false;
+      WMTRenderPassInfo *info = nullptr;
+      if (!allocateClear(&info))
+        return false;
+      auto clear = [&](auto &attachment) {
+        attachment.texture = allocation->texture();
+        attachment.load_action = WMTLoadActionClear;
+        attachment.store_action = WMTStoreActionStore;
+        attachment.slice = slice;
+        attachment.level = level;
+      };
+      info->render_target_array_length = is_3d ? packed.size.depth : 0;
+      info->render_target_width = packed.size.width;
+      info->render_target_height = packed.size.height;
+      if (planes & 1)
+        clear(info->depth), info->depth.clear_depth = 0;
+      if (planes & 2)
+        clear(info->stencil), info->stencil.clear_stencil = 0;
+      if (!planes)
+        clear(info->colors[0]), info->colors[0].clear_color = {0, 0, 0, 0};
+      tx.commit();
+      return true;
+    });
 
   return retryWithFlush([&] {
-    WMT::Buffer zero = allocateZeroBuffer(total_bytes_needed);
+    WMT::Buffer zero = allocateZeroBuffer(packed.bytes);
     if (!zero)
       return false;
     CommandTransaction tx(*this);
@@ -188,18 +142,11 @@ ResourceInitializer::initWithZero(
     wmtcmd_blit_copy_from_buffer_to_texture *copy = nullptr;
     if (!allocateBlit(&copy))
       return false;
-
-    copy->type = WMTBlitCommandCopyFromBufferToTexture;
-    copy->options = WMTBlitOptionNone;
     copy->src = zero;
     copy->src_offset = 0;
-    copy->bytes_per_row = bytes_per_row_needed;
-    copy->bytes_per_image = is_3d_tex ? bytes_per_image_needed : 0;
-    copy->size = {width_sub, height_sub, depth_sub};
-    copy->dst = allocation->texture();
-    copy->slice = slice;
-    copy->level = level;
-    copy->origin = {0, 0, 0};
+    CopyToLevel(
+        *copy, allocation, slice, level, packed.size, packed.bytes_per_row, is_3d ? packed.bytes_per_image : 0
+    );
     tx.commit();
     return true;
   });
@@ -210,97 +157,40 @@ ResourceInitializer::initWithData(
     const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
     size_t row_pitch, size_t depth_pitch, uint32_t format_flags
 ) {
-  auto width_sub = std::max(1u, texture->width() >> level);
-  auto height_sub = std::max(1u, texture->height() >> level);
-  auto depth_sub = std::max(1u, texture->depth() >> level);
-
-  auto block_size = 1u;
-
-  switch (texture->pixelFormat()) {
-  case WMTPixelFormatBC1_RGBA:
-  case WMTPixelFormatBC1_RGBA_sRGB:
-  case WMTPixelFormatBC2_RGBA:
-  case WMTPixelFormatBC2_RGBA_sRGB:
-  case WMTPixelFormatBC3_RGBA:
-  case WMTPixelFormatBC3_RGBA_sRGB:
-  case WMTPixelFormatBC4_RSnorm:
-  case WMTPixelFormatBC4_RUnorm:
-  case WMTPixelFormatBC5_RGUnorm:
-  case WMTPixelFormatBC5_RGSnorm:
-  case WMTPixelFormatBC6H_RGBUfloat:
-  case WMTPixelFormatBC6H_RGBFloat:
-  case WMTPixelFormatBC7_RGBAUnorm:
-  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
-    block_size = 4u;
-    break;
-  case WMTPixelFormatDepth32Float_Stencil8:
+  if (texture->pixelFormat() == WMTPixelFormatDepth32Float_Stencil8)
     return initDepthStencilWithData(
         texture, allocation, slice, level, data, row_pitch, (format_flags & MTL_DXGI_FORMAT_EMULATED_D24)
     );
-  default:
-    break;
-  }
 
-  bool is_1d_tex = (texture->textureType() == WMTTextureType1D) || (texture->textureType() == WMTTextureType1DArray);
-  bool is_3d_tex = texture->textureType() == WMTTextureType3D;
-  size_t texel_size = MTLGetTexelSize(texture->pixelFormat());
-  size_t bytes_per_row_needed = texel_size * align(width_sub, block_size) / block_size;
-  size_t bytes_per_row_increment = is_1d_tex ? bytes_per_row_needed : row_pitch;
-  size_t bytes_per_row_valid = is_1d_tex ? bytes_per_row_needed : std::min(row_pitch, bytes_per_row_needed);
-  size_t bytes_per_image_needed = bytes_per_row_needed * align(height_sub, block_size) / block_size;
-  size_t bytes_per_image_increment = is_3d_tex ? depth_pitch : bytes_per_image_needed;
-  size_t bytes_per_image_valid = is_3d_tex ? std::min(depth_pitch, bytes_per_image_needed) : bytes_per_image_needed;
-  size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
+  const PackedLevel packed(*texture, level);
+  const bool is_1d = texture->textureType() == WMTTextureType1D || texture->textureType() == WMTTextureType1DArray;
+  const bool is_3d = texture->textureType() == WMTTextureType3D;
+  // pitches advance the source. even a zero pitch repeats a whole row or slice (D3D11.3, 5.5).
+  const size_t src_row = is_1d ? packed.bytes_per_row : row_pitch;
+  const size_t src_image = is_3d ? depth_pitch : packed.bytes_per_image;
 
   return retryWithFlush([&] {
     CommandTransaction tx(*this);
-    if (!retainAllocation(allocation))
-      return false;
-    size_t temp_offset = 0;
-    WMT::Buffer temp = allocateGpuHeap(total_bytes_needed, temp_offset);
-    if (!temp)
-      return false;
     wmtcmd_blit_copy_from_buffer_to_texture *copy = nullptr;
     if (!allocateBlit(&copy))
       return false;
 
-    std::vector<uint8_t> rgba;
-    if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32)
-      rgba.resize(bytes_per_row_needed);
-    for (auto depth = 0u; depth < depth_sub; depth++) {
+    auto *upload = static_cast<uint8_t *>(allocateUpload(*copy, packed.bytes));
+    if (!retainAllocation(allocation))
+      return false;
+    for (size_t image = 0; image < packed.size.depth; image++) {
+      auto *dst = upload + image * packed.bytes_per_image;
+      auto *src = static_cast<const uint8_t *>(data) + image * src_image;
       if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32) {
-        for (auto row = 0u; row < height_sub; row++) {
-          auto src = ptr_add(data, depth * depth_pitch + row * row_pitch);
-          CopyRGB32(rgba.data(), src, width_sub, true);
-          temp.updateContents(temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed,
-                              rgba.data(), bytes_per_row_needed);
-        }
-      } else if (bytes_per_row_increment != bytes_per_row_needed) {
-        for (auto row = 0u; row < (align(height_sub, block_size) / block_size); row++) {
-          auto offset = temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed;
-          auto length = bytes_per_row_valid;
-          auto src_data = ptr_add(data, depth * bytes_per_image_increment + row * bytes_per_row_increment);
-          temp.updateContents(offset, src_data, length);
-        }
+        for (size_t row = 0; row < packed.rows; row++)
+          CopyRGB32(dst + row * packed.bytes_per_row, src + row * src_row, packed.size.width, true);
       } else {
-        auto offset = temp_offset + depth * bytes_per_image_needed;
-        auto length = bytes_per_image_valid;
-        auto src_data = ptr_add(data, depth * bytes_per_image_increment);
-        temp.updateContents(offset, src_data, length);
+        CopyTextureRows(dst, packed.bytes_per_row, src, src_row, packed.bytes_per_row, packed.rows);
       }
     }
-
-    copy->type = WMTBlitCommandCopyFromBufferToTexture;
-    copy->options = WMTBlitOptionNone;
-    copy->src = temp;
-    copy->src_offset = temp_offset;
-    copy->bytes_per_row = bytes_per_row_needed;
-    copy->bytes_per_image = is_3d_tex ? bytes_per_image_needed : 0;
-    copy->size = {width_sub, height_sub, depth_sub};
-    copy->dst = allocation->texture();
-    copy->slice = slice;
-    copy->level = level;
-    copy->origin = {0, 0, 0};
+    CopyToLevel(
+        *copy, allocation, slice, level, packed.size, packed.bytes_per_row, is_3d ? packed.bytes_per_image : 0
+    );
     tx.commit();
     return true;
   });
@@ -322,16 +212,6 @@ ResourceInitializer::initDepthStencilWithData(
 
   return retryWithFlush([&] {
     CommandTransaction tx(*this);
-    if (!retainAllocation(allocation))
-      return false;
-    size_t depth_buf_offset = 0;
-    WMT::Buffer depth_buf = allocateGpuHeap(depth_bytes_per_image, depth_buf_offset);
-    if (!depth_buf)
-      return false;
-    size_t stencil_buf_offset = 0;
-    WMT::Buffer stencil_buf = allocateGpuHeap(stencil_bytes_per_image, stencil_buf_offset);
-    if (!stencil_buf)
-      return false;
     wmtcmd_blit_copy_from_buffer_to_texture *depth_copy = nullptr;
     if (!allocateBlit(&depth_copy))
       return false;
@@ -339,15 +219,14 @@ ResourceInitializer::initDepthStencilWithData(
     if (!allocateBlit(&stencil_copy))
       return false;
 
-    // the planes are split here, in loops the compiler vectorizes (NEON on ARM64EC), and each is written to its
-    // buffer at once: a write is a call into the Metal side, which two for each texel made seconds of a 1080p depth
-    // buffer's initial data
-    std::vector<float> depth_plane(width_sub * height_sub);
-    std::vector<uint8_t> stencil_plane(stencil_bytes_per_image);
+    auto *depth_plane = static_cast<float *>(allocateUpload(*depth_copy, depth_bytes_per_image));
+    auto *stencil_plane = static_cast<uint8_t *>(allocateUpload(*stencil_copy, stencil_bytes_per_image));
+    if (!retainAllocation(allocation))
+      return false;
     for (auto row = 0u; row < height_sub; row++) {
       auto src_data = static_cast<const uint8_t *>(ptr_add(data, row * row_pitch));
-      float *depth_row = depth_plane.data() + row * width_sub;
-      uint8_t *stencil_row = stencil_plane.data() + row * stencil_bytes_per_row;
+      float *depth_row = depth_plane + row * width_sub;
+      uint8_t *stencil_row = stencil_plane + row * stencil_bytes_per_row;
       if (is_d24s8) {
         for (auto x = 0u; x < width_sub; x++) {
           uint32_t packed;
@@ -362,33 +241,13 @@ ResourceInitializer::initDepthStencilWithData(
         }
       }
     }
-    depth_buf.updateContents(depth_buf_offset, depth_plane.data(), depth_bytes_per_image);
-    stencil_buf.updateContents(stencil_buf_offset, stencil_plane.data(), stencil_bytes_per_image);
-
-    depth_copy->type = WMTBlitCommandCopyFromBufferToTexture;
-    depth_copy->src = depth_buf;
-    depth_copy->src_offset = depth_buf_offset;
-    depth_copy->bytes_per_row = depth_bytes_per_row;
-    depth_copy->bytes_per_image = 0;
-    depth_copy->size = {width_sub, height_sub, 1};
-    depth_copy->dst = allocation->texture();
-    depth_copy->slice = slice;
-    depth_copy->level = level;
-    depth_copy->origin = {0, 0, 0};
-    depth_copy->options = WMTBlitOptionDepthFromDepthStencil;
-
-    stencil_copy->type = WMTBlitCommandCopyFromBufferToTexture;
-    stencil_copy->src = stencil_buf;
-    stencil_copy->src_offset = stencil_buf_offset;
-    stencil_copy->bytes_per_row = stencil_bytes_per_row;
-    stencil_copy->bytes_per_image = 0;
-    stencil_copy->size = {width_sub, height_sub, 1};
-    stencil_copy->dst = allocation->texture();
-    stencil_copy->slice = slice;
-    stencil_copy->level = level;
-    stencil_copy->origin = {0, 0, 0};
-    stencil_copy->options = WMTBlitOptionStencilFromDepthStencil;
-
+    const WMTSize size{width_sub, height_sub, 1};
+    CopyToLevel(
+        *depth_copy, allocation, slice, level, size, depth_bytes_per_row, 0, WMTBlitOptionDepthFromDepthStencil
+    );
+    CopyToLevel(
+        *stencil_copy, allocation, slice, level, size, stencil_bytes_per_row, 0, WMTBlitOptionStencilFromDepthStencil
+    );
     tx.commit();
     return true;
   });
@@ -405,7 +264,7 @@ ResourceInitializer::flushInternal() {
   cmdbuf.commit();
   reset();
   cached_coherent_seq_id = upload_queue_event_.signaledValue();
-  gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+  uploads_.free_blocks(cached_coherent_seq_id);
   return seq_id;
 }
 
@@ -414,7 +273,7 @@ ResourceInitializer::flushToWait() {
   std::lock_guard<mullion::mutex> lock(mutex_);
 
   if (idle()) {
-    gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+    uploads_.free_blocks(cached_coherent_seq_id);
     if (cached_coherent_seq_id == current_seq_id_ - 1)
       return 0;
     cached_coherent_seq_id = upload_queue_event_.signaledValue();
@@ -457,13 +316,14 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
   }
 }
 
-WMT::Buffer
-ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
-  auto [block, offset_] = gpu_command_heap_allocator.allocate(
-      current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
-  );
-  offset = offset_;
-  return block.buffer;
+void *
+ResourceInitializer::allocateUpload(wmtcmd_blit_copy_from_buffer_to_texture &copy, size_t size) {
+  auto [block, offset] =
+      uploads_.allocate(current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment);
+  auto slice = block.slice(offset);
+  copy.src = slice.buffer;
+  copy.src_offset = slice.offset;
+  return slice.mapped;
 }
 
 bool
@@ -481,12 +341,11 @@ ResourceInitializer::retainAllocation(Allocation *allocation) {
 WMT::Buffer
 ResourceInitializer::allocateZeroBuffer(size_t size) {
   if (zero_buffer_size_ < size) {
-    if (zero_buffer_size_) {
-      // retryWithFlush() flushes pending commands referencing the old zero_buffer_ before retrying.
-      zero_buffer_size_ = 0;
+    // queued copies hold the old buffer's handle until the blits have been submitted
+    if (zero_buffer_ && blit_cmd_head.next.ptr)
       return {};
-    }
 
+    CommandTransaction tx(*this);
     wmtcmd_blit_fillbuffer *fill = nullptr;
     if (!allocateBlit(&fill)) {
       return {};
@@ -497,7 +356,10 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     buffer_info.length = size;
     buffer_info.memory.set(nullptr);
     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
-    zero_buffer_ = device_.newBuffer(buffer_info);
+    auto buffer = device_.newBuffer(buffer_info);
+    if (!buffer)
+      throw std::bad_alloc();
+    zero_buffer_ = std::move(buffer);
     zero_buffer_size_ = size;
 
     fill->type = WMTBlitCommandFillBuffer;
@@ -505,6 +367,7 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     fill->length = size;
     fill->offset = 0;
     fill->value = 0;
+    tx.commit();
   }
   return zero_buffer_;
 }

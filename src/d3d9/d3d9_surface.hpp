@@ -1,10 +1,17 @@
-// a Direct3D 9 surface over a D3D11 texture: the swap chain's buffer as a
-// render target, or a staging texture that a frame is read back through. only a
-// staging texture's bytes are on the CPU, so only it locks.
 #pragma once
 #include "d3d9_common.hpp"
+#include <memory>
 
 namespace mullion::d3d9 {
+
+// the views a surface is bound through, each made at its first use: a surface set again gives the view it had, which
+// D3D11 sees as no change
+struct SurfaceViews {
+  ComPtr<ID3D11RenderTargetView> target;
+  // `target` itself for a format without an sRGB form
+  ComPtr<ID3D11RenderTargetView> srgb_target;
+  ComPtr<ID3D11DepthStencilView> depth;
+};
 
 // what this build's own code asks a surface for: the texture under it, whether
 // its bytes are on the CPU, and whether it is a depth-stencil surface (which a
@@ -22,7 +29,11 @@ struct IMTLD3D9Surface {
   // true for the device/additional-chain back buffers and the automatic depth-stencil (Object9::implicit)
   virtual bool implicit_surface() const = 0;
   virtual ID3D11Texture2D *texture() = 0;
-  virtual bool lockable() = 0;
+  virtual SurfaceViews &views() = 0;
+  virtual bool locked() const = 0;
+  virtual void invalidate_readback() = 0;
+  virtual UINT subresource() const = 0;
+  virtual D3DFORMAT format() const = 0;
   virtual bool depth_stencil() = 0;
   // true when this surface is a GetSurfaceLevel / cube-face level of a texture (StretchRect refuses these as dest)
   virtual bool texture_surface() = 0;
@@ -40,10 +51,13 @@ extern const IID IID_IMTLD3D9Surface;
 struct IMTLD3D9LockTarget {
   virtual HRESULT lock_level(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags) = 0;
   virtual HRESULT unlock_level(UINT level) = 0;
+  virtual bool level_locked(UINT level) const = 0;
   // CPU shadow without taking a lock (UpdateTexture while a LockRect is held).
   virtual HRESULT peek_level(UINT level, D3DLOCKED_RECT *locked) { (void)level; (void)locked; return D3DERR_INVALIDCALL; }
   // GetDC exclusion across every level/face of the parent texture (Wine WINED3D_TEXTURE_DC_IN_USE).
   virtual void acquire_dc() {}
+  // the device writes a level through its surface
+  virtual void sampling_changed() = 0;
   virtual void release_dc() {}
   // true while any level/face is LockRect'd or a GetDC is outstanding — GetDC of another face must fail then
   // (Wine device.c test_getdc: LockRect(surface2) then GetDC(surface) → INVALIDCALL)
@@ -60,8 +74,9 @@ public:
   MTLD3D9Surface(IDirect3DDevice9 *device, const ComPtr<ID3D11Texture2D> &texture, D3DFORMAT format, D3DPOOL pool,
                  bool lockable, const ComPtr<ID3D11DeviceContext> &context, DWORD usage = 0,
                  bool depth_stencil = false, IMTLD3D9LockTarget *lock_target = nullptr, UINT level = 0,
-                 IUnknown *container = nullptr, UINT array_slice = 0, void *user_memory = nullptr,
-                 UINT user_pitch = 0, bool container_borrowed = false, bool counted_device = false);
+                 IUnknown *container = nullptr, UINT array_slice = 0,
+                 bool container_borrowed = false, bool counted_device = false);
+  MTLD3D9Surface(IDirect3DDevice9 *device, D3DSURFACE_DESC desc, UINT pitch, void *memory);
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
@@ -83,57 +98,52 @@ public:
   void add_private_ref() override;
   void release_private_ref() override;
   ID3D11Texture2D *texture() override { return texture_.Get(); }
-  bool lockable() override { return lockable_; }
+  SurfaceViews &views() override { return views_; }
+  bool locked() const override {
+    return lock_target_ ? lock_target_->level_locked(subresource_) : access_ == Access::Read || access_ == Access::Write;
+  }
+  void invalidate_readback() override {
+    if (access_ == Access::Pending)
+      access_ = Access::Idle;
+    if (lock_target_)
+      lock_target_->sampling_changed();
+  }
+  UINT subresource() const override { return subresource_; }
+  D3DFORMAT format() const override { return desc_.Format; }
   bool depth_stencil() override { return depth_stencil_; }
   bool texture_surface() override { return lock_target_ != nullptr || share_parent_ != nullptr; }
   UINT level() override { return level_; }
   UINT array_slice() override { return array_slice_; }
 
-  // A lockable render target (CreateRenderTarget with Lockable TRUE): the surface stays a default-pool texture the GPU
-  // draws into, and `staging` is the CPU-visible copy its lock goes through. LockRect copies the target into the staging
-  // texture and maps that, and UnlockRect of a lock that was not read-only copies the staging texture back, so the
-  // bytes an application locks are the pixels drawn and the bytes it writes are the pixels drawn from then on
-  // (Microsoft Learn, IDirect3DDevice9::CreateRenderTarget, "Lockable").
-  void set_render_target_staging(const ComPtr<ID3D11Texture2D> &staging) { rt_staging_ = staging; }
+  void rebind_level(ID3D11Texture2D *texture, ID3D11DeviceContext *context) {
+    rt_staging_.Reset();
+    views_ = {};
+    texture_ = texture;
+    context_ = context;
+  }
 
-  // a swap chain's buffer after the chain turned its buffers over: the surface keeps what the application named, and
-  // addresses the buffer that is now at the same index
-  void set_texture(const ComPtr<ID3D11Texture2D> &texture) {
-    if (texture)
-      texture_ = texture;
+  void swap_texture(MTLD3D9Surface &other) {
+    std::swap(texture_, other.texture_);
+    std::swap(views_, other.views_);
   }
 
   // the references an application holds on the surface, apart from the device's: Reset needs them released
-  ULONG public_references() const {
-    if (share_parent_) {
-      // the shared parent is a texture that uses Object9 through its IUnknown AddRef path; its public count is what
-      // Reset cares about for the level
-      return Object9::public_references();
-    }
-    return Object9::public_references();
-  }
+  ULONG public_references() const { return Object9::public_references(); }
 
   // an additional swap chain's back buffer names the chain as its container without owning it
-  void set_container_borrowed(IUnknown *container) { container_borrowed_ = container; }
-
   // the implicit back buffer and automatic depth-stencil surface are made at reference count 0 and freed by the device
   void set_implicit() { Object9::set_implicit(); }
   void set_implicit_surface() override { Object9::set_implicit(); }
   bool implicit_surface() const override { return Object9::implicit(); }
   void destroy_implicit() { Object9::destroy_implicit(); }
-  // D3D9Ex Reset while the application still holds the back buffer: keep the surface, drop the swapchain container,
-  // and name the device instead (Wine d3d9ex.c test_backbuffer_resize). `standalone` replaces any DXGI swap-chain
-  // buffer so ResizeBuffers can proceed while this surface keeps the pre-Reset size/contents.
-  void detach_as_orphan(const ComPtr<ID3D11Texture2D> &standalone = {}) {
-    // Implicit surfaces hold one device ref while public count > 0. Leaving implicit without releasing that ref
-    // leaks the device after Reset (Wine test_backbuffer_resize / test_desktop_window refcounts).
-    if (Object9::implicit() && Object9::public_references() > 0)
-      on_implicit_release();
+  // a depth-stencil surface made with Discard, or by a chain with D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL
+  void set_undefined_after_present() { undefined_after_present_ = true; }
+  bool undefined_after_present() const { return undefined_after_present_; }
+  void detach_as_orphan() {
     Object9::clear_implicit();
+    // transfer the device reference acquired at the first public AddRef.
+    container_.Attach(device_);
     container_borrowed_ = nullptr;
-    container_ = device_;
-    if (standalone)
-      texture_ = standalone;
   }
 
   // IDirect3DResource9
@@ -155,16 +165,8 @@ public:
   HRESULT STDMETHODCALLTYPE ReleaseDC(HDC dc) override;
 
 private:
-  void on_last_reference() override {
-    // Texture levels share the parent's public count; the texture unbinds itself.
-    if (share_parent_ || !device_)
-      return;
-    IMTLD3D9DeviceResources *resources = nullptr;
-    if (SUCCEEDED(device_->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&resources)))) {
-      resources->unbind_surface(static_cast<IMTLD3D9Surface *>(this));
-      resources->release_device_ref();
-    }
-  }
+  // a target or depth-stencil surface stays bound after its last public Release, as a texture and a buffer do
+  void on_last_reference() override { device_ref_.detach(); }
   // the implicit surface's public count crossed 0->1 or 1->0: its one device reference is taken or given back
   void on_implicit_acquire() override {
     if (device_)
@@ -188,23 +190,23 @@ private:
   // when set, AddRef/Release of this surface are the parent's (a texture level)
   IUnknown *share_parent_ = nullptr;
   ComPtr<ID3D11Texture2D> texture_;
+  SurfaceViews views_;
   ComPtr<ID3D11DeviceContext> context_;
   D3DSURFACE_DESC desc_{};
   bool lockable_ = false;
   bool depth_stencil_ = false;
+  bool undefined_after_present_ = false;
   PrivateData9 private_data_;
   D3D11_MAPPED_SUBRESOURCE mapped_{};
-  bool mapped_valid_ = false;
+  enum class Access { Idle, Pending, Read, Write };
+  Access access_ = Access::Idle;
   // the texture this surface is a level of, when its bytes are that texture's (not a staging texture's)
   IMTLD3D9LockTarget *lock_target_ = nullptr;
   UINT level_ = 0;
   UINT array_slice_ = 0;
-  // a lockable render target's CPU-visible copy, and whether the lock held now is one that may write it back
   ComPtr<ID3D11Texture2D> rt_staging_;
-  bool rt_lock_writable_ = false;
-  // D3D9Ex SYSTEMMEM with a shared handle locks the caller's block directly.
-  void *user_memory_ = nullptr;
-  UINT user_pitch_ = 0;
+  UINT subresource_ = 0;
+  LockBytes storage_;
   // GetDC: DC wrapping the locked surface bits until ReleaseDC (D3DKMTCreateDCFromMemory or DIB fallback).
   HDC gdi_dc_ = nullptr;
   HBITMAP gdi_bitmap_ = nullptr;
@@ -213,9 +215,6 @@ private:
   void *gdi_surface_bits_ = nullptr;  // locked surface pointer held for the DC
   UINT gdi_surface_pitch_ = 0;
   bool gdi_from_memory_ = false;
-  // SYSTEMMEM/SCRATCH LockRect shadow when D3D9 DWORD pitch differs from staging RowPitch.
-  std::vector<char> pitch_shadow_;
-  bool pitch_shadow_active_ = false;
 };
 
 } // namespace mullion::d3d9

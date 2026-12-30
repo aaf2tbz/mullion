@@ -22,6 +22,7 @@
 #include "mullion_context.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_texture.hpp"
+#include <new>
 
 namespace mullion {
 
@@ -39,11 +40,6 @@ public:
 
   uint64_t initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length);
 
-  uint64_t initDepthStencilWithZero(
-      const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, uint32_t dsv_planar
-  );
-  uint64_t
-  initRenderTargetWithZero(const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level);
   uint64_t initWithZero(const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level);
   uint64_t initWithData(
       const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
@@ -56,11 +52,9 @@ public:
    */
   uint64_t flushToWait();
 
-  void
-  wait(uint64_t seq_id, uint64_t timeout = -1) {
-    if (cached_coherent_seq_id >= seq_id)
-      return;
-    upload_queue_event_.waitUntilSignaledValue(seq_id, timeout);
+  bool
+  wait(uint64_t seq_id) {
+    return !seq_id || upload_queue_event_.waitUntilSignaledValue(seq_id, ~0ull);
   }
 
   WMT::Event
@@ -112,8 +106,13 @@ private:
   template <typename Fn>
   uint64_t retryWithFlush(Fn &&fn) {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    while (!fn())
+    if (!cpu_command_heap || !upload_queue_ || !upload_queue_event_)
+      throw std::bad_alloc();
+    if (!fn()) {
       flushInternal();
+      if (!fn())
+        throw std::bad_alloc();
+    }
     return current_seq_id_;
   }
 
@@ -170,7 +169,7 @@ private:
     return false;
   }
 
-  WMT::Buffer allocateGpuHeap(size_t size, size_t &offset);
+  void *allocateUpload(wmtcmd_blit_copy_from_buffer_to_texture &copy, size_t size);
 
   WMT::Buffer allocateZeroBuffer(size_t size);
 
@@ -186,10 +185,9 @@ private:
   mullion::mutex mutex_;
 
   void *cpu_command_heap;
-  size_t cpu_command_heap_size;
   size_t cpu_command_heap_offset;
 
-  RingBumpState<StagingBufferBlockAllocator, kResourceInitializerGpuUploadHeapSize> gpu_command_heap_allocator;
+  RingBumpState<StagingBufferBlockAllocator, kResourceInitializerGpuUploadHeapSize, null_mutex> uploads_;
 
   wmtcmd_blit_nop blit_cmd_head;
   wmtcmd_base *blit_cmd_tail;

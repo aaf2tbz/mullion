@@ -10,7 +10,7 @@
 //   adds to the colour after the last stage (Wine's fixed-function pixel pipeline, glsl_shader.c).
 // A two-stage-only implementation draws stage 0 and stage 1 and the passes' current, which makes every check here
 // wrong in a way the readback sees.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -19,12 +19,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (HRESULT macro_hr_ = (x); FAILED(macro_hr_)) {                                                                    \
-    fprintf(stderr, "failed: %s (line %d) hr=0x%08X\n", #x, __LINE__, (unsigned)macro_hr_);                              \
-    return 1;                                                                                                          \
-  }
 
 // a vertex already in screen space, with (for the specular case) the second colour D3DFVF_SPECULAR carries
 struct PreVertex {
@@ -121,6 +115,7 @@ main() {
   present.BackBufferFormat = D3DFMT_X8R8G8B8;
   present.BackBufferCount = 1;
   present.MultiSampleType = D3DMULTISAMPLE_NONE;
+  // inspect each draw before Present discards its back buffer.
   present.SwapEffect = D3DSWAPEFFECT_DISCARD;
   present.hDeviceWindow = window;
   present.Windowed = TRUE;
@@ -131,7 +126,7 @@ main() {
   CHECK(device->SetRenderState(D3DRS_SPECULARENABLE, FALSE));
   CHECK(device->SetFVF(kPreFVF));
 
-  const auto disable_stages = [&](UINT first) {
+  const auto disable_stages = [&](UINT first) -> HRESULT {
     for (UINT stage = first; stage < 8; stage++) {
       CHECK(device->SetTextureStageState(stage, D3DTSS_COLOROP, D3DTOP_DISABLE));
       CHECK(device->SetTextureStageState(stage, D3DTSS_ALPHAOP, D3DTOP_DISABLE));
@@ -139,15 +134,15 @@ main() {
       CHECK(device->SetTextureStageState(stage, D3DTSS_COLORARG2, D3DTA_CURRENT));
       CHECK(device->SetTextureStageState(stage, D3DTSS_RESULTARG, D3DTA_CURRENT));
     }
-    return 0;
+    return S_OK;
   };
-  const auto base_states = [&]() {
-    disable_stages(2);
+  const auto base_states = [&]() -> HRESULT {
+    CHECK(disable_stages(2));
     // stage 1: the previous stage's result, unchanged (SELECT_ARG1, and what the argument names is D3DTA_CURRENT)
     CHECK(device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
     CHECK(device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE));
     CHECK(device->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT));
-    return 0;
+    return S_OK;
   };
 
   // a one-texel texture per colour the cases read
@@ -170,7 +165,7 @@ main() {
   // stage 0: texture (red) * current (white vertex) = red; stage 1: passes it; stage 2: red + tfactor (green)
   {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
-    base_states();
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_CURRENT));
@@ -183,9 +178,9 @@ main() {
     PreVertex vertices[3];
     triangle_at((float)x, (float)y, D3DCOLOR_ARGB(255, 255, 255, 255), vertices);
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 1, vertices, sizeof(PreVertex)));
-    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     expect(backbuffer_shows(device.Get(), x, y, D3DCOLOR_XRGB(255, 255, 0)),
            "stage 2 ADD of D3DTA_TFACTOR to stages 0-1's red makes yellow");
+    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     CHECK(device->SetTexture(0, nullptr));
   }
 
@@ -193,7 +188,7 @@ main() {
   // stage 0: texture (half grey) * current (white) = grey; stages 1-4 pass it; stage 5: grey * white * 4 = white
   {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
-    base_states();
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_CURRENT));
@@ -212,9 +207,9 @@ main() {
     PreVertex vertices[3];
     triangle_at((float)x, (float)y, D3DCOLOR_ARGB(255, 255, 255, 255), vertices);
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 1, vertices, sizeof(PreVertex)));
-    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     expect(backbuffer_shows(device.Get(), x, y, D3DCOLOR_XRGB(255, 255, 255)),
            "stage 5 MODULATE4X of stages 0-4's grey makes white");
+    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     CHECK(device->SetTexture(0, nullptr));
   }
 
@@ -222,16 +217,16 @@ main() {
   // the vertex is white, so one minus diffuse is black
   {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
-    base_states();
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_COMPLEMENT | D3DTA_DIFFUSE));
     CHECK(device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE));
     PreVertex vertices[3];
     triangle_at((float)x, (float)y, D3DCOLOR_ARGB(255, 255, 255, 255), vertices);
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 1, vertices, sizeof(PreVertex)));
-    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     expect(backbuffer_shows(device.Get(), x, y, D3DCOLOR_XRGB(0, 0, 0)),
            "stage 0 SELECT_ARG1 of D3DTA_COMPLEMENT|D3DTA_DIFFUSE makes black");
+    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
   }
 
   // ---- D3DTSS_RESULTARG == D3DTA_TEMP on stage 0 ----
@@ -240,7 +235,7 @@ main() {
   // in the current, which its stage 1 add of current+current clamps to plain red again
   {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
-    base_states();
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
     CHECK(device->SetTextureStageState(0, D3DTSS_RESULTARG, D3DTA_TEMP));
@@ -252,9 +247,9 @@ main() {
     PreVertex vertices[3];
     triangle_at((float)x, (float)y, D3DCOLOR_ARGB(255, 0, 255, 0), vertices);
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 1, vertices, sizeof(PreVertex)));
-    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     expect(backbuffer_shows(device.Get(), x, y, D3DCOLOR_XRGB(255, 255, 0)),
            "stage 0's temp result, added to the vertex green it left alone, makes yellow");
+    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     CHECK(device->SetTexture(0, nullptr));
   }
 
@@ -269,22 +264,22 @@ main() {
     };
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
     CHECK(device->SetFVF(kPreSpecFVF));
-    disable_stages(0);
+    CHECK(disable_stages(0));
     // the specular goes straight to the frame with no texture stages on: stage 0 disabled, which is the pass-through
     // the extended paths draw
-    base_states();
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE));
     CHECK(device->SetRenderState(D3DRS_SPECULARENABLE, TRUE));
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 1, vertices, sizeof(PreSpecVertex)));
-    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     expect(backbuffer_shows(device.Get(), x, y, D3DCOLOR_XRGB(192, 0, 64)),
            "D3DFVF_SPECULAR's colour is added to the frame while D3DRS_SPECULARENABLE is on");
+    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     CHECK(device->SetRenderState(D3DRS_SPECULARENABLE, FALSE));
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 1, vertices, sizeof(PreSpecVertex)));
-    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
     expect(backbuffer_shows(device.Get(), x, y, D3DCOLOR_XRGB(64, 0, 0)),
            "the same D3DFVF_SPECULAR draw leaves the colour alone while the enable is off");
+    CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
   }
 
   printf("%s: %u wrong of %u checks\n", wrong ? "failed" : "passed", wrong, checks);

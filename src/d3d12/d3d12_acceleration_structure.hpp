@@ -1,5 +1,6 @@
 #pragma once
 
+#include "airconv_ray.h"
 #include "d3d12_device.hpp"
 
 namespace mullion {
@@ -32,8 +33,8 @@ struct AccelerationStructureInputs : std::enable_shared_from_this<AccelerationSt
   uint32_t instance_count = 0;
   // the geometries' transforms, indices, vertices and boxes, or a top-level structure's instances: the addresses of
   // their structures, then the instances themselves (D3D12_RAYTRACING_INSTANCE_DESC)
-  WMT::Reference<WMT::Buffer> data;
-  uint64_t data_address = 0, size = 0;
+  MTLD3D12Device::InputBuffer data;
+  uint64_t size = 0;
 
   AccelerationStructureInputs(
       MTLD3D12Device *device, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type,
@@ -155,7 +156,7 @@ AccelerationStructureGeometryLengths(MTLD3D12Device *device, const D3D12_RAYTRAC
   auto &triangles = geometry.Triangles;
   MTL_DXGI_FORMAT_DESC index{};
   MTLQueryDXGIFormat(device->GetMTLDevice(), triangles.IndexFormat, index);
-  return {sizeof(FLOAT[3][4]), triangles.IndexCount * index.BytesPerTexel, spread};
+  return {sizeof(FLOAT[3][4]), uint64_t(triangles.IndexCount) * index.BytesPerTexel, spread};
 }
 
 // the build that gives back the structure serialized at `Address`: `bytes` is its memory up to the end of what
@@ -197,7 +198,7 @@ struct AccelerationStructure {
   WMT::Reference<WMT::Buffer> instances;
   AccelerationStructureHeader header{};
   uint64_t size = 0;
-  uint32_t instance_count = 0;
+  uint32_t instance_capacity = 0;
   CompactedSize compacted_size;
   // what the queue has run of it so far: whether a build or a copy has filled it, and of what inputs. lists are
   // recorded in any order, so only the queue knows
@@ -208,8 +209,12 @@ struct AccelerationStructure {
   ~AccelerationStructure();
 };
 
-// the size of a structure or of scratch memory as Direct3D 12 has it: Metal's, at the alignment of structures, and
-// never less than a header
+// a smaller mesh can take more Metal scratch than the one the application queried. use only one aligned
+// slot of the application's scratch and let the recording supply larger ranges.
+constexpr uint64_t kAccelerationStructureScratch = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+constexpr uint64_t kAccelerationStructureInstanceSize = sizeof(SM50_RAY_INSTANCE);
+
+// the size of a structure as Direct3D 12 has it: Metal's, at the alignment of structures, and never less than a header
 constexpr uint64_t
 AccelerationStructureSize(uint64_t size) {
   return align(
@@ -217,10 +222,6 @@ AccelerationStructureSize(uint64_t size) {
       (uint64_t)D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT
   );
 }
-
-// MTLIndirectAccelerationStructureInstanceDescriptor: a column-major 3x4 matrix, options, mask, intersection function
-// table offset, user ID and the structure's resource ID
-constexpr uint64_t kAccelerationStructureInstanceSize = 72;
 
 // the vertex formats ray tracing takes (DXR spec, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC): a position is the first
 // three components, or two with z = 0
@@ -258,27 +259,26 @@ AccelerationStructureVertexFormat(DXGI_FORMAT Format) {
   }
 }
 
-// Metal's description of a build's inputs. `geometries` holds a bottom-level structure's NumDescs geometries, at
-// least one; a top-level structure's instances come from `instances`, converted, and their count from a uint32 in
-// `count`. a prebuild query has no buffers to give: its addresses may be placeholders, and sizes do not depend on them
+// a prebuild query can give placeholder addresses. only a build binds the geometry and converted instance buffers
 inline WMTAccelerationStructureInfo
 AccelerationStructureInfo(
     MTLD3D12Device *device, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs,
-    WMTAccelerationStructureGeometry *geometries, BufferAliases *buffers, obj_handle_t instances = 0, obj_handle_t count = 0,
-    uint64_t count_offset = 0
+    WMTAccelerationStructureGeometry *geometries, BufferAliases *buffers
 ) {
   WMTAccelerationStructureInfo info{};
   // fast traces are what Metal builds for unless told otherwise
-  if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
+  // the last refit needn't ask Direct3D for another update, but still needs Metal's refit scratch
+  if (inputs.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE))
     info.usage |= WMTAccelerationStructureUsageRefit;
   if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD)
     info.usage |= WMTAccelerationStructureUsagePreferFastBuild;
   if (inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
     info.instances = true;
-    info.max_instance_count = inputs.NumDescs;
-    info.instance_buffer = instances;
-    info.instance_count_buffer = count;
-    info.instance_count_offset = count_offset;
+    info.instance_count = inputs.NumDescs;
+    // Metal requires a buffer even when there are no instance records
+    if (!inputs.NumDescs)
+      info.instance_buffer = device->GetNullBufferHandle();
     return info;
   }
   auto at = [&](D3D12_GPU_VIRTUAL_ADDRESS address, obj_handle_t &buffer, uint64_t &offset) {

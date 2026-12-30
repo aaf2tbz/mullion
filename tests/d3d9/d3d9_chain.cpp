@@ -10,19 +10,13 @@
 // - CreateRenderTarget with Lockable TRUE makes a render target whose bytes LockRect reads (the pixels drawn) and writes
 //   (the pixels drawn from then on); a lockable multisampled target is refused, and so is a lock of a target that is
 //   not lockable.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -220,9 +214,7 @@ main() {
       DestroyWindow(second_window);
   }
 
-  // asking for a back buffer does not choose the frame Present shows. The chain has two buffers of distinguishable
-  // contents, and the application asks for them in an order that ends on buffer 1; Present still shows buffer 0, as
-  // wined3d_present shows swapchain->back_buffers[0]. A second Present, after asking for buffer 1 only, shows it too.
+  // DISCARD consumes buffer 0. the queued buffer 1 is next, regardless of the order of GetBackBuffer calls.
   {
     D3DPRESENT_PARAMETERS multi = rig.parameters(D3DSWAPEFFECT_DISCARD, D3DMULTISAMPLE_NONE);
     multi.EnableAutoDepthStencil = FALSE;
@@ -250,8 +242,8 @@ main() {
       CHECK(chain->GetBackBuffer(1, D3DBACKBUFFER_TYPE_MONO, &one));
       CHECK(chain->Present(nullptr, nullptr, nullptr, nullptr, 0));
       CHECK(chain->GetFrontBufferData(front.Get()));
-      expect(surface_pixel(front.Get(), 5, 5, pixel) && is_colour(pixel, 1, 2, 3),
-             "retrieving buffer 1 changed the additional chain's presented frame");
+      expect(surface_pixel(front.Get(), 5, 5, pixel) && is_colour(pixel, 200, 100, 50),
+             "the second present did not show the queued back buffer");
     } else {
       expect(false, "no two-buffer additional swap chain");
     }

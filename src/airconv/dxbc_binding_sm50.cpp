@@ -17,8 +17,8 @@ public:
   GetArgument(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
     auto Fn = AIR.builder.GetInsertBlock()->getParent();
     auto Arg = Fn->getArg(TableIndex);
-    auto TyArg = mullion::air::typed::PointeeIR(Arg);
-    auto TyStruct = llvm::cast<llvm::StructType>(TyArg);
+    auto TyStruct = TableIndex == ConstantBufferTableIndex ? ConstantBufferTableType : BindingTableType;
+    assert(TyStruct);
     return AIR.builder.CreateLoad(TyStruct->getElementType(Index), AIR.builder.CreateStructGEP(TyStruct, Arg, Index));
   };
 
@@ -31,7 +31,9 @@ public:
       return {};
     auto Pointer = GetArgument(Builder, ConstantBufferTableIndex, Iter->second.arg_index);
     auto Metadata = GetArgument(Builder, ConstantBufferTableIndex, Iter->second.arg_metadata_index);
-    return ConstantBufferDescriptor{Pointer, Metadata};
+    auto ResidentRow =
+        Builder.Has(SM50_SHADER_FLAG_RESIDENT_FIRST_ROW) ? Builder.builder.getInt32(Iter->second.first_row) : nullptr;
+    return ConstantBufferDescriptor{Pointer, Metadata, false, ResidentRow};
   }
 
   virtual std::optional<SamplerDescriptor>

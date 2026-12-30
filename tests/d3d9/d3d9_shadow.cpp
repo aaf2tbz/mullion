@@ -4,19 +4,10 @@
 // "Shadow maps and depth buffers"; Wine visual.c shadow_test, whose texld + texldp program reads a D16/D24S8 depth
 // texture bound after the depth pass). the compare's filter follows the sampler, so a point-filtered stage compares
 // the one texel the coordinate names.
-#include <windows.h>
-#include <d3d9.h>
-#include <wrl/client.h>
-#include <cstdio>
+#include "d3d9_frame.hpp"
 #include <initializer_list>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const UINT kSize = 64;
 static const D3DCOLOR kClear = D3DCOLOR_XRGB(0, 0, 255);
@@ -113,41 +104,22 @@ main() {
 
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kSize, kSize, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
-  auto pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(rt.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
-  };
+  auto pixel = d3d9_test::pixel_reader(device, rt, readback, expect);
 
-  // the depth texture's content is the depth pass's own: the quad's z runs with x, so texel (tx, ty) holds
-  // (tx + 0.5)/64. a screen pixel (x, y) then reads t0 = (u, 1 - v, 1 - v, v) with u = (x + 0.5)/64 and v = (y + 0.5)/64,
-  // so the plain texld's reference is 1 - v against the depth u at (u, 1 - v), and the texldp one is (1 - v)/v against
-  // the depth of the wrapped (u/v, (1 - v)/v). The five pixels below name both answers of both instructions, each at
-  // least one texel clear of its boundary (worked out by hand, then against the drawn frames):
-  //   (16, 16): plain compare fails    -> black (a raw texel sample would answer the depth 0.2578, grey)
-  //   (48, 16): plain passes, projected fails (its reference 2.879 against the wrapped depth 0.9453)
-  //   (32, 32): plain passes, projected fails (its reference 0.9693 against the wrapped depth 0.0078)
-  //   (40, 40): plain passes, projected fails (its reference 1.475 against the wrapped depth 0.8438)
-  //   (24, 40): plain passes, projected passes (its reference 0.6000 against the depth 0.6172 at (0.6125, 0.6))
-  // so the pair proves both a comparison that answers 0 and one that answers 1, and the plain draw alone proves the
-  // answer is the compare and not the texel.
+  // D3D9 pixel centres are integers (Microsoft Learn, Rasterization Rules). Texel i stores i/64.
+  // At (24,40) texldp compares 24/40 against texel floor(64*24/40) = 38. A half-pixel
+  // shift would pass that comparison. (56,24) and (40,56) use Wine's 7/8,3/8 and 5/8,7/8 samples.
   const D3DCOLOR black = 0x000000, white = 0xffffff, magenta = 0xff00ff;
   struct Point { UINT x, y; D3DCOLOR plain_want, shadow_want; };
   const Point points[] = {
       {16, 16, black, black},
-      {48, 16, white, magenta},
+      {56, 24, white, magenta},
       {32, 32, white, magenta},
-      {40, 40, white, magenta},
-      {24, 40, white, white},
+      {24, 40, white, magenta},
+      {40, 56, white, white},
   };
 
-  // the depth formats the device takes as a texture: the ones Wine's shadow_test walks (0.5 and the compared depths
-  // are exact in D16 as in D24, so the point-filtered compare is the same value in both)
+  // D16 rounds 3/4 down, so avoid an equality comparison there.
   const D3DFORMAT formats[] = {D3DFMT_D16, D3DFMT_D24S8, D3DFMT_D24X8};
   for (D3DFORMAT format : formats) {
     if (FAILED(d3d9->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_TEXTURE,

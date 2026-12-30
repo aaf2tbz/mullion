@@ -2,6 +2,7 @@
 
 #include "config/config.hpp"
 #include "dxgi_interfaces.h"
+#include "dxgi_frame_latency.hpp"
 #include "dxgi_object.hpp"
 #include "dxgi_output.hpp"
 #include "dxgi_swapchain_settings.hpp"
@@ -11,8 +12,8 @@
 #include "mullion_hud_state.hpp"
 #include "mullion_pacing.hpp"
 #include "mullion_presenter.hpp"
+#include "mullion_scaler.hpp"
 #include "mullion_window.hpp"
-#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "util_hotpatch.h"
 #include "util_string.hpp"
@@ -23,13 +24,12 @@
 
 namespace mullion {
 
-inline WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space,
-                                       bool hdr) {
+inline WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space) {
   switch (color_space) {
   case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
     return WMTColorSpaceSRGB;
   case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
-    return hdr ? WMTColorSpaceHDR_scRGB : WMTColorSpaceSRGBLinear;
+    return WMTColorSpaceHDR_scRGB;
   case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
     return WMTColorSpaceHDR_PQ;
   case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020:
@@ -63,8 +63,8 @@ public:
 // what the D3D11 and D3D12 swap chains share: the window, its fullscreen state
 // and display modes, frame latency and the presentation settings. each makes
 // its own buffers and presents them
-template <typename Device>
-class SwapChain : public MTLDXGIObject<IMTLDXGISwapChain> {
+template <typename Device, typename Interface = IMTLDXGISwapChain>
+class SwapChain : public MTLDXGIObject<Interface> {
 public:
   SwapChain(IDXGIFactory1 *pFactory, Device *pDevice, IDXGIAdapter *pAdapter,
             HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
@@ -92,8 +92,6 @@ public:
     fullscreen_desc_ =
         pFullscreenDesc ? *pFullscreenDesc : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{};
     fullscreen_desc_.Windowed = TRUE;
-
-    init_refresh_rate_ = ModeRefreshRate(monitor_);
 
     auto &config = Config::getInstance();
     const bool d3d12_api = std::strcmp(api, "d3d12") == 0;
@@ -129,13 +127,8 @@ public:
 
   ~SwapChain() {
     if (!fullscreen_desc_.Windowed)
-      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(this, false);
     WMT::ReleaseMetalView(native_view_);
-    if (present_semaphore_) {
-      if (diag::profile)
-        diag::LatencyClosed(present_semaphore_);
-      CloseHandle(present_semaphore_);
-    }
   }
 
   HRESULT
@@ -152,7 +145,7 @@ public:
         riid == __uuidof(IDXGISwapChain2) ||
         riid == __uuidof(IDXGISwapChain3) ||
         riid == __uuidof(IDXGISwapChain4) ||
-        riid == __uuidof(IMTLDXGISwapChain)) {
+        riid == __uuidof(IMTLDXGISwapChain) || riid == __uuidof(Interface)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -306,7 +299,7 @@ public:
     }
     std::lock_guard<mullion::mutex> lock(mutex_);
     fullscreen_desc_.Windowed = FALSE;
-    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(true);
+    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(this, true);
     monitor_ = desc.Monitor;
     target_ = std::move(output);
     return S_OK;
@@ -327,7 +320,7 @@ public:
     auto monitor = wsi::getWindowMonitor(hWnd);
     std::lock_guard<mullion::mutex> lock(mutex_);
     fullscreen_desc_.Windowed = TRUE;
-    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(this, false);
     target_ = nullptr;
     monitor_ = monitor;
     presenter->changeGammaRamp(nullptr);
@@ -383,8 +376,6 @@ public:
       return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
 
     *pDisplayMode = selected_mode;
-    init_refresh_rate_ = double(selected_mode.RefreshRate.Numerator) /
-                         double(selected_mode.RefreshRate.Denominator);
     return S_OK;
   }
 
@@ -396,7 +387,6 @@ public:
     if (!wsi::restoreDisplayMode(hMonitor))
       return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
 
-    init_refresh_rate_ = ModeRefreshRate(hMonitor);
     return S_OK;
   }
 
@@ -498,13 +488,21 @@ public:
   // the refresh rate of a monitor's current mode as Wine reports it, which a
   // sync interval counts (as the screen has it: WindowScreen::modeRate); 0
   // where it has none
-  static double ModeRefreshRate(HMONITOR monitor) {
+  double ModeRefreshRate() const {
+    auto monitor = hWnd && fullscreen_desc_.Windowed ? wsi::getWindowMonitor(hWnd) : monitor_;
     wsi::WsiMode mode;
     if (!wsi::getCurrentDisplayMode(monitor, &mode) ||
         !mode.refreshRate.numerator || !mode.refreshRate.denominator)
       return 0;
     return double(mode.refreshRate.numerator) /
            double(mode.refreshRate.denominator);
+  }
+
+  HRESULT ShownFrames(DXGI_FRAME_STATISTICS *stats) {
+    // any thread asks: the presenting one has the screen_ read
+    WindowScreen screen;
+    screen.follow(hWnd, native_view_);
+    return presenter->frameStatistics(stats, screen.modeRate(ModeRefreshRate()));
   }
 
   // a sync interval's duration of the display mode's refreshes, or a frame rate
@@ -528,20 +526,12 @@ public:
     return paced;
   }
 
-  // frame-latency pacing, one setup for both APIs: with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT the
-  // semaphore is the handle GetFrameLatencyWaitableObject hands out and completion releases its counts; without
-  // the flag D3D11 has no semaphore, and D3D12 paces Present internally at kPresentLatency with no handle to give
-  // (internal_pacing). the internal semaphore's primitive is the events unit's to move off wineserver
   void
   InitFrameLatency(bool internal_pacing) {
     bool waitable = desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    frame_latency = waitable ? kSwapchainLatency : kPresentLatency;
-    if (!waitable && !internal_pacing)
-      return;
-    present_semaphore_ =
-        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : LONG_MAX, nullptr);
-    if (waitable)
-      frame_latency_fence_ = std::make_unique<CpuFence>();
+    frame_latency = waitable ? FrameLatency::WaitableDefault : FrameLatency::Default;
+    if (waitable || internal_pacing)
+      latency_ = new FrameLatency(waitable);
   }
 
   // Present and Present1 validate the same way in both APIs
@@ -557,19 +547,32 @@ public:
     return S_OK;
   }
 
-  // a frame's duration, once a frame. a sync interval is of the display mode's refreshes, shown on the screen's; a
-  // frame rate limit's frames, at least one a sync interval, are too
+  // the rate a sync interval counts in: the display mode's refreshes, or a frame rate limit
   double
-  VsyncDuration(UINT SyncInterval) {
-    screen_.follow(hWnd, native_view_);
-    return preferred_max_frame_rate
-               ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
-               : PacedDuration(SyncInterval / screen_.modeRate(init_refresh_rate_), false);
+  IntervalRate() {
+    // Wine can change the emulated mode without changing the host display
+    if (screen_.follow(hWnd, native_view_) && !preferred_max_frame_rate)
+      reported_refresh_rate_ = ModeRefreshRate();
+    return preferred_max_frame_rate ? preferred_max_frame_rate : screen_.modeRate(reported_refresh_rate_);
   }
 
-  uint32_t
-  OccludedWaitMs() {
-    return occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : init_refresh_rate_);
+  // a frame's duration, once a frame, as the screen shows it. a limit's frames are at least one interval
+  double
+  VsyncDuration(UINT SyncInterval) {
+    if (!SyncInterval && !preferred_max_frame_rate)
+      return 0;
+    return PacedDuration(std::max(SyncInterval, 1u) / IntervalRate(), preferred_max_frame_rate);
+  }
+
+  // a covered window's frame takes no drawable, so nothing else holds it: it is given its interval here, at least one,
+  // from the end of the last one's
+  void
+  WaitOccluded(UINT SyncInterval) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const duration<double> interval(std::max(SyncInterval, 1u) / IntervalRate());
+    occluded_until_ = std::max(now, occluded_until_ + duration_cast<steady_clock::duration>(interval));
+    waitWindowVisible(hWnd, native_view_, ceil<milliseconds>(occluded_until_ - now).count());
   }
 
   void
@@ -630,13 +633,7 @@ public:
     if (desc_.SwapEffect < DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
         fullscreen_desc_.Windowed)
       return DXGI_ERROR_INVALID_CALL;
-    wsi::WsiMode mode;
-    if (!wsi::getCurrentDisplayMode(monitor_, &mode) ||
-        !mode.refreshRate.numerator || !mode.refreshRate.denominator)
-      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    return presenter->frameStatistics(stats,
-                                      double(mode.refreshRate.numerator) /
-                                          mode.refreshRate.denominator);
+    return ShownFrames(stats);
   };
 
   HRESULT
@@ -645,7 +642,7 @@ public:
     if (last_present_count == NULL) {
       return FAIL(E_POINTER);
     }
-    *last_present_count = presentation_count_;
+    *last_present_count = UINT(presentation_count_.load());
     return S_OK;
   };
 
@@ -755,8 +752,8 @@ public:
     }
     if (max_latency > frame_latency) {
       if (diag::profile)
-        diag::LatencyReleased(present_semaphore_);
-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency,
+        diag::LatencyReleased(latency_->handle());
+      ReleaseSemaphore(latency_->handle(), max_latency - frame_latency,
                        nullptr);
     }
     frame_latency = max_latency;
@@ -781,12 +778,12 @@ public:
     HANDLE result = nullptr;
     HANDLE processHandle = GetCurrentProcess();
 
-    if (!DuplicateHandle(processHandle, present_semaphore_, processHandle,
+    if (!DuplicateHandle(processHandle, latency_->handle(), processHandle,
                          &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
       return nullptr;
     }
     if (diag::profile)
-      diag::LatencyTaken(present_semaphore_);
+      diag::LatencyTaken(latency_->handle());
 
     return result;
   };
@@ -805,10 +802,16 @@ public:
       DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override {
     if (!pColorSpaceSupport)
       return FAIL(E_INVALIDARG);
-    *pColorSpaceSupport = CGColorSpace_checkColorSpaceSupported(
-                              ConvertColorSpace(ColorSpace, false))
-                              ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-                              : 0;
+    const auto space = ConvertColorSpace(ColorSpace);
+    // a floating-point buffer holds scRGB alone, and only it does (Microsoft
+    // Learn, Use DirectX with Advanced Color). a window without a layer is
+    // drawn through GDI, which shows sRGB
+    const bool scrgb = desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool shown = scrgb == (space == WMTColorSpaceHDR_scRGB) &&
+                       (scrgb || space == WMTColorSpaceSRGB || !hWnd || layer_weak_) &&
+                       CGColorSpace_checkColorSpaceSupported(space);
+    *pColorSpaceSupport =
+        shown ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
     return S_OK;
   };
 
@@ -818,10 +821,9 @@ public:
     CheckColorSpaceSupport(ColorSpace, &support);
     if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
       return FAIL(E_INVALIDARG);
-    auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
-    if (presenter->changeLayerColorSpace(target_color_space))
-      LayerChanged();
     colorspace_ = ColorSpace;
+    if (presenter->changeLayerColorSpace(LayerColorSpace()))
+      LayerChanged();
     return S_OK;
   }
 
@@ -846,13 +848,39 @@ public:
   // the layer's properties changed under the frames already queued
   virtual void LayerChanged() = 0;
 
-  bool LayerSupportEDR() {
-    WMTEDRValue edr_value;
-    MetalLayer_getEDRValue(layer_weak_, &edr_value);
-    return edr_value.maximum_potential_edr_color_component_value > 1.0f;
-  };
+  // the color space set, or the format's own after a resize to a format that
+  // does not hold it
+  WMTColorSpace LayerColorSpace() const {
+    if (desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+      return WMTColorSpaceHDR_scRGB;
+    return colorspace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+               ? WMTColorSpaceSRGB
+               : ConvertColorSpace(colorspace_);
+  }
 
 protected:
+  // macOS may resize the window after ResizeBuffers. frames in flight keep their own scaler and texture.
+  bool
+  ChangedLayerSize(uint32_t &width, uint32_t &height) {
+    return metalfx_scaler_ && presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height) &&
+           (width != metalfx_scaler_->output_width || height != metalfx_scaler_->output_height);
+  }
+
+  void
+  ApplyLayerProps() {
+    settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
+    WMTSize shown{desc_.Width, desc_.Height, 1};
+    double width = settings_.target_width * double(scale_factor), height = settings_.target_height * double(scale_factor);
+    if (metalfx_scaler_) {
+      shown = {metalfx_scaler_->output_width, metalfx_scaler_->output_height, 1};
+      // a window with DXGI_SCALING_NONE has its own size. multiply before dividing to keep whole pixels exact.
+      width = settings_.target_width * double(shown.width) / desc_.Width;
+      height = settings_.target_height * double(shown.height) / desc_.Height;
+    }
+    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count, shown))
+      LayerChanged();
+  }
+
   Com<Device> device_;
   Com<IDXGIFactory1> factory_;
   Com<IDXGIAdapter> adapter_;
@@ -860,31 +888,29 @@ protected:
   HMONITOR monitor_;
   Com<IDXGIOutput1> target_;
   wsi::MullionWindowState window_state_;
-  std::atomic<ULONG> presentation_count_ = 0;
+  // keep WineMetal callbacks ordered when the public UINT wraps.
+  std::atomic<uint64_t> presentation_count_ = 0;
   DXGI_SWAP_CHAIN_DESC1 desc_;
   trace::Presents presents_;
   SwapChainSettings settings_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
-  HANDLE present_semaphore_ = nullptr;
-  std::unique_ptr<CpuFence> frame_latency_fence_;
+  Rc<FrameLatency> latency_;
   WMT::Object native_view_;
   WindowFollower follower_;
   WMT::MetalLayer layer_weak_;
   Rc<Presenter> presenter;
-  // IDXGISwapChain2::SetMaximumFrameLatency's default is 1. without the waitable object a D3D12 Present blocks
-  // while this many frames are queued (IDXGIDevice1's default, which a D3D12 device has none of to change it with)
-  static constexpr UINT kSwapchainLatency = 1;
-  static constexpr UINT kPresentLatency = 3;
   uint32_t frame_latency;
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   // MetalFX spatial upscaling of the shown buffer, scale_factor times its size
+  Rc<SpatialScaler> metalfx_scaler_;
   bool metalfx_ = false;
   float scale_factor = 1.0;
   HUDState hud;
-  double init_refresh_rate_ = 0;
+  double reported_refresh_rate_ = 0;
   // the screen the window is on, which frames are paced on
   WindowScreen screen_;
   double paced_[2]{};
+  std::chrono::steady_clock::time_point occluded_until_{};
   int preferred_max_frame_rate = 0;
   bool handle_alt_tab_;
   ModeSetGuard modeset_guard_;

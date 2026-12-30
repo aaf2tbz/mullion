@@ -1,8 +1,8 @@
 // contract: CreateCubeTexture makes six square faces as a TEXTURECUBE (Microsoft Learn,
 // IDirect3DDevice9::CreateCubeTexture). LockRect of a face writes that face, SetTexture samples it from a
 // programmable ps_2_0 texCUBE. UpdateTexture copies a managed cube texture's faces and levels into a default-pool one,
-// and each face and level is what the source held.
-#include <windows.h>
+// and each face and level is what the source held. a draw goes to the face SetRenderTarget was given.
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -10,12 +10,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const UINT kClient = 64;
 static const D3DCOLOR kClear = D3DCOLOR_XRGB(0, 0, 255);
@@ -203,6 +197,27 @@ main() {
                                                          "source held");
   }
 
+  // a render target cube: each face takes a draw of its own colour, the source's faces in reverse, and keeps it while
+  // the faces after it are drawn
+  ComPtr<IDirect3DCubeTexture9> drawn_cube;
+  CHECK(device->CreateCubeTexture(
+      kFaceSize, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &drawn_cube, nullptr
+  ));
+  for (UINT face = 0; face < 6; face++) {
+    ComPtr<IDirect3DSurface9> target;
+    D3DCOLOR unused = 0;
+    CHECK(drawn_cube->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 0, &target));
+    CHECK(device->SetRenderTarget(0, target.Get()));
+    CHECK(sample_face(target_cube.Get(), 5 - face, &unused));
+  }
+  CHECK(device->SetRenderTarget(0, back.Get()));
+  for (UINT face = 0; face < 6; face++) {
+    D3DCOLOR colour = 0;
+    CHECK(sample_face(drawn_cube.Get(), face, &colour));
+    expect(colour == (face_colour(5 - face, 0) & 0x00FFFFFF), "a face of a cube render target is not what was drawn "
+                                                             "into it");
+  }
+
   // the second level: a quad of four pixels whose directions span the face is minified to half the face's size, so the
   // sampler reads the second level
   CHECK(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT));
@@ -213,7 +228,7 @@ main() {
                                                          "level the source held");
   }
 
-  // the refusals: a cube into a 2D texture, a cube of another size, and a cube of another level count
+  // a cube into a 2D texture is refused; a cube of another size or level count is not
   ComPtr<IDirect3DTexture9> flat;
   CHECK(device->CreateTexture(kFaceSize, kFaceSize, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &flat, nullptr));
   expect(device->UpdateTexture(source_cube.Get(), flat.Get()) == D3DERR_INVALIDCALL,
@@ -221,8 +236,8 @@ main() {
   ComPtr<IDirect3DCubeTexture9> larger_cube, shorter_cube;
   CHECK(device->CreateCubeTexture(kFaceSize * 2, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &larger_cube, nullptr));
   CHECK(device->CreateCubeTexture(kFaceSize, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &shorter_cube, nullptr));
-  expect(device->UpdateTexture(source_cube.Get(), larger_cube.Get()) == D3DERR_INVALIDCALL,
-         "UpdateTexture copied a cube texture into a cube texture of another size");
+  expect(SUCCEEDED(device->UpdateTexture(source_cube.Get(), larger_cube.Get())),
+         "UpdateTexture refused a cube texture of another size (Wine visual.c test_updatetexture)");
   // fewer levels in the destination is taken: the levels both have are copied, as Windows does
   expect(SUCCEEDED(device->UpdateTexture(source_cube.Get(), shorter_cube.Get())),
          "UpdateTexture refused a cube texture with fewer levels");

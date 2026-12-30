@@ -15,19 +15,19 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
+#include <variant>
 #include <vector>
 #include "log/log.hpp"
+#include "util_math.hpp"
 #include "util_string.hpp"
 
-// d3d11.dll's creation entry, which this build's own generations reach it through: Direct3D 10 is implemented over
-// the Direct3D 11 device and the Direct3D 9 device makes one to draw over (docs/ARCHITECTURE.md section 1). This
-// tree's DirectX headers do not declare it, and it is not the API a title calls for its own device -- that is
-// D3D11CreateDevice, which the router decides. A bit in Flags says who is asking, because a value carried in the
-// call is the only thing that crosses the boundary between two of this build's DLLs (d3d11.cpp's
-// MULLION_INTERNAL_DEVICE, MULLION_D3D10_DEVICE).
-extern "C" HRESULT WINAPI
-D3D11CoreCreateDevice(IDXGIFactory *factory, IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEVEL *levels,
-                      UINT level_count, ID3D11Device **device);
+#define ERR_ONCE(...)                                              \
+  do {                                                             \
+    static std::atomic_flag shown;                                 \
+    if (!shown.test_and_set(std::memory_order_relaxed))            \
+      ERR(__VA_ARGS__);                                            \
+  } while (false)
 
 namespace mullion::d3d9 {
 
@@ -155,6 +155,26 @@ private:
 // a D3D9 resource's private data (IDirect3DResource9::SetPrivateData and its siblings): bytes by GUID, or an IUnknown
 // that the resource holds a reference on. D3DSPD_IUNKNOWN stores the pointer the caller passed, AddRef'd; GetPrivateData
 // returns it AddRef'd, so the caller releases it as it would any COM pointer.
+// what a lock points into starts 16 bytes aligned, as on Windows (Wine device.c test_vertex_buffer_alignment): a game
+// may write it with aligned SSE stores, and a 32-bit heap aligns to 8
+template <typename T> struct LockAllocator {
+  using value_type = T;
+  static constexpr std::align_val_t alignment{16};
+
+  LockAllocator() = default;
+  template <typename U> LockAllocator(const LockAllocator<U> &) {}
+
+  T *allocate(size_t count) {
+    return static_cast<T *>(::operator new(count * sizeof(T), alignment));
+  }
+  void deallocate(T *memory, size_t) {
+    ::operator delete(memory, alignment);
+  }
+  bool operator==(const LockAllocator &) const = default;
+};
+
+using LockBytes = std::vector<char, LockAllocator<char>>;
+
 struct GuidLess {
   bool operator()(const GUID &a, const GUID &b) const {
     return std::memcmp(&a, &b, sizeof(GUID)) < 0;
@@ -246,31 +266,14 @@ private:
   mutable std::mutex mutex_;
 };
 
-// the device's own interface for the children it makes: a child holds a private reference on the device through it, and
-// QueryInterface for this id adds that reference (the returned pointer releases it through release_device_ref)
-extern const IID IID_IMTLD3D9DeviceLifetime;
+class Texture9Storage;
+class Volume9Storage;
+class Buffer9Storage;
+class MTLD3D9VertexShader;
+class MTLD3D9PixelShader;
+class MTLD3D9Query;
+class DeviceResourceRef;
 
-struct IMTLD3D9DeviceLifetime {
-  virtual void release_device_ref() = 0;
-
-protected:
-  ~IMTLD3D9DeviceLifetime() = default;
-};
-
-// a resource a Reset rebuilds on the device it makes: the managed pool survives a Reset (IDirect3DDevice9::Reset:
-// "D3DPOOL_MANAGED resources ... are not affected by a device reset"), so what such a resource holds on the CPU is put
-// back on the new device. A default-pool resource has no such content: the application releases it before the Reset
-// ("an application should release any ... D3DPOOL_DEFAULT resources"), and a stale one is left alone rather than
-// rebuilt as something the application did not make.
-struct IMTLD3D9ResetTarget {
-  virtual void reset_device(ID3D11Device *device, const ComPtr<ID3D11DeviceContext> &context) = 0;
-
-protected:
-  ~IMTLD3D9ResetTarget() = default;
-};
-
-// the device's own interface for the resources that follow it through a Reset: the device keeps the ones it made and
-// asks them to rebuild on the device a Reset makes
 extern const IID IID_IMTLD3D9DeviceResources;
 
 struct IMTLD3D9Buffer;
@@ -278,63 +281,59 @@ struct IMTLD3D9Surface;
 struct IMTLD3D9Texture;
 
 struct IMTLD3D9DeviceResources {
-  virtual void track_reset_target(IMTLD3D9ResetTarget *target) = 0;
-  virtual void untrack_reset_target(IMTLD3D9ResetTarget *target) = 0;
-  // the private reference QueryInterface for IID_IMTLD3D9DeviceResources added: the same reference a child's
-  // DeviceChildRef holds, so a resource registered with the device keeps the device object alive for as long as it is
+  virtual void track_reset_target(DeviceResourceRef &target) = 0;
   virtual void release_device_ref() = 0;
   // D3D9 destroys a buffer on its last public Release even while bound: drop stream/index private refs so the
   // object can free and the device's own count can reach zero (Wine device.c test_pinned_buffers)
   virtual void unbind_buffer(IMTLD3D9Buffer *buffer) = 0;
-  // last public Release of a bound render-target / depth-stencil / SetTexture resource drops the binding (Wine
-  // device.c: Release(rt) while still SetRenderTarget(0, rt) then Release(device) expects 0)
-  virtual void unbind_surface(IMTLD3D9Surface *surface) = 0;
-  virtual void unbind_texture(IMTLD3D9Texture *texture) = 0;
+  // the slots that hold a texture bind it again
+  virtual void touch_texture(IMTLD3D9Texture *texture) = 0;
 
 protected:
   ~IMTLD3D9DeviceResources() = default;
 };
 
-// a resource's registration with its device, so a Reset finds it: attached in the resource's constructor and released
-// when the resource is destroyed, so the device never holds a pointer to one that is gone
+// the device borrows these links. its private reference outlives unlinking, including at the head.
 class DeviceResourceRef {
+  friend class MTLD3D9Device;
+  using Resource = std::variant<Texture9Storage *, Volume9Storage *, Buffer9Storage *, MTLD3D9VertexShader *,
+                                MTLD3D9PixelShader *, MTLD3D9Query *>;
+  IMTLD3D9DeviceResources *owner_ = nullptr;
+  DeviceResourceRef **previous_ = nullptr;
+  DeviceResourceRef *next_ = nullptr;
+  Resource resource_;
+
 public:
   DeviceResourceRef() = default;
-  DeviceResourceRef(IDirect3DDevice9 *device, IMTLD3D9ResetTarget *target) {
-    attach(device, target);
-  }
-  ~DeviceResourceRef() {
-    detach();
-  }
+  DeviceResourceRef(IDirect3DDevice9 *device, Resource resource) { attach(device, resource); }
   DeviceResourceRef(const DeviceResourceRef &) = delete;
   DeviceResourceRef &operator=(const DeviceResourceRef &) = delete;
 
-  void attach(IDirect3DDevice9 *device, IMTLD3D9ResetTarget *target) {
-    detach();
-    IMTLD3D9DeviceResources *resources = nullptr;
-    if (device && SUCCEEDED(device->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&resources)))) {
-      resources_ = resources;
-      target_ = target;
-      resources_->track_reset_target(target_);
+  void attach(IDirect3DDevice9 *device, Resource resource) {
+    if (device && SUCCEEDED(device->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&owner_)))) {
+      resource_ = resource;
+      owner_->track_reset_target(*this);
     }
   }
 
-  void detach() {
-    if (resources_) {
-      resources_->untrack_reset_target(target_);
-      resources_->release_device_ref();
-      resources_ = nullptr;
-      target_ = nullptr;
-    }
+  // only a texture outside the default pool is attached
+  void touch(IMTLD3D9Texture *texture) {
+    if (owner_)
+      owner_->touch_texture(texture);
   }
 
-private:
-  IMTLD3D9DeviceResources *resources_ = nullptr;
-  IMTLD3D9ResetTarget *target_ = nullptr;
+  ~DeviceResourceRef() {
+    if (previous_) {
+      *previous_ = next_;
+      if (next_)
+        next_->previous_ = previous_;
+      owner_->release_device_ref();
+    }
+  }
 };
 
 // a child resource's private reference on its device: attached in the child's constructor, released when the child is
-// destroyed. QueryInterface for IID_IMTLD3D9DeviceLifetime has already added the reference; this releases it.
+// destroyed. QueryInterface for IID_IMTLD3D9DeviceResources has already added the reference; this releases it.
 class DeviceChildRef {
 public:
   DeviceChildRef() = default;
@@ -359,8 +358,8 @@ public:
       counted_device_ = device;
       return;
     }
-    IMTLD3D9DeviceLifetime *lifetime = nullptr;
-    if (SUCCEEDED(device->QueryInterface(IID_IMTLD3D9DeviceLifetime, reinterpret_cast<void **>(&lifetime))))
+    IMTLD3D9DeviceResources *lifetime = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&lifetime))))
       lifetime_ = lifetime;
   }
 
@@ -376,7 +375,7 @@ public:
   }
 
 private:
-  IMTLD3D9DeviceLifetime *lifetime_ = nullptr;
+  IMTLD3D9DeviceResources *lifetime_ = nullptr;
   IDirect3DDevice9 *counted_device_ = nullptr;
 };
 
@@ -389,11 +388,22 @@ inline D3DMATRIX identity_matrix() {
   return matrix;
 }
 
+// vendor formats use four-character codes outside the D3DFORMAT enumerators
+inline constexpr DWORD kATI1Format = MAKEFOURCC('A', 'T', 'I', '1');
+inline constexpr DWORD kATI2Format = MAKEFOURCC('A', 'T', 'I', '2');
+// AMD's alpha to coverage, on and off: values of D3DRS_POINTSIZE that are no size
+inline constexpr DWORD kAlphaToCoverageOn = MAKEFOURCC('A', '2', 'M', '1');
+inline constexpr DWORD kAlphaToCoverageOff = MAKEFOURCC('A', '2', 'M', '0');
+inline constexpr DWORD kNULLFormat = MAKEFOURCC('N', 'U', 'L', 'L');
+inline constexpr DWORD kDF16Format = MAKEFOURCC('D', 'F', '1', '6');
+inline constexpr DWORD kDF24Format = MAKEFOURCC('D', 'F', '2', '4');
+inline constexpr DWORD kINTZFormat = MAKEFOURCC('I', 'N', 'T', 'Z');
+
 // the DXGI format a D3D9 format's resource is made as (its storage, read back and locked as it is), DXGI_FORMAT_UNKNOWN
 // when this build has none. The formats are DXVK's (d3d9_format.cpp ConvertFormatUnfixed); the channels a format reads
 // in another order than its storage are to_dxgi_view_format's
 inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_X8R8G8B8:
   case D3DFMT_A8R8G8B8:
     return DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -402,6 +412,7 @@ inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
   case D3DFMT_X8B8G8R8:
     return DXGI_FORMAT_R8G8B8A8_UNORM;
   case D3DFMT_A2R10G10B10:
+    return MULLION_FORMAT_B10G10R10A2_UNORM;
   case D3DFMT_A2B10G10R10:
     return DXGI_FORMAT_R10G10B10A2_UNORM;
   case D3DFMT_R5G6B5:
@@ -457,12 +468,12 @@ inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
     return DXGI_FORMAT_BC3_UNORM;
   // NULL, the render target format of a draw that writes depth alone (DXVK's NULL_FORMAT driver hack): a colour
   // target nothing reads
-  case static_cast<D3DFORMAT>(MAKEFOURCC('N', 'U', 'L', 'L')):
+  case kNULLFormat:
     return DXGI_FORMAT_B8G8R8A8_UNORM;
   // ATI1 and ATI2 (3Dc), FOURCCs d3d9.h has no name for: BC4 and BC5
-  case static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '1')):
+  case kATI1Format:
     return DXGI_FORMAT_BC4_UNORM;
-  case static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '2')):
+  case kATI2Format:
     return DXGI_FORMAT_BC5_UNORM;
   // YUY2/UYVY volumes/surfaces are CPU-authored in SYSTEMMEM/SCRATCH; Metal has no Texture3D for them.
   default:
@@ -497,7 +508,7 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
   srgb = srgb && has_srgb_view(format);
   enum : uint32_t { Z = MullionSwizzleZero, O = MullionSwizzleOne, R = MullionSwizzleR, G = MullionSwizzleG,
                     B = MullionSwizzleB, A = MullionSwizzleA };
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_X8R8G8B8:
   case D3DFMT_X8B8G8R8:
   case D3DFMT_X1R5G5B5:
@@ -516,35 +527,39 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
   case D3DFMT_R16F:
   case D3DFMT_R32F:
     return mullion_swizzled_format(base, R, O, O, O, false);
-  case D3DFMT_A2R10G10B10:
-    return mullion_swizzled_format(base, B, G, R, A, false);
-  case static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '2')):
+  case kATI2Format:
     return mullion_swizzled_format(base, G, R, O, O, false);
+  // a depth texture read as depth has it in every channel (Wine visual.c intz_test)
+  case kINTZFormat:
+  case kDF24Format:
+    return mullion_swizzled_format(DXGI_FORMAT_R24_UNORM_X8_TYPELESS, R, R, R, R, false);
+  case kDF16Format:
+    return mullion_swizzled_format(DXGI_FORMAT_R16_UNORM, R, R, R, R, false);
   default:
     return mullion_swizzled_format(base, R, G, B, A, srgb);
   }
 }
 
-// the format a render target is written through: its storage, or the sRGB sibling under D3DRS_SRGBWRITEENABLE
-inline UINT to_dxgi_target_format(D3DFORMAT format, bool srgb) {
-  const DXGI_FORMAT base = to_dxgi_format(format);
-  return srgb && has_srgb_view(format) ? mullion_swizzled_format(base, MullionSwizzleR, MullionSwizzleG,
-                                                                 MullionSwizzleB, MullionSwizzleA, true)
-                                       : base;
+// the format a render target is written through: its storage, in which a blend reads the X channel as the alpha of 1 a
+// target without alpha has (mullion_blend.hpp SetRenderTargetBlend; Wine visual.c test_blend)
+inline DXGI_FORMAT to_dxgi_target_format(D3DFORMAT format, DXGI_FORMAT storage) {
+  switch (format) {
+  case D3DFMT_X8R8G8B8:
+  case D3DFMT_X8B8G8R8:
+  case D3DFMT_X1R5G5B5:
+    return DXGI_FORMAT(mullion_swizzled_format(
+        storage, MullionSwizzleR, MullionSwizzleG, MullionSwizzleB, MullionSwizzleOne, false
+    ));
+  default:
+    return storage;
+  }
 }
-
-// D3D9's ATI2 (BC5 / 3Dc) four-character code, which d3d9.h has no D3DFMT_ name for. It is a four-by-four block format
-// like the DXT ones, and a SCRATCH volume texture holds it on the CPU (Wine d3d9ex.c test_resource_access test 29).
-// ATI2 is a FOURCC, which D3D9 spells without a D3DFMT_ name: D3DFMT_ATI2 does not exist (Wine d3d9ex.c
-// test_resource_access makes one from MAKEFOURCC('A', 'T', 'I', '2'))
-inline constexpr D3DFORMAT kATI2Format = static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '2'));
-inline constexpr D3DFORMAT kATI1Format = static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '1'));
 
 // how many bytes a four-by-four block of a block-compressed format takes, and 0 for a format that is not one: DXT1's
 // block is two colours and two bits a pixel, the others add the alpha bit masks. YUY2/UYVY are not included here —
 // Wine does not enforce their block sizes on Create* (create_size_checked is false).
 inline UINT block_size(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_DXT1:
   case kATI1Format:
     return 8;
@@ -559,21 +574,53 @@ inline UINT block_size(D3DFORMAT format) {
   }
 }
 
+// ATI1 and ATI2 are the driver's formats, and the runtime does not know their blocks: it makes them of any size and
+// answers a lock with a byte a pixel, while the blocks are packed as the driver reads them (Wine device.c
+// test_lockrect_offset, test_volume_blocks; DXVK LockImage)
+inline bool blocks_unknown(D3DFORMAT format) {
+  return DWORD(format) == kATI1Format || DWORD(format) == kATI2Format;
+}
+
+// whether a size is one the runtime makes a format of: whole blocks, where it knows them
+inline bool valid_block_size(D3DFORMAT format, UINT width, UINT height) {
+  return !block_size(format) || blocks_unknown(format) || !((width | height) & 3);
+}
+
+// a mip smaller than a block still owns its last block
+inline bool
+block_aligned(UINT start, UINT end, UINT extent) {
+  return !(start % 4) && (!(end % 4) || end == extent);
+}
+
+// two pixels in four bytes, which share their chroma
+inline bool packed_yuv(D3DFORMAT format) {
+  return format == D3DFMT_YUY2 || format == D3DFMT_UYVY;
+}
+
+inline bool
+valid_surface_rect(const RECT &rect, UINT width, UINT height, D3DFORMAT format) {
+  return rect.left >= 0 && rect.top >= 0 && rect.left < rect.right && rect.top < rect.bottom &&
+         UINT(rect.right) <= width && UINT(rect.bottom) <= height &&
+         (!packed_yuv(format) || (!(rect.left & 1) && (!(rect.right & 1) || UINT(rect.right) == width))) &&
+         (!block_size(format) ||
+          (block_aligned(rect.left, rect.right, width) && block_aligned(rect.top, rect.bottom, height)));
+}
+
 // the DXGI format a D3D9 depth-stencil format is made as, DXGI_FORMAT_UNKNOWN when this build has none. D3D9's D24X8
 // and D24X4S4 hold no stencil, but the depth they hold is the top 24 bits of the 32 a D24S8 surface has, which is what
 // this build's depth surfaces are.
 inline DXGI_FORMAT to_dxgi_depth_format(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_D16:
   case D3DFMT_D16_LOCKABLE:
-  case static_cast<D3DFORMAT>(MAKEFOURCC('D', 'F', '1', '6')):
+  case kDF16Format:
     return DXGI_FORMAT_D16_UNORM;
   case D3DFMT_D24X8:
   case D3DFMT_D24X4S4:
   case D3DFMT_D24S8:
   case D3DFMT_D24FS8:
-  case static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z')):
-  case static_cast<D3DFORMAT>(MAKEFOURCC('D', 'F', '2', '4')):
+  case kINTZFormat:
+  case kDF24Format:
     return DXGI_FORMAT_D24_UNORM_S8_UINT;
   case D3DFMT_D32:
   case D3DFMT_D32F_LOCKABLE:
@@ -586,9 +633,9 @@ inline DXGI_FORMAT to_dxgi_depth_format(D3DFORMAT format) {
 // the FOURCC depth formats a shader reads the depth of (INTZ, DF16, DF24), where a sampled D16 or D24S8 texture is
 // compared against instead (a hardware shadow map); DXVK d3d9_format.h IsDepthFormat and its fetch4/shadow handling
 inline bool is_depth_fetch_format(D3DFORMAT format) {
-  return format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z')) ||
-         format == static_cast<D3DFORMAT>(MAKEFOURCC('D', 'F', '1', '6')) ||
-         format == static_cast<D3DFORMAT>(MAKEFOURCC('D', 'F', '2', '4'));
+  return format == kINTZFormat ||
+         format == kDF16Format ||
+         format == kDF24Format;
 }
 
 // DXVK d3d9_format.h IsDepthStencilFormat and IsLockableDepthStencilFormat
@@ -665,7 +712,7 @@ inline UINT to_sync_interval(DWORD interval) {
 
 // how many bytes a pixel of a format takes, 0 without one
 inline UINT pixel_size(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_R5G6B5:
   case D3DFMT_A1R5G5B5:
   case D3DFMT_X1R5G5B5:
@@ -677,7 +724,7 @@ inline UINT pixel_size(D3DFORMAT format) {
     return 3;
   case D3DFMT_X8R8G8B8:
   case D3DFMT_A8R8G8B8:
-  case static_cast<D3DFORMAT>(MAKEFOURCC('N', 'U', 'L', 'L')):
+  case kNULLFormat:
   case D3DFMT_A8B8G8R8:
   case D3DFMT_A2R10G10B10:
   case D3DFMT_A2B10G10R10:
@@ -718,17 +765,10 @@ inline UINT pixel_size(D3DFORMAT format) {
 }
 
 // Row pitch in bytes for a lock of `width` texels (Wine device.c volume/surface block lock expectations).
-inline UINT format_row_pitch(D3DFORMAT format, UINT width) {
+inline uint64_t format_row_pitch(D3DFORMAT format, uint64_t width) {
+  if (UINT bytes = block_size(format))
+    return ((width + 3) / 4) * bytes;
   switch (format) {
-  case D3DFMT_DXT1:
-  case kATI1Format:
-    return ((width + 3) / 4) * 8;
-  case D3DFMT_DXT2:
-  case D3DFMT_DXT3:
-  case D3DFMT_DXT4:
-  case D3DFMT_DXT5:
-  case kATI2Format:
-    return ((width + 3) / 4) * 16;
   case D3DFMT_YUY2:
   case D3DFMT_UYVY:
     return ((width + 1) / 2) * 4;
@@ -740,18 +780,69 @@ inline UINT format_row_pitch(D3DFORMAT format, UINT width) {
 }
 
 inline UINT format_height_blocks(D3DFORMAT format, UINT height) {
-  switch (format) {
-  case D3DFMT_DXT1:
-  case kATI1Format:
-  case D3DFMT_DXT2:
-  case D3DFMT_DXT3:
-  case D3DFMT_DXT4:
-  case D3DFMT_DXT5:
-  case kATI2Format:
-    return (height + 3) / 4;
-  default:
-    return height;
+  return block_size(format) ? (height + 3) / 4 : height;
+}
+
+// the pitch a lock answers with, where `pitch` is that of the rows the memory holds
+inline UINT lock_pitch(D3DFORMAT format, UINT width, UINT pitch) {
+  return blocks_unknown(format) ? (width + 3) & ~3u : pitch;
+}
+
+// where a lock that starts at a pixel points, for the pitch it answers with. system and scratch surfaces accept an
+// origin outside of them, so it is signed
+inline ptrdiff_t lock_offset(D3DFORMAT format, UINT pitch, LONG left, LONG top) {
+  if (blocks_unknown(format))
+    return ptrdiff_t(top) * pitch + left;
+  if (const UINT bytes = block_size(format))
+    return ptrdiff_t(top / 4) * pitch + ptrdiff_t(left / 4) * bytes;
+  const UINT texel = format == D3DFMT_D16_LOCKABLE    ? sizeof(WORD)
+                     : format == D3DFMT_D32F_LOCKABLE ? sizeof(float)
+                                                      : pixel_size(format);
+  return ptrdiff_t(top) * pitch + ptrdiff_t(left) * texel;
+}
+
+// the texels of a texture's top level the application changed, by cube face: a system-memory texture's are what
+// UpdateTexture copies, and a managed texture's what its next draw uploads
+struct DirtyRegions {
+  struct Region {
+    UINT face;
+    D3D11_BOX box;
+  };
+  std::vector<Region> regions;
+
+  // as wined3d does, a face with many regions is one whole region
+  void add(UINT face, const D3D11_BOX &box, const D3D11_BOX &whole) {
+    constexpr auto kMost = 7;
+    const auto same = [face](const Region &region) { return region.face == face; };
+    const auto covers = [&](const Region &region) {
+      const D3D11_BOX &by = region.box;
+      return same(region) && by.left <= box.left && by.top <= box.top && by.front <= box.front &&
+             by.right >= box.right && by.bottom >= box.bottom && by.back >= box.back;
+    };
+    if (std::ranges::any_of(regions, covers))
+      return;
+    if (std::ranges::count_if(regions, same) < kMost) {
+      regions.push_back({face, box});
+      return;
+    }
+    std::erase_if(regions, same);
+    regions.push_back({face, whole});
   }
+};
+
+// the texels of a level a region of the top one covers, in whole blocks and no further than `limit`. a block the
+// runtime does not know has no place in the level, nor has a texel of a planar format, so all of it is covered
+inline D3D11_BOX level_region(D3DFORMAT format, const D3D11_BOX &box, UINT level, const D3D11_BOX &limit) {
+  if (blocks_unknown(format) || !(pixel_size(format) || block_size(format)))
+    return limit;
+  const UINT block = block_size(format) ? 4 : format == D3DFMT_YUY2 || format == D3DFMT_UYVY ? 2 : 1;
+  const auto end = [level](UINT at, UINT unit) { return align((at + (1u << level) - 1) >> level, unit); };
+  return {(box.left >> level) / block * block,
+          (box.top >> level) / block * block,
+          box.front >> level,
+          std::min(end(box.right, block), limit.right),
+          std::min(end(box.bottom, block), limit.bottom),
+          std::min(end(box.back, 1), limit.back)};
 }
 
 // the description a surface of a texture has in Direct3D 9's terms: its pool is
@@ -793,5 +884,12 @@ inline D3D11_VIEWPORT to_d3d11_viewport(const D3DVIEWPORT9 &viewport, float min_
   return D3D11_VIEWPORT{(float)viewport.X + half_pixel, (float)viewport.Y + half_pixel, (float)viewport.Width,
                         (float)viewport.Height, min_depth, max_depth};
 }
+
+// what fog measures at a pixel, |z * SV_Position.z + w * SV_Position.w + offset| (DeviceState::fog_coordinate)
+struct FogCoordinate {
+  float z = 1.0f;
+  float w = 0.0f;
+  float offset = 0.0f;
+};
 
 } // namespace mullion::d3d9

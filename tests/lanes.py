@@ -3,8 +3,8 @@
 
 a test of Mullion's says what Direct3D should give and checks it, so it runs as it is on any implementation: DXVK,
 D3DMetal, a Mullion of another revision. a lane is a Wine and, optionally, a directory of DLLs that stand in for its
-own: they are copied beside a copy of each test's program and loaded first (WINEDLLOVERRIDES n,b), as MetalSharp
-stages a route's DLLs beside a game. the verdicts are then sorted:
+own: they are copied beside a copy of each test's program and loaded first (WINEDLLOVERRIDES n,b), as a
+launcher stages DLLs beside a game. the verdicts are then sorted:
 
 - Mullion alone fails: the others give what the test asks, so the fault is likely Mullion's (or Metal's under it);
   these come first.

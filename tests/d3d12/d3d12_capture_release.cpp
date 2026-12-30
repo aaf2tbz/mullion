@@ -83,10 +83,10 @@ main() {
                               nullptr, nullptr, wc.hInstance, nullptr);
   CHECK(window ? S_OK : E_FAIL);
   auto winemetal = GetModuleHandleA("winemetal.dll");
-  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
+  auto totals = (decltype(&WMTDiagCallTotals))GetProcAddress(winemetal, "WMTDiagCallTotals");
   ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
   static WMTDiagCall calls[WMTUnixCallCount];
-  totals(calls, WMTUnixCallCount);
+  totals(calls);
 
   step("queue A, released during frame 1");
   HANDLE gone = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -103,7 +103,7 @@ main() {
   ResetEvent(gone);
   if (frames(device.Get(), factory.Get(), window, 3, gone))
     return 1;
-  totals(calls, WMTUnixCallCount);
+  totals(calls);
   uint64_t starts = 0;
   for (auto &[count, ticks, name] : calls)
     if (name && !strcmp(name, "MTLCaptureManager_startCapture"))

@@ -1,13 +1,12 @@
-#include <optional>
 #include <map>
 #include <mutex>
 #include <set>
 #include <cstdlib>
 #include <cstring>
 #include "nt/air_builder.hpp"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/TargetParser/Triple.h"
-#include "air_typed.hpp"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -16,11 +15,8 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
-#include "llvm/IR/OptBisect.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Support/VersionTuple.h"
-#include "llvm/Support/Format.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/Transforms/Scalar/LowerExpectIntrinsic.h"
@@ -51,6 +47,7 @@
 #include "transforms/lower_16bit_texread.hpp"
 #include "transforms/merge_sample_branches.hpp"
 #include "transforms/merge_minmax_branches.hpp"
+#include "transforms/order_texture_accesses.hpp"
 #include "transforms/simdgroup_implicit_membarrier.hpp"
 #include "transforms/hoist_loads.hpp"
 
@@ -87,6 +84,8 @@ void initializeModule(llvm::Module &M) {
   M.addModuleFlag(Module::ModFlagBehavior::Max, "air.max_samplers", 16);
 
 };
+
+static std::once_flag llvm_overwrite;
 
 // Metal's compiler counts the leading zeros and the ones of a 32-bit value it can tell is all ones or zero (a
 // sign-extended bool, or what it folds to one) as if the value were 16 bits wide: clz(c == 0 ? ~0u : 0u) is 16 for
@@ -232,7 +231,7 @@ MeshRegisterVaryings(const MDNode *Node, StringRef Kind, std::set<uint64_t> &Ind
 // read_dxil), and so Metal contracts none of them. what nothing of that depends on may: in each vertex and mesh
 // function, an operation the front end left free (it has afn, as every one that was not precise does) on which no
 // output but a register varying (dxbc::varying_name) and no branch depends gets contract, reassoc and arcp, as a
-// pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
+// DXIL pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
 // the same way still give the same: a value it takes from memory that the function also writes could depend on
 // anything, so such a function stays as it is. object and kernel functions, a later stage's inputs, stay as written.
 // MULLION_AIRCONV_SKIP=position-contraction keeps every operation of those stages as written
@@ -263,7 +262,7 @@ ContractOutsidePosition(llvm::Module &M) {
       SmallVector<Value *, 32> Roots;
       bool Writes = false;
       for (auto &I : instructions(*F)) {
-        if (auto Branch = dyn_cast<BranchInst>(&I); Branch && Branch->isConditional())
+        if (auto Branch = dyn_cast<CondBrInst>(&I))
           Roots.push_back(Branch->getCondition());
         else if (auto Switch = dyn_cast<SwitchInst>(&I))
           Roots.push_back(Switch->getCondition());
@@ -328,222 +327,57 @@ ContractOutsidePosition(llvm::Module &M) {
   }
 }
 
-
-namespace {
-// a developer's switch for finding a pass that miscompiles: MULLION_AIRCONV_OPT_LIMIT=N runs a shader's first N gated
-// passes only, MULLION_AIRCONV_OPT_DISABLE=a,b skips each pass whose name has one of those in it, and
-// MULLION_AIRCONV_OPT_TRACE=1 writes each pass, numbered, to stderr, MULLION_AIRCONV_OPT_DUMP=file writes the module as the first pass past the limit sees it. passes LLVM requires always run
-class DevPassGate : public llvm::OptPassGate {
-public:
-  int Limit = -1;
-  bool Trace = false;
-  llvm::SmallVector<std::string, 4> Disabled;
-  mutable int Count = 0;
-  llvm::Module *M = nullptr;
-  const char *Dump = nullptr;
-
-  static std::unique_ptr<DevPassGate>
-  fromEnvironment() {
-    auto limit = getenv("MULLION_AIRCONV_OPT_LIMIT"), disable = getenv("MULLION_AIRCONV_OPT_DISABLE"),
-         trace = getenv("MULLION_AIRCONV_OPT_TRACE");
-    if (!limit && !disable && !trace)
-      return nullptr;
-    auto Gate = std::make_unique<DevPassGate>();
-    if (limit)
-      Gate->Limit = atoi(limit);
-    Gate->Trace = trace && trace[0] == '1';
-    Gate->Dump = getenv("MULLION_AIRCONV_OPT_DUMP");
-    if (disable) {
-      llvm::SmallVector<llvm::StringRef, 4> Names;
-      llvm::StringRef(disable).split(Names, ',', -1, false);
-      for (auto Name : Names)
-        Gate->Disabled.push_back(Name.str());
-    }
-    return Gate;
-  }
-
-  bool
-  shouldRunPass(llvm::StringRef Pass, llvm::StringRef IR) const override {
-    int N = ++Count;
-    if (Dump && M && N == Limit + 1) {
-      std::error_code EC;
-      llvm::raw_fd_ostream OS(Dump, EC);
-      if (!EC)
-        M->print(OS, nullptr, true);
-    }
-    bool Run = (Limit < 0 || N <= Limit) &&
-               llvm::none_of(Disabled, [&](const std::string &Name) { return Pass.contains(Name); });
-    if (Trace)
-      llvm::errs() << "airconv pass " << N << ": " << Pass << " on " << IR << (Run ? "" : " (skipped)") << "\n";
-    return Run;
-  }
-
-  bool
-  isEnabled() const override {
-    return true;
-  }
-};
-} // namespace
-
-namespace {
-// LLVM 23's ConstantInt::get(Ty, uint64_t) no longer truncates: a negative int given for a narrower type (as
-// ConstantInt::get(i32, -128) does) keeps its upper bits, prints as the right number, and InstCombine then folds it
-// wrongly (a pack of s8 clamps became the constant 0x80808080). Each such constant is rebuilt truncated before any pass
-// reads it; MULLION_AIRCONV_REPORT_CONSTANTS=1 names them on stderr, to find the code that made them
-struct ConstantRepair {
-  llvm::DenseMap<llvm::Constant *, llvm::Constant *> Done;
-  bool Report = [] {
-    auto report = getenv("MULLION_AIRCONV_REPORT_CONSTANTS");
-    return report && report[0] == '1';
-  }();
-  unsigned Repaired = 0;
-
-  llvm::Constant *
-  repair(llvm::Constant *C) {
-    if (isa<llvm::GlobalValue>(C))
-      return C;
-    if (auto Found = Done.find(C); Found != Done.end())
-      return Found->second;
-    llvm::Constant *Result = C;
-    if (auto CI = dyn_cast<llvm::ConstantInt>(C)) {
-      auto &Value = CI->getValue();
-      auto Width = Value.getBitWidth();
-      if (Width < 64 && (Value.getRawData()[0] >> Width) != 0) {
-        Result = llvm::ConstantInt::get(
-            C->getType(), llvm::APInt(Width, Value.getRawData()[0], /*isSigned=*/false, /*implicitTrunc=*/true)
-        );
-        Repaired++;
-        if (Report)
-          llvm::errs() << "airconv: rebuilt " << *C->getType() << " constant 0x"
-                       << llvm::format_hex_no_prefix(Value.getRawData()[0], 16) << "\n";
-      }
-    } else if (isa<llvm::ConstantAggregate>(C) || isa<llvm::ConstantExpr>(C)) {
-      llvm::SmallVector<llvm::Constant *, 8> Operands;
-      bool Changed = false;
-      for (auto &Op : C->operands()) {
-        auto Old = cast<llvm::Constant>(Op.get());
-        Operands.push_back(repair(Old));
-        Changed |= Operands.back() != Old;
-      }
-      if (Changed) {
-        if (isa<llvm::ConstantVector>(C))
-          Result = llvm::ConstantVector::get(Operands);
-        else if (auto A = dyn_cast<llvm::ConstantArray>(C))
-          Result = llvm::ConstantArray::get(A->getType(), Operands);
-        else if (auto S = dyn_cast<llvm::ConstantStruct>(C))
-          Result = llvm::ConstantStruct::get(S->getType(), Operands);
-        else
-          Result = cast<llvm::ConstantExpr>(C)->getWithOperands(Operands);
-      }
-    }
-    Done[C] = Result;
-    return Result;
-  }
-
-  void
-  run(llvm::Module &M) {
-    for (auto &G : M.globals())
-      if (G.hasInitializer())
-        G.setInitializer(repair(G.getInitializer()));
-    for (auto &F : M)
-      for (auto &I : llvm::instructions(F))
-        for (auto &Op : I.operands())
-          if (auto C = dyn_cast<llvm::Constant>(Op.get()))
-            if (auto Fixed = repair(C); Fixed != C)
-              Op.set(Fixed);
-  }
-};
-} // namespace
 bool
 runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // a pixel shader that was not shaded coarsely keeps every lane's writes
   mullion::dxbc::FinishFeedbackLanes(M);
-  ConstantRepair().run(M);
   // Metal says of ill-formed IR only "Failed to materializeAll"
   if (verifyModule(M, &Error))
     return false;
 
-
-
   // once, before any compilation on any thread runs InstCombine, which reads it
-  static const bool llvm_overwrite = [] {
+  std::call_once(llvm_overwrite, [] {
     auto Map = cl::getRegisteredOptions();
     auto InfiniteLoopThreshold = Map["instcombine-infinite-loop-threshold"];
     if (InfiniteLoopThreshold) {
       reinterpret_cast<cl::opt<unsigned> *>(InfiniteLoopThreshold)->setValue(1000);
     }
-    return true;
-  }();
-  (void)llvm_overwrite;
+  });
 
-  // Following optimization passes are picked from default LLVM pipelines
-  // An unoptimized shader can make PSO compilation take a very long time
-  // But a full optimization pipeline is also too heavy
-  // So we choose some passes that really matter to run
-
-  // Thread-local LLVM analysis managers and PassBuilder: avoid rebuilding and
-  // re-registering all analyses on every shader compilation (blackwine 0026c5b).
-  struct ThreadLocalPassPipelines {
+  struct AnalysisManagers {
+    PassInstrumentationCallbacks PIC;
+    PassBuilder PB;
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
     ModuleAnalysisManager MAM;
-    llvm::PassInstrumentationCallbacks PIC;
-    PassBuilder PB;
 
-    ThreadLocalPassPipelines() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
+    AnalysisManagers() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
       PB.registerModuleAnalyses(MAM);
       PB.registerCGSCCAnalyses(CGAM);
       PB.registerFunctionAnalyses(FAM);
       PB.registerLoopAnalyses(LAM);
       PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
     }
-
-    void
-    clearAnalyses() {
-      LAM.clear();
-      FAM.clear();
-      CGAM.clear();
-      MAM.clear();
-    }
   };
-  thread_local ThreadLocalPassPipelines tl_pipelines;
-  // a pass gate (DevPassGate) registers its callbacks on the instrumentation, which outlive the compile in the
-  // thread's pipelines: a compile with one has pipelines of its own
-  auto Gate = DevPassGate::fromEnvironment();
-  std::optional<ThreadLocalPassPipelines> gated_pipelines;
-  ThreadLocalPassPipelines &pipelines = Gate ? gated_pipelines.emplace() : tl_pipelines;
-  auto &FAM = pipelines.FAM;
-  auto &MAM = pipelines.MAM;
-  auto &PB = pipelines.PB;
-  struct ClearGuard {
-    ThreadLocalPassPipelines &p;
-    ~ClearGuard() { p.clearAnalyses(); }
-  } clear_guard{pipelines};
-
-  bool has_always_inline = false;
-  bool has_internal_def = false;
-  unsigned defined_funcs = 0;
-  for (const auto &F : M) {
-    if (!F.isDeclaration()) {
-      defined_funcs++;
-      if (F.hasFnAttribute(Attribute::AlwaysInline))
-        has_always_inline = true;
-      if (F.hasLocalLinkage())
-        has_internal_def = true;
-    }
-  }
-  // Single-entry shader modules without helper functions or module globals can
-  // skip redundant interprocedural passes (InferFunctionAttrs, IPSCCP, GlobalOpt).
-  const bool single_entry_fast = defined_funcs == 1 && !has_always_inline && !has_internal_def && M.global_empty();
+  thread_local AnalysisManagers Managers;
+  llvm::scope_exit Clear([] {
+    // clear outer proxies first, before a new shader can reuse an IR address
+    Managers.MAM.clear();
+    Managers.CGAM.clear();
+    Managers.FAM.clear();
+    Managers.LAM.clear();
+  });
+  auto &MAM = Managers.MAM;
+  auto &FAM = Managers.FAM;
+  auto &PB = Managers.PB;
 
   ModulePassManager MPM;
 
   // Convert @llvm.global.annotations to !annotation metadata, only when present.
   if (M.getNamedGlobal("llvm.global.annotations"))
     MPM.addPass(Annotation2MetadataPass());
-  if (!single_entry_fast)
-    MPM.addPass(InferFunctionAttrsPass());
+  MPM.addPass(InferFunctionAttrsPass());
 
   {
     // Create an early function pass manager to cleanup the output of the
@@ -557,13 +391,21 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
   }
 
+  bool has_always_inline = false;
+  bool has_internal_def = false;
+  for (const auto &F : M) {
+    if (!F.isDeclaration()) {
+      if (F.hasFnAttribute(Attribute::AlwaysInline))
+        has_always_inline = true;
+      if (F.hasLocalLinkage())
+        has_internal_def = true;
+    }
+  }
   if (has_always_inline)
     MPM.addPass(AlwaysInlinerPass());
 
-  if (!single_entry_fast) {
-    MPM.addPass(IPSCCPPass());
-    MPM.addPass(GlobalOptPass());
-  }
+  MPM.addPass(IPSCCPPass());
+  MPM.addPass(GlobalOptPass());
 
   struct ConditionalPromotePass : PassInfoMixin<ConditionalPromotePass> {
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
@@ -630,24 +472,22 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     };
     GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
-    // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills
-    // them. Function-level here: at module level after domain inlining it faults on atomic64 lock loops
-    // (host d3d12_atomic64_parts, cold cache).
+    GlobalCleanupPM.addPass(llvm::air::OrderTextureAccessesPass());
+    // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills them
     if (!skip || !strstr(skip, "hoist-loads"))
       GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(32));
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }
 
+  if (auto temp = getenv("DXMT_TEMP_O2"))
+    MPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
+        temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
+    )));
+
   // MPM.addPass(VerifierPass());
 
   // Optimize the IR!
-  OptPassGateInstrumentation GateInstrumentation(M.getContext());
-  if (Gate) {
-    Gate->M = &M;
-    M.getContext().setOptPassGate(*Gate);
-    GateInstrumentation.registerCallbacks(pipelines.PIC);
-  }
   MPM.run(M, MAM);
 
   // Inline mullion.get_domain_primitive_location only if still live after ADCE:
@@ -660,7 +500,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       ModulePassManager InlinePM;
       InlinePM.addPass(AlwaysInlinerPass());
       FunctionPassManager PostInlineFPM;
-      PostInlineFPM.addPass(SROAPass(SROAOptions()));
+      PostInlineFPM.addPass(SROAPass(SROAOptions::PreserveCFG));
       PostInlineFPM.addPass(InstCombinePass());
       PostInlineFPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
       PostInlineFPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
@@ -675,9 +515,6 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     }
   }
 
-  // the gate (MULLION_AIRCONV_OPT_*) is this function's: the context does not keep a pointer to it
-  if (Gate)
-    M.getContext().setOptPassGate(getGlobalPassGate());
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
@@ -782,9 +619,7 @@ linkTessellation(llvm::Module &M) {
     F->removeFnAttr(Attribute::Convergent);
     F->addFnAttr(Attribute::NoUnwind);
     F->addFnAttr(Attribute::WillReturn);
-    // reads through its arguments only. LLVM 23 has no function-level readonly ("Attribute 'readonly' does not apply
-    // to functions!"): memory effects say it
-    F->addFnAttr(Attribute::getWithMemoryEffects(F->getContext(), MemoryEffects::argMemOnly(ModRefInfo::Ref)));
+    F->setMemoryEffects(MemoryEffects::argMemOnly(ModRefInfo::Ref));
   }
 }
 

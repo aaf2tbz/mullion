@@ -3,7 +3,7 @@
 
 # link_whole, not link_with: nothing inside the image references the D3D
 # entry points, so the linker would otherwise drop the objects defining them.
-mullion_native_whole = [ dxgi_lib, d3d11_lib, d3d10core_lib, winemetal_lib ]
+mullion_native_whole = [ dxgi_dll, d3d11_dll, d3d10core_dll, winemetal_lib ]
 mullion_native_deps = [
   dxgi_dep,
   d3d11_dep,

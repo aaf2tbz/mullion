@@ -1,12 +1,8 @@
 # an amplification shader builds its payload in place 16 bytes past where the mesh shader reads it
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -1797,7 +1797,7 @@
-       for (auto call : dispatches)
-         call->setArgOperand(4, UndefValue::get(call->getArgOperand(4)->getType()));
+@@ -2016,3 +2016,3 @@
        IRBuilder<> b(&*ctx.function->getEntryBlock().getFirstInsertionPt());
--      auto payload = mullion::air::typed::Cast(b, ctx.resource.payload, sent->getValueType(), ctx.resource.payload->getType()->getPointerAddressSpace());
-+      auto payload = mullion::air::typed::Cast(b, b.CreateConstGEP1_32(b.getInt32Ty(), ctx.resource.payload, 4), sent->getValueType(), ctx.resource.payload->getType()->getPointerAddressSpace());
+-      auto payload = ctx.resource.payload;
++      auto payload = b.CreateConstGEP1_32(b.getInt32Ty(), ctx.resource.payload, 4);
        if (auto err = retarget(sent, payload))
-         return std::move(err);
-       if (sent->use_empty())

@@ -19,6 +19,20 @@ ShaderCache::getInstance(WMTMetalVersion version) {
   return *iter->second;
 }
 
+WMT::Reference<WMT::Function>
+LoadFunction(WMT::Device device, WMT::DispatchData library, const char *name) {
+  WMT::Reference<WMT::Error> error;
+  auto loaded = device.newLibrary(library, error);
+  if (!loaded) {
+    ERR("Failed to load ", name, ": ", error ? error.description().getUTF8String() : "no library");
+    return {};
+  }
+  auto function = loaded.newFunction(name);
+  if (!function)
+    ERR("No Metal function named ", name);
+  return function;
+}
+
 std::string
 ShaderCacheDirectory() {
   if (env::getEnvVar("MULLION_SHADER_CACHE") == "0")
@@ -76,39 +90,49 @@ ArchivedKey(const Sha1Digest &pipeline) {
 }
 } // namespace
 
-std::vector<uint64_t>
+ShaderCache::ArchiveFiles
 ShaderCache::archivedIn(const Sha1Digest &pipeline) {
-  if (!scache_reader_)
-    return {};
   {
     std::shared_lock lock(archived_mutex_);
     if (auto found = archived_.find(pipeline); found != archived_.end())
       return found->second;
   }
+  if (!scache_reader_)
+    return {};
   auto stored = getReader().get(ArchivedKey(pipeline));
   if (!stored)
     return {};
-  std::vector<uint64_t> files(stored.getBytes(nullptr, 0) / sizeof(uint64_t));
-  stored.getBytes(files.data(), files.size() * sizeof(uint64_t));
+  uint64_t ids[kMaxArchivedIn];
+  auto bytes = stored.getBytes(ids, sizeof(ids));
+  if (!bytes || bytes > sizeof(ids) || bytes % sizeof(*ids))
+    return {};
+  ArchiveFiles files(bytes / sizeof(*ids));
+  std::memcpy(files.data(), ids, bytes);
   std::unique_lock lock(archived_mutex_);
   return archived_.try_emplace(pipeline, std::move(files)).first->second;
 }
 
 void
-ShaderCache::setArchived(const Sha1Digest &pipeline, uint64_t file) {
+ShaderCache::setArchived(std::span<Sha1Digest> pipelines, uint64_t file) {
   if (!scache_writer_)
     return;
-  auto files = archivedIn(pipeline);
-  if (std::ranges::find(files, file) != files.end())
-    return;
-  files.push_back(file);
-  if (files.size() > kMaxArchivedIn)
-    files.erase(files.begin());
-  {
-    std::unique_lock lock(archived_mutex_);
-    archived_[pipeline] = files;
+  std::lock_guard serial(archive_writes_);
+  size_t count = 0;
+  for (const auto &pipeline : pipelines) {
+    auto files = archivedIn(pipeline);
+    if (std::ranges::find(files, file) != files.end())
+      continue;
+    if (files.size() == kMaxArchivedIn)
+      files.erase(files.begin());
+    files.push_back(file);
+    {
+      std::unique_lock lock(archived_mutex_);
+      archived_[pipeline] = std::move(files);
+    }
+    pipelines[count++] = ArchivedKey(pipeline);
   }
-  getWriter().set(ArchivedKey(pipeline), WMT::MakeDispatchData(files.data(), files.size() * sizeof(uint64_t)));
+  if (count)
+    CacheWriter_indexArchive(getWriter().handle, pipelines.data(), sizeof(Sha1Digest), count, file);
 }
 
 bool

@@ -17,6 +17,7 @@
  */
 
 #include "d3d12_device.hpp"
+#include "d3d12_heap_retry.hpp"
 #include "mullion_memory.hpp"
 #include "d3d12_pageable.hpp"
 #include "com/com_pointer.hpp"
@@ -32,14 +33,27 @@ namespace mullion {
 class MTLD3D12HeapImpl : public MTLD3D12Pageable<MTLD3D12Heap> {
 
   D3D12_HEAP_DESC desc_;
+  std::once_flag tiles_;
+  bool mapped_ = false;
 
 public:
   MTLD3D12HeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Heap>(pDevice) {}
 
-  // with what is placed on it, which work in flight may use
+  // placed resources carry their own residency. only sparse mappings reach the heap directly.
+  void
+  PrepareTiles() final {
+    if (heap)
+      std::call_once(tiles_, [this] {
+        mapped_ = device_->RegisterTileHeap(heap);
+      });
+  }
+
   ~MTLD3D12HeapImpl() {
     if (heap)
-      EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap)] { device->UnregisterResidency(heap); });
+      EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap), mapped = mapped_] {
+        if (mapped)
+          device->UnregisterTileHeap(heap);
+      });
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -98,19 +112,14 @@ public:
     info.sparse_page_size = device_->GetSparsePageSize();
     info.type = WMTHeapTypePlacement;
 
-    auto fits = [&] { return memory::Admit(device_->GetMTLDevice(), [&] { return uint64_t(info.size); }); };
-    if (!fits() && (device_->AgeTexturePool(0), !fits()))
-      return FAIL(E_OUTOFMEMORY);
-    heap = device_->GetMTLDevice().newHeap(info);
-    if (!heap) {
-      device_->AgeTexturePool(0);
-      heap = device_->GetMTLDevice().newHeap(info);
-    }
+    auto device = device_->GetMTLDevice();
+    heap = AllocateHeap(
+        [&] { return memory::Admit(device, [&] { return uint64_t(info.size); }); },
+        [&] { return device.newHeap(info); }, [&] { device_->DrainPools(); }
+    );
     // Metal makes no heap of a size it cannot give
     if (!heap)
       return FAIL(E_OUTOFMEMORY);
-
-    device_->RegisterResidency(heap);
 
     return S_OK;
   }
