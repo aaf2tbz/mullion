@@ -3,15 +3,16 @@
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
 #include "d3d11_pipeline.hpp"
+#include "mullion_input_layout.hpp"
 #include "mullion_shader_cache.hpp"
 #include "mullion_stream_output.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "mullion_tasks.hpp"
 #include "log/log.hpp"
-#include "util_env.hpp"
 #include "sha1/sha1_util.hpp"
 #include "thread.hpp"
+#include "util_env.hpp"
 #include "util_md5.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include <optional>
@@ -45,17 +46,10 @@ private:
   MTLD3D10InputLayout d3d10;
 };
 
-template <> struct task_trait<ThreadpoolWork *> {
-  ThreadpoolWork *run_task(ThreadpoolWork *task) {
-    return task->RunThreadpoolWork();
-  }
-  bool get_done(ThreadpoolWork *task) { return task->GetIsDone(); }
-  void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
-};
-
-/* MULLION_PREWARM=1: start compiling vertex shader variants when the game creates them (loading screens) rather
- * than at first use, as compute pipelines always do (AddShader). Ported from DXMT owfix patch 02. */
-static inline bool PrewarmEnabled() {
+// MULLION_PREWARM=1: a vertex shader's usual variant is converted when the application makes its input layout (on a
+// loading screen) rather than at its first draw, as compute pipelines always are (AddShader)
+static inline bool
+PrewarmEnabled() {
   static const bool enabled = env::getEnvVar("MULLION_PREWARM") == "1";
   return enabled;
 }
@@ -64,129 +58,60 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
-    // its conversion state (SM50Initialize), made of `bytecode_` when a variant is first converted and the bytecode
-    // kept until then: a shader whose reflection and variants are stored is never parsed
-    sm50_shader_t shader = nullptr;
-    std::string bytecode_;
-    mullion::mutex shader_mutex;
+    std::once_flag initialize_;
     Sha1Digest sha1_;
-    ShaderReflection info_;
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
     // a pipeline asks for variants where it is made, and again where it is built
-    mullion::mutex variants_mutex;
+    CpuMutex variants_mutex;
 
   public:
-    // `shader_transferred`: its state, or null with the `bytecode` it is made of when first needed
-    CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred, std::string_view bytecode,
-                     const Sha1Digest &hash, ShaderReflection &&info)
-        : cache(cache), shader(shader_transferred), bytecode_(bytecode), sha1_(hash), info_(std::move(info)) {}
+    CachedSM50Shader(PipelineCache *cache, ShaderSource &&source, const Sha1Digest &hash, ShaderReflection &&info)
+        : Shader(std::move(info), std::move(source)), cache(cache), sha1_(hash) {}
 
-    ~CachedSM50Shader() {
-      if (shader) {
-        SM50Destroy(shader);
-        shader = nullptr;
-      }
-    };
-
-    CachedSM50Shader(CachedSM50Shader &&moved) = delete;
-    CachedSM50Shader(const CachedSM50Shader &copy) = delete;
-
-    virtual sm50_shader_t handle() {
-      std::lock_guard<mullion::mutex> lock(shader_mutex);
-      if (!shader && !bytecode_.empty()) {
-        sm50_error_t err = nullptr;
+    sm50_shader_t handle() final {
+      std::call_once(initialize_, [this] {
+        if (source_.parsed)
+          return;
+        SM50Error err;
         MTL_SHADER_REFLECTION reflection;
-        if (SM50Initialize(bytecode_.data(), bytecode_.size(), &shader, &reflection, &err)) {
+        if (SM50Initialize(source_.bytes.data(), source_.bytes.size(), &source_.parsed, &reflection, &err))
           ERR("Failed to initialize shader ", sha1_.string(), ": ", SM50GetErrorMessageString(err));
-          SM50FreeError(err);
-          shader = nullptr;
-        }
-        std::string().swap(bytecode_);
-      }
-      return shader;
-    };
-    virtual MTL_SHADER_REFLECTION &reflection() { return info_.reflection; }
-    virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
-      return info_.arguments.data();
-    };
-    virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() {
-      return info_.arguments.data() + info_.reflection.NumConstantBuffers;
-    };
+#ifndef MULLION_DEBUG
+        std::string().swap(source_.bytes);
+#endif
+      });
+      return source_.parsed;
+    }
+
     virtual CompiledShader *get_shader(ShaderVariant variant) {
-      std::lock_guard<mullion::mutex> lock(variants_mutex);
-      auto c = variants.insert({variant, nullptr});
+      std::lock_guard lock(variants_mutex);
+      auto c = variants.try_emplace(variant);
       if (c.second) {
         c.first->second = std::visit(
             [=, this](auto var) {
               return CreateVariantShader(cache->device, this, var);
             },
             variant);
-        cache->scheduler_.submit(c.first->second.get());
+        cache->scheduler_->submit(c.first->second.get());
       }
       return c.first->second.get();
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
 
 #ifdef MULLION_DEBUG
-    void *bytecode;
-    size_t bytecode_length;
-
-    virtual void dump() {
-      std::fstream dump_out;
-      dump_out.open("shader_dump_" + sha1_.string() + ".cso",
-                    std::ios::out | std::ios::binary);
-      if (dump_out) {
-        dump_out.write((char *)bytecode, bytecode_length);
-      }
-      dump_out.close();
-      WARN("shader dumped to ./shader_dump_" + sha1_.string() + ".cso");
+    void dump() final {
+      auto name = "shader_dump_" + sha1_.string() + ".cso";
+      std::ofstream out(name, std::ios::binary);
+      out.write(source_.bytes.data(), source_.bytes.size());
+      out.close();
+      if (out)
+        WARN("shader dumped to ./", name);
+      else
+        ERR("Failed to write shader to ./", name);
     }
 #else
     virtual void dump() {}
 #endif
-
-    virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &variant_digest) final {
-      auto reader = cache->scache_.getReader();
-      if (reader)
-        return reader.get(std::make_pair(sha1_, variant_digest));
-      return {};
-    };
-    virtual void update_cached_variant(Sha1Digest &variant_digest, WMT::DispatchData data) final {
-      auto writer = cache->scache_.getWriter();
-      if (writer)
-        writer.set(std::make_pair(sha1_, variant_digest), data);
-    }
-  };
-
-  class CachedInputLayout final : public InputLayout {
-  private:
-  public:
-    CachedInputLayout(
-        std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> &&attributes,
-        uint32_t input_slot_mask)
-        : attributes_(std::move(attributes)), input_slot_mask_(input_slot_mask) {
-      Sha1HashState h;
-      h.update(input_slot_mask);
-      h.update(attributes_.size());
-      for (auto &el : attributes_) {
-        h.update(el);
-      }
-      sha1_ = h.final();
-    }
-
-    virtual uint32_t input_slot_mask() final { return input_slot_mask_; }
-
-    virtual uint32_t input_layout_element(
-        MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **ppElements) final {
-      *ppElements = attributes_.data();
-      return attributes_.size();
-    }
-
-    virtual Sha1Digest &sha1() final { return sha1_; }
-
-    std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> attributes_;
-    Sha1Digest sha1_;
-    uint32_t input_slot_mask_;
   };
 
   ShaderCache& scache_;
@@ -194,7 +119,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   MTLD3D11Device *device;
   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
 
-  std::unordered_map<MTL_INPUT_LAYOUT_DESC, std::unique_ptr<CachedInputLayout>> input_layouts;
+  // the key owns its layout's elements. entries survive rehash and live until device teardown.
+  std::unordered_map<MTL_INPUT_LAYOUT_DESC, InputLayout> input_layouts;
   mullion::mutex mutex_ia_;
 
   StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>
@@ -204,19 +130,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
   mullion::shared_mutex mutex_shares;
 
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGraphicsPipeline>> pipelines_;
-  mullion::mutex mutex_;
+  template <typename Key, typename Pipeline> struct Pipelines {
+    std::unordered_map<Key, std::unique_ptr<Pipeline>> made;
+    mullion::mutex mutex;
+  };
+  Pipelines<MTL_GRAPHICS_PIPELINE_DESC, MTLCompiledGraphicsPipeline> graphics_;
+  Pipelines<ManagedShader, MTLCompiledComputePipeline> compute_;
 
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGeometryPipeline>> pipelines_gs_;
-  mullion::mutex mutex_gs_;
-
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledTessellationMeshPipeline>> pipelines_ts_;
-  mullion::mutex mutex_ts_;
-
-  std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
-  mullion::mutex mutex_cs_;
-
-  task_scheduler<ThreadpoolWork *> scheduler_;
+  // destroyed first, while every queued shader and pipeline is still alive.
+  std::once_flag start_compiler_;
+  std::optional<PipelineCompiler> scheduler_;
 
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
@@ -225,41 +148,30 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       std::shared_lock<mullion::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
     }
     // the reflection of a shader seen in an earlier process leaves its bytecode unparsed, until a variant of it has to
     // be converted
     ShaderReflection info;
-    sm50_shader_t sm50 = nullptr;
+    ShaderSource source;
     if (!scache_.getReflection(sha1, info)) {
-      sm50_error_t err;
+      SM50Error err;
       MTL_SHADER_REFLECTION reflection;
-      if (SM50Initialize(pBytecode, BytecodeLength, &sm50, &reflection, &err)) {
+      if (SM50Initialize(pBytecode, BytecodeLength, &source.parsed, &reflection, &err)) {
         ERR("Failed to initialize shader: ", SM50GetErrorMessageString(err));
-        SM50FreeError(err);
         return nullptr;
       }
-      info = ReadShaderReflection(sm50, reflection);
+      info = ReadShaderReflection(source.parsed, reflection);
       scache_.setReflection(sha1, info);
     }
-    auto shader = std::make_unique<CachedSM50Shader>(
-        this, sm50, sm50 ? std::string_view() : std::string_view((const char *)pBytecode, BytecodeLength), sha1,
-        std::move(info)
-    );
-    {
-      std::unique_lock<mullion::shared_mutex> lock(mutex_shares);
-      auto result = shaders_.find(sha1);
-      if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
-      }
-#ifdef MULLION_DEBUG
-      shader->bytecode = malloc(BytecodeLength);
-      shader->bytecode_length = BytecodeLength;
-      memcpy(shader->bytecode, pBytecode, BytecodeLength);
+#ifndef MULLION_DEBUG
+    if (!source.parsed)
 #endif
-      return shaders_.emplace(sha1, std::move(shader)).first->second.get();
-    }
+      source.bytes.assign(static_cast<const char *>(pBytecode), BytecodeLength);
+    auto shader = std::make_unique<CachedSM50Shader>(this, std::move(source), sha1, std::move(info));
+    std::unique_lock lock(mutex_shares);
+    return shaders_.try_emplace(sha1, std::move(shader)).first->second.get();
   }
 
   // the stage a container's code is of, which each Create call takes its own of (Wine's test_stream_output has a
@@ -312,14 +224,23 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return E_INVALIDARG;
     if (!ppShader)
       return S_FALSE;
+    // a draw requires a vertex shader and a dispatch requires a compute shader. start before publishing either,
+    // so a failed worker launch leaves no variant in the cache waiting for a compiler.
+    if constexpr (std::is_same_v<Interface, ID3D11VertexShader> || std::is_same_v<Interface, ID3D11ComputeShader>) {
+      try {
+        std::call_once(start_compiler_, [this] { scheduler_.emplace(); });
+      } catch (const std::bad_alloc &) {
+        return E_OUTOFMEMORY;
+      } catch (const MTLD3DError &error) {
+        ERR("Failed to start shader compiler: ", error.what());
+        return E_FAIL;
+      }
+    }
     *ppShader = ref(new Shader(device, managed_shader));
     // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading screen) instead
     // of at the first dispatch; the dispatch still waits for it, nothing is skipped
-    if constexpr (std::is_same_v<Interface, ID3D11ComputeShader>) {
-      MTLCompiledComputePipeline *pipeline;
-      MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
-      GetComputePipeline(&desc, &pipeline);
-    }
+    if constexpr (std::is_same_v<Interface, ID3D11ComputeShader>)
+      ComputePipeline(managed_shader);
     return S_OK;
   }
 
@@ -369,37 +290,37 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                          const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
                          UINT NumElements,
                          IMTLD3D11InputLayout **ppInputLayout, SIZE_T BytecodeLength) override {
-    std::lock_guard<mullion::mutex> lock(mutex_ia_);
-    std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
-    uint32_t num_metal_ia_elements;
-    HRESULT hr;
-    if (FAILED(hr = ExtractMTLInputLayoutElements(
-            device, pShaderBytecodeWithInputSignature, pInputElementDesc,
-            NumElements, buffer.data(), &num_metal_ia_elements))) {
+    MTL_INPUT_LAYOUT_DESC elements;
+    uint32_t slots;
+    HRESULT hr = ExtractInputLayout(
+        device->GetMTLDevice(), pShaderBytecodeWithInputSignature,
+        std::span(pInputElementDesc, NumElements), device->vertex_inputs.slots, elements, slots
+    );
+    if (FAILED(hr))
       return hr;
-    }
     if (!ppInputLayout)
       return S_FALSE;
-    buffer.resize(num_metal_ia_elements);
-    auto it = input_layouts.find(buffer);
-    if (it == input_layouts.end()) {
-      uint32_t input_slot_mask = 0;
-      for (auto &element : buffer) {
-        input_slot_mask |= (1 << element.Slot);
-      }
-      auto layout = std::make_unique<CachedInputLayout>(std::vector(buffer), input_slot_mask);
-      it = input_layouts.emplace(std::move(buffer), std::move(layout)).first;
+
+    std::lock_guard<mullion::mutex> lock(mutex_ia_);
+    auto [it, created] = input_layouts.try_emplace(std::move(elements));
+    if (created) {
+      const auto &key = it->first;
+      Sha1HashState h;
+      h.update(slots).update(key.size());
+      for (const auto &element : key)
+        h.update(element);
+      it->second = {key, slots, h.final()};
     }
-    *ppInputLayout = ref(new MTLD3D11InputLayout(device, it->second.get()));
-    if (PrewarmEnabled() && BytecodeLength) {
-      // The game passes the vertex shader's bytecode here: translate the variant that
-      // ordinary draws will ask for (no GS, rasterization on, no clip distances) in the background.
+    *ppInputLayout = ref(new MTLD3D11InputLayout(device, &it->second));
+    if (PrewarmEnabled() && scheduler_) {
+      // the application passes the vertex shader's bytecode here: the variant ordinary draws ask for (no geometry
+      // shader, rasterization on, no clip distances) is converted in the background
       auto sha1 = Sha1HashState::compute(pShaderBytecodeWithInputSignature, BytecodeLength);
       std::shared_lock lock(mutex_shares);
       if (auto vs = shaders_.find(sha1); vs != shaders_.end())
-        vs->second->get_shader(ShaderVariantVertex{it->second.get(), ~0u, false, false});
+        vs->second->get_shader(ShaderVariantVertex{&it->second, ~0u, false, false});
     }
-    return hr;
+    return S_OK;
   }
 
   HRESULT
@@ -438,44 +359,27 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return blend_states.CreateStateObject(pBlendDesc, ppBlendState);
   }
 
-  // the pipeline of `key`, made and queued for compile on its first ask. a graphics pipeline's description points at
-  // the map's key, which outlives the caller's
-  template <typename Key, typename Pipeline, typename Make>
+  // the pipeline of `key`, made and queued for compile on its first ask
+  template <typename Key, typename Pipeline>
   Pipeline *
-  GetOrMake(std::unordered_map<Key, std::unique_ptr<Pipeline>> &pipelines, mullion::mutex &mutex, const Key &key,
-            Make make) {
-    std::lock_guard lock(mutex);
-    auto it = pipelines.try_emplace(key, nullptr).first;
-    if (!it->second) {
-      it->second = make();
-      if constexpr (requires { it->second->description; })
-        it->second->description = &it->first;
-      scheduler_.submit(it->second.get());
+  GetOrMake(Pipelines<Key, Pipeline> &pipelines, const Key &key) {
+    std::lock_guard lock(pipelines.mutex);
+    auto &[kept, pipeline] = *pipelines.made.try_emplace(key).first;
+    if (!pipeline) {
+      pipeline = std::make_unique<Pipeline>(device, kept);
+      scheduler_->submit(pipeline.get());
     }
-    return it->second.get();
+    return pipeline.get();
   }
 
-  void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                           MTLCompiledGraphicsPipeline **ppPipeline) override {
-    *ppPipeline = GetOrMake(pipelines_, mutex_, *pDesc, [&] { return CreateGraphicsPipeline(device, pDesc); });
+  MTLCompiledGraphicsPipeline *
+  GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) override {
+    return GetOrMake(graphics_, desc);
   }
 
-  void GetGeometryPipeline(
-      MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-      MTLCompiledGeometryPipeline **ppPipeline) override {
-    *ppPipeline = GetOrMake(pipelines_gs_, mutex_gs_, *pDesc, [&] { return CreateGeometryPipeline(device, pDesc); });
-  }
-
-  void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                                   MTLCompiledTessellationMeshPipeline **ppPipeline) override {
-    *ppPipeline =
-        GetOrMake(pipelines_ts_, mutex_ts_, *pDesc, [&] { return CreateTessellationMeshPipeline(device, pDesc); });
-  }
-
-  void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
-                                  MTLCompiledComputePipeline **ppPipeline) override {
-    *ppPipeline = GetOrMake(pipelines_cs_, mutex_cs_, pDesc->ComputeShader,
-                            [&] { return CreateComputePipeline(device, pDesc->ComputeShader); });
+  MTLCompiledComputePipeline *
+  ComputePipeline(ManagedShader shader) override {
+    return GetOrMake(compute_, shader);
   }
 
 public:

@@ -1,10 +1,10 @@
 #include "com/com_pointer.hpp"
 #include "d3d11_device.hpp"
-#include "d3d11_texture.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_dynamic.hpp"
 #include "mullion_staging.hpp"
 #include "mullion_texture.hpp"
+#include "mullion_texture_info.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_enumerable.hpp"
 
@@ -55,13 +55,13 @@ public:
       subresources_(std::move(subresources)) {
     this->texture_ = std::move(u_texture);
   }
-  Rc<DynamicBuffer> dynamicTexture(UINT subresource, UINT *bytes_per_row,
+  DynamicBuffer *dynamicTexture(UINT subresource, UINT *bytes_per_row,
                                    UINT *bytes_per_depth) final {
     if (subresource < subresources_.size()) {
       auto &sub = subresources_[subresource];
       *bytes_per_row = sub.bytes_per_row;
       *bytes_per_depth = sub.bytes_per_depth;
-      return sub.dynamic;
+      return sub.dynamic.ptr();
     }
     return {};
   };
@@ -104,16 +104,13 @@ public:
 };
 
 template <typename tag>
-HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
-                                    const typename tag::DESC1 *pDesc,
-                                    const D3D11_SUBRESOURCE_DATA *pInitialData,
-                                    typename tag::COM_IMPL **ppTexture) {
-  WMTTextureInfo info{};
-  typename tag::DESC1 finalDesc;
-  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &info))) {
-    return E_INVALIDARG;
-  }
-
+HRESULT
+CreateDynamicTexture(
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
+) try {
+  const auto &finalDesc = described.desc;
+  const auto &info = described.info;
   std::vector<Subresource> subresources;
   for (auto &sub : EnumerateSubresources(finalDesc)) {
     uint32_t bpr, bpi, buf_len;
@@ -122,12 +119,11 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
     }
     Flags<BufferAllocationFlag> buffer_flags;
     buffer_flags.set(BufferAllocationFlag::CpuWriteCombined, BufferAllocationFlag::SuballocateFromOnePage);
-#ifdef __i386__
-    buffer_flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     Subresource subresource;
     subresource.buffer = new Buffer(buf_len, pDevice->GetMTLDevice());
     subresource.buffer->rename(subresource.buffer->allocate(buffer_flags));
+    if (!subresource.buffer->current()->buffer() || !subresource.buffer->current()->mappedMemory(0))
+      return E_OUTOFMEMORY;
     subresource.dynamic = new DynamicBuffer(subresource.buffer.ptr(), buffer_flags);
     subresource.bytes_per_row = bpr;
     subresource.bytes_per_depth = bpi;
@@ -142,17 +138,14 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
   MTL_DXGI_FORMAT_DESC format;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format);
-  if (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
-    MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format, 1);
-    auto chroma_info = info;
-    chroma_info.pixel_format = format.PixelFormat;
-    chroma_info.width /= format.SubsampleWidth;
-    chroma_info.height /= format.SubsampleHeight;
-    texture->chroma = new Texture(chroma_info, pDevice->GetMTLDevice());
-  }
+  if (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)
+    texture->chroma = new Texture(ChromaInfo(pDevice->GetMTLDevice(), finalDesc.Format, info), pDevice->GetMTLDevice());
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::GpuManaged);
   flags.set(TextureAllocationFlag::ShaderReadonly);
+  auto default_allocation = texture->allocate(flags);
+  if (!default_allocation->texture())
+    return E_OUTOFMEMORY;
   if (texture->chroma) {
     texture->chroma->rename(texture->chroma->allocate(flags));
     if (!texture->chroma->current()->texture())
@@ -166,39 +159,33 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
         );
       }
   }
-  if (pInitialData) {
-    auto default_allocation = texture->allocate(flags);
-    if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
-      for (auto sub : EnumerateSubresources(finalDesc)) {
-        auto &data = pInitialData[sub.SubresourceId];
-        pDevice->GetMullionDevice().queue().initializer.initWithData(
-            texture.ptr(), default_allocation.ptr(), sub.ArraySlice, sub.MipLevel, data.pSysMem,
-            data.SysMemPitch, data.SysMemSlicePitch, format.Flag
-        );
-      }
-    } else {
-      InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData);
+  if (pInitialData)
+    for (auto sub : EnumerateSubresources(finalDesc)) {
+      auto &data = pInitialData[sub.SubresourceId];
+      pDevice->GetMullionDevice().queue().initializer.initWithData(
+          texture.ptr(), default_allocation.ptr(), sub.ArraySlice, sub.MipLevel, data.pSysMem, data.SysMemPitch,
+          data.SysMemSlicePitch, format.Flag
+      );
     }
-    texture->rename(std::move(default_allocation));
-    *ppTexture =
-        reinterpret_cast<typename tag::COM_IMPL *>(
-          ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
-  } else {
-    texture->rename(texture->allocate(flags));
-    *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+  texture->rename(std::move(default_allocation));
+  *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
       ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
-  }
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 template HRESULT CreateDynamicTexture<tag_texture_1d>(
-    MTLD3D11Device *, const tag_texture_1d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_1d::COM_IMPL **
+    MTLD3D11Device *, const DescribedTexture<tag_texture_1d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_1d::COM_IMPL **
 );
 template HRESULT CreateDynamicTexture<tag_texture_2d>(
-    MTLD3D11Device *, const tag_texture_2d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_2d::COM_IMPL **
+    MTLD3D11Device *, const DescribedTexture<tag_texture_2d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_2d::COM_IMPL **
 );
 template HRESULT CreateDynamicTexture<tag_texture_3d>(
-    MTLD3D11Device *, const tag_texture_3d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_3d::COM_IMPL **
+    MTLD3D11Device *, const DescribedTexture<tag_texture_3d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_3d::COM_IMPL **
 );
 
 #pragma endregion

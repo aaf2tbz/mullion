@@ -16,15 +16,16 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <cstring>
 #include "com/com_pointer.hpp"
 #include "mullion_memory.hpp"
 #include "d3d11_device.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_dynamic.hpp"
 #include "mullion_format.hpp"
+#include "mullion_shared_texture.hpp"
 #include "d3d11_resource.hpp"
 #include "util_env.hpp"
-#include <random>
 
 namespace mullion {
 
@@ -36,7 +37,7 @@ namespace mullion {
 // that id and no kernel handle, resolves in any process of the session for as long as a buffer of the share lives
 // anywhere: "If no resource objects exist on any devices that refer to this resource, the handle is no longer
 // valid" (Microsoft Learn, IDXGIResource::GetSharedHandle). Shared textures work the same way
-// (d3d11_texture_device.cpp) and their handles carry the same marker bit.
+// (mullion_shared_texture.hpp) and their handles are of the same kind.
 //
 // Only a VR runtime needs this (SteamVR's compositor and its applications pass each other a frame's bookkeeping in
 // shared constant buffers), so it is on only with MULLION_METALVR (env::metalVR). Without it a buffer created
@@ -48,7 +49,6 @@ struct SharedBufferData {
 };
 
 static constexpr char shared_buffer_tag[16] = "MULLION_buffer";
-static constexpr uint64_t shared_buffer_handle_marker = uint64_t(1) << 30;
 // a view of a mapping starts on a multiple of the allocation granularity (MapViewOfFile, dwFileOffsetLow), which
 // is also a multiple of every page size a Metal buffer over the view has to be aligned to
 static constexpr uint64_t shared_buffer_granule = 65536;
@@ -81,6 +81,14 @@ struct BufferViewInfo {
   uint32_t viewElementWidth;
   uint32_t byteOffset;
   uint32_t byteWidth;
+
+  BufferSlice
+  slice() const {
+    return {.byteOffset = byteOffset,
+            .firstElement = viewElementOffset,
+            .byteLength = byteWidth,
+            .elementCount = viewElementWidth};
+  }
 };
 
 class D3D11Buffer : public TResourceBase<tag_buffer> {
@@ -91,6 +99,7 @@ private:
   uint64_t share_id_ = 0;
 
   Rc<DynamicBuffer> dynamic_;
+  VertexTable vertex_table_;
 
   using SRVBase = TResourceViewBase<tag_shader_resource_view<D3D11Buffer>>;
 
@@ -104,7 +113,7 @@ private:
         SRVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
       view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      slice_ = info.slice();
       subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
     }
 
@@ -122,7 +131,7 @@ private:
         UAVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
       view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      slice_ = info.slice();
       counter_ = std::move(counter);
       subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
     }
@@ -162,7 +171,6 @@ public:
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
     Flags<BufferAllocationFlag> flags;
-    // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
     if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
       flags.set(BufferAllocationFlag::GpuReadonly);
     if (pDesc->Usage == D3D11_USAGE_DEFAULT && pDesc->CPUAccessFlags) {
@@ -170,24 +178,29 @@ public:
         flags.set(BufferAllocationFlag::CpuWriteCombined);
     } else if (pDesc->Usage == D3D11_USAGE_DYNAMIC ||
         (pDesc->Usage == D3D11_USAGE_DEFAULT && !(pDesc->BindFlags & kD3D11OutputBindFlags))) {
-      if (!m_parent->IsTraced())
+      // Map exposes dynamic memory directly to the application's scalar and ordered stores.
+      if (pDesc->Usage == D3D11_USAGE_DEFAULT && !m_parent->IsTraced())
         flags.set(BufferAllocationFlag::CpuWriteCombined);
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
-#ifdef __i386__
-      flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     } else if (pInitialData || !(pDesc->BindFlags & kD3D11OutputBindFlags)) {
       flags.set(BufferAllocationFlag::GpuManaged);
     } else {
       flags.set(BufferAllocationFlag::GpuPrivate);
     }
     auto allocation = buffer_->allocate(flags);
+    if (!allocation->buffer())
+      throw std::bad_alloc();
     auto &initializer = device->GetMullionDevice().queue().initializer;
     if (pInitialData) {
       allocation->updateContents(0, pInitialData->pSysMem, pDesc->ByteWidth);
     } else if (flags.test(BufferAllocationFlag::GpuPrivate)) {
       initializer.initWithZero(allocation.ptr(), 0, buffer_->length());
     }
+#ifdef __i386__
+    else if (mappable_default_) {
+      std::memset(allocation->mappedMemory(0), 0, pDesc->ByteWidth);
+    }
+#endif
     auto _ = buffer_->rename(std::move(allocation));
     D3D11_ASSERT(_.ptr() == nullptr);
     structured = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
@@ -213,15 +226,19 @@ public:
       return TResourceBase<tag_buffer>::GetSharedHandle(pSharedHandle);
     if (!pSharedHandle)
       return E_INVALIDARG;
-    *pSharedHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(share_id_ | shared_buffer_handle_marker));
+    *pSharedHandle = LegacyShareHandle(share_id_);
     return S_OK;
   }
 
-  Rc<DynamicBuffer>
+  DynamicBuffer *
   dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) override {
     *pBufferLength = desc.ByteWidth;
     *pBindFlags = desc.BindFlags;
-    return dynamic_;
+    return dynamic_.ptr();
+  }
+  VertexTable *
+  immutableVertexTable() final {
+    return desc.Usage == D3D11_USAGE_IMMUTABLE ? &vertex_table_ : nullptr;
   }
   Buffer *
   defaultMappableBuffer(UINT &byte_width) final {
@@ -388,26 +405,10 @@ CreateSharedBuffer(
     ID3D11Buffer **ppBuffer
 ) {
   const uint64_t length = align(uint64_t(pDesc->ByteWidth), shared_buffer_granule);
-  const uint64_t size = shared_buffer_granule + length;
-  std::random_device rd;
-  std::mt19937_64 gen(rd());
-  HANDLE mapping = nullptr;
-  uint64_t id = 0;
-  // an id is 30 random bits: one already in use anywhere in the session is drawn again
-  for (int attempt = 0; attempt < 8 && !mapping; attempt++) {
-    id = gen() & (shared_buffer_handle_marker - 1);
-    char name[64];
-    SharedBufferName(id, name);
-    mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(size >> 32), DWORD(size), name);
-    if (mapping && GetLastError() == ERROR_ALREADY_EXISTS) {
-      CloseHandle(mapping);
-      mapping = nullptr;
-    }
-  }
-  if (!mapping) {
-    ERR("D3D11Buffer: Failed to create a shared buffer's mapping: ", GetLastError());
+  uint64_t id;
+  HANDLE mapping = CreateShareObject(SharedBufferName, shared_buffer_granule + length, id);
+  if (!mapping)
     return E_OUTOFMEMORY;
-  }
   auto *data = static_cast<SharedBufferData *>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(SharedBufferData)));
   if (!data) {
     ERR("D3D11Buffer: Failed to write a shared buffer's identity: ", GetLastError());
@@ -436,7 +437,7 @@ HRESULT
 CreateBuffer(
     MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
     ID3D11Buffer **ppBuffer
-) {
+) try {
   // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
   if (!memory::Admit(pDevice->GetMTLDevice(), [&] { return uint64_t(pDesc->ByteWidth); }))
     return E_OUTOFMEMORY;
@@ -446,13 +447,15 @@ CreateBuffer(
     return CreateSharedBuffer(pDevice, pDesc, pInitialData, ppBuffer);
   *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new D3D11Buffer(pDesc, pInitialData, pDevice)));
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 HRESULT
 ImportSharedBuffer(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppBuffer) {
-  if (!env::metalVR() || !(uint64_t(uintptr_t(hResource)) & shared_buffer_handle_marker))
+  const uint64_t id = LegacyShareId(hResource);
+  if (!env::metalVR() || !id)
     return DXGI_ERROR_NOT_FOUND;
-  const uint64_t id = uint64_t(uintptr_t(hResource)) & (shared_buffer_handle_marker - 1);
   char name[64];
   SharedBufferName(id, name);
   HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);

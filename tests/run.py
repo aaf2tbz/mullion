@@ -20,27 +20,55 @@ import hashlib
 import json
 import os
 import re
+import runpy
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 # what a test's last word and exit status make of it (tests/*/..._test.hpp)
 RESULTS = {"passed": 0, "skipped": 77}
-# a runner that is told to end ends as one that is interrupted: through its finally clauses. its threads start no
-# more tests and stop waiting for the machine's lock, or the process would wait for them (alone)
-ENDING = threading.Event()
 
 
-def end(*_):
-    ENDING.set()
-    sys.exit("ended")
+# Python runs signal handlers on the main thread. it can be joining the very worker that needs to stop waiting.
+class Termination:
+    def __init__(self):
+        self.listen()
+        os.register_at_fork(after_in_child=self.after_fork)
+
+    def after_fork(self):
+        # macOS closed the queue. drop its Python owner before the descriptor can be reused.
+        del self.signals
+        self.listen()
+
+    def listen(self):
+        self.ended = False
+        self.waiting = None
+        self.signals = select.kqueue()
+        self.signals.control([select.kevent(signal.SIGTERM, filter=select.KQ_FILTER_SIGNAL, flags=select.KQ_EV_ADD)], 0)
+
+    def end(self, *_):
+        self.ended = True
+        # raising out of join can end the interpreter before the worker removes its waiting marker
+        if self.waiting is None:
+            sys.exit("ended")
+
+    def wait(self, seconds):
+        if not self.ended and self.signals.control(None, 1, seconds):
+            self.ended = True
+        return self.ended
+
+    def is_set(self):
+        return self.ended
 
 
-signal.signal(signal.SIGTERM, end)
+ENDING = Termination()
+signal.signal(signal.SIGTERM, ENDING.end)
 # `kill -USR1 <pid>` writes where each of the runner's threads is to its output, which a runner that stops moving is
 # read by: no debugger is attached to a process here (12-05: a conformance run sat 23 minutes on a test that had ended)
 faulthandler.register(signal.SIGUSR1, all_threads=True)
@@ -81,9 +109,9 @@ def libraries(builds):
     """the libraries a Wine takes from the builds, the first build that has one giving it: unix ones, then PE ones"""
     unix, pe = {}, {}
     for build in builds:
-        for path in sorted(build.glob("src/*/unix/*.so")):
+        for path in sorted(build.glob("src/*/unix/[!.]*.so")):
             unix.setdefault(path.name, path)
-        for path in sorted(build.glob("src/*/*.dll")):
+        for path in sorted(build.glob("src/*/[!.]*.dll")):
             pe.setdefault(path.name, path)
     return unix, pe
 
@@ -112,29 +140,47 @@ def builtin(pe):
 RUNTIMES = ("mullion", "dxmt")
 
 
-def install(wine, prefix, unix, pe):
-    windows = prefix / "drive_c" / "windows"
+def install_files(files):
+    # clone a directory's batch on APFS. a failed copy must not truncate an installed library.
+    batches = {}
+    for target, source in files.items():
+        batches.setdefault(target.parent, {})[source] = target
+    for folder, batch in batches.items():
+        with tempfile.TemporaryDirectory(dir=folder) as stage:
+            subprocess.run(["/bin/cp", "-cp" if sys.platform == "darwin" else "-p", *batch, stage], check=True)
+            for source, target in batch.items():
+                (Path(stage) / source.name).replace(target)
+
+
+def install(wine, prefix, unix, dlls):
     runtimes = [wine / "lib" / name for name in RUNTIMES if (wine / "lib" / name).is_dir()]
-    # a library of an architecture the Wine runs no programs of has nowhere to go (an arm64 build in an x86_64 Wine)
-    runs = machines(wine / "bin" / "wine")
-    for path in pe.values():
-        if machine(path) not in runs:
-            continue
-        # a 32-bit library's system directory in a 64-bit prefix is syswow64
-        wow64 = windows / "syswow64"
-        shutil.copy2(path, wow64 if machine(path) == "i386" and wow64.is_dir() else windows / "system32")
+    copies = {}
+    lib = wine / "lib" / "wine"
+    for path, kind in dlls.items():
+        directory = lib / f"{kind}-windows"
+        copies[system(prefix, kind) / path.name] = path
         if builtin(path):
-            shutil.copy2(path, wine / "lib" / "wine" / f"{machine(path)}-windows")
+            copies[directory / path.name] = path
             for runtime in runtimes:
-                if (runtime / f"{machine(path)}-windows" / path.name).exists():
-                    shutil.copy2(path, runtime / f"{machine(path)}-windows")
+                target = runtime / directory.name / path.name
+                if target.exists():
+                    copies[target] = path
         if path.stem + ".so" in unix:
             # a WoW64 Wine runs a 32-bit library's unix side as the host's, from the one unix directory it has
-            own = wine / "lib" / "wine" / f"{machine(path)}-unix"
-            shutil.copy2(unix[path.stem + ".so"], own if own.is_dir() else next((wine / "lib" / "wine").glob("*-unix")))
+            own = lib / f"{kind}-unix"
+            if not own.is_dir() and kind == "i386":
+                hosts = [p for p in lib.glob("*-unix") if p.is_dir()]
+                if len(hosts) == 1:
+                    own = hosts[0]
+            if not own.is_dir():
+                sys.exit(f"cannot locate a unique Unix runtime for {path.name} ({kind}) in {lib}")
+            library = unix[path.stem + ".so"]
+            copies[own / library.name] = library
             for runtime in runtimes:
-                for theirs in runtime.glob(f"*-unix/{path.stem}.so"):
-                    shutil.copy2(unix[path.stem + ".so"], theirs)
+                theirs = runtime / own.name / library.name
+                if theirs.is_file():
+                    copies[theirs] = library
+    install_files(copies)
 
 
 def clone(wine, to):
@@ -167,7 +213,8 @@ def clone(wine, to):
 # (src/d3d12/d3d12_command_queue.cpp, src/mullion/mullion_command_queue.cpp), a rule of Metal's validation broken
 # (Metal's debug layer), a shader's access that Metal's shader validation refused, which it reports and fills with zeros
 # while the command buffer still completes (VALIDATION), a message to an Objective-C object that was freed (ZOMBIES)
-FAULTS = ("Device error", "failed assertion", "Invalid Metal usage", "message sent to deallocated instance")
+FAULTS = ("Device error", "failed assertion", "Invalid Metal usage", "message sent to deallocated instance",
+          "MTLResourceUsage flags mismatch or missing")
 # Metal's API and shader validation, with the shader's reports on stderr, in the test's log (metalvalidation(1))
 VALIDATION = {"MTL_DEBUG_LAYER": "1", "MTL_SHADER_VALIDATION": "1", "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1"}
 # --validate-shaders: shader validation alone, a fraction of the API validation's cost, for the tests of one shader
@@ -267,30 +314,37 @@ def alone():
         if lock and not HOLDERS.kept:
             asking = Path(lock + ".waiting", str(os.getpid()))
             asking.parent.mkdir(exist_ok=True)
-            asking.touch()
-            while True:
-                # the guard is never removed: publication and takeover must lock the same inode, including shell users
-                with open(lock + ".guard", "a") as guard:
-                    fcntl.flock(guard, fcntl.LOCK_EX)
-                    if urgent or (not waiting(lock + ".urgent") and first(asking)):
-                        try:
-                            os.mkdir(lock)
-                            Path(lock, "pid").write_text(str(os.getpid()))
-                            asking.unlink(missing_ok=True)
-                            break
-                        except FileExistsError:
-                            try:
-                                os.kill(int(Path(lock, "pid").read_text()), 0)
-                            except (ProcessLookupError, FileNotFoundError, ValueError):
-                                shutil.rmtree(lock, ignore_errors=True)
-                # a look every 5 s, and at once when the run is told to end
-                if ENDING.wait(5):
-                    asking.unlink(missing_ok=True)
+            try:
+                ENDING.waiting = asking
+                if ENDING.is_set():
                     sys.exit("ended")
+                asking.touch()
+                while True:
+                    # the guard is never removed: publication and takeover must lock the same inode, including shell users
+                    with open(lock + ".guard", "a") as guard:
+                        fcntl.flock(guard, fcntl.LOCK_EX)
+                        if urgent or (not waiting(lock + ".urgent") and first(asking)):
+                            try:
+                                os.mkdir(lock)
+                                Path(lock, "pid").write_text(str(os.getpid()))
+                                break
+                            except FileExistsError:
+                                try:
+                                    os.kill(int(Path(lock, "pid").read_text()), 0)
+                                except (ProcessLookupError, FileNotFoundError, ValueError):
+                                    shutil.rmtree(lock, ignore_errors=True)
+                    # a look every 5 s, and at once when the run is told to end
+                    if ENDING.wait(5):
+                        sys.exit("ended")
+            finally:
+                asking.unlink(missing_ok=True)
+                ENDING.waiting = None
             HOLDERS.kept, HOLDERS.since = True, time.monotonic()
             # a lock kept past the last test goes with the run, however it ends but killed
             if not hasattr(alone, "leaving"):
                 alone.leaving = atexit.register(lambda: HOLDERS.kept and owned(lock) and let_go(lock))
+            if ENDING.is_set():
+                sys.exit("ended")
         HOLDERS.count += 1
     try:
         yield
@@ -349,27 +403,35 @@ def peaks():
         return {}
 
 
+class NotStarted(SystemExit):
+    """a caller that expects a process exit status must stop before interpreting the log"""
+
+
 def admitted(peak):
     """whether a test that took `peak` may start beside the tests running: the free memory holds it and what those may
     still grow by to their own peaks, with the machine at the normal pressure level after. a test never measured starts
-    alone, and nothing starts beside it or before it; one alone starts whatever it took"""
+    alone, and nothing starts beside it or before it"""
     reserved = ADMITTED.reserved
     if peak is None:
         return not reserved
     if ADMITTED.lone or None in reserved.values():
         return False
-    return not reserved or available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
+    if not reserved:
+        if peak and peak > (free := available()):
+            raise NotStarted(f"not started, measured peak {peak} bytes, {free} bytes available")
+        return True
+    return available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
 
 
-def finish(command, env, seconds, log, cwd=None):
-    """runs the command with its output in the log: its exit status, or None when it outlived its time. a GPU test on
+def finish(command, env, seconds, log, cwd=None, *, peak_key=None):
+    """return exit status (None on timeout) and seconds from launch, excluding admission and diagnostics. a GPU test on
     a machine short of memory can take the machine down with it, and so can tests that grow together after they
     started: a test starts only where the free memory holds the most it took when it last ran here (PEAKS) beside
     what the tests running may still grow by, and one never measured runs alone. nothing starts at a pressure level
     above normal (the kernel's, 1 when normal), and the test waits for that up to PATIENCE seconds, not while it has
     the machine's lock; once the machine is short of memory all the same, the running test that holds the most ends,
     and fails with that said"""
-    key = measured(command, env)
+    key = peak_key if peak_key is not None else measured(command, env)
     peak = peaks().get(key)
     with ADMITTED:
         ADMITTED.lone += peak is None
@@ -382,15 +444,17 @@ def finish(command, env, seconds, log, cwd=None):
                 if start:
                     ADMITTED.lone -= peak is None
                     out = open(log, "wb")
-                    end = time.monotonic() + seconds
+                    # Wine can trace between two writes of a single printf, even inside the test's verdict.
+                    trace = tempfile.TemporaryFile(dir=log.parent)
+                    started = time.monotonic()
                     # the test runs on this lock: one that runs tests itself must not wait for it
                     process = subprocess.Popen(
                         command, env={k: v for k, v in env.items() if k != "MULLION_TEST_LOCK"}, cwd=cwd, stdin=subprocess.DEVNULL,
-                        stdout=out, stderr=subprocess.STDOUT, start_new_session=True
+                        stdout=out, stderr=trace, start_new_session=True
                     )
                     ADMITTED.reserved[process.pid] = peak
             if start:
-                with out:
+                with out, trace:
                     RUNNING.add(process.pid)
                     taken = 0
                     # the test and what it started, which nothing else is in the session of, do not outlive their time
@@ -398,12 +462,12 @@ def finish(command, env, seconds, log, cwd=None):
                     try:
                         # a test whose GPU work failed, or that called a result wrong, has failed: once it is also
                         # quiet, nothing waits for it
-                        while time.monotonic() < end:
+                        while time.monotonic() - started < seconds:
                             # a runner told to end stops its test with it: one left running would hold the GPU
                             if ENDING.is_set():
                                 sys.exit("ended")
                             try:
-                                return process.wait(1)
+                                return process.wait(1), time.monotonic() - started
                             except subprocess.TimeoutExpired:
                                 taken = max(taken, footprint(process.pid))
                                 level = pressure()
@@ -414,13 +478,16 @@ def finish(command, env, seconds, log, cwd=None):
                                             with open(log, "a") as note:
                                                 note.write(f"failed: ended at the kernel's memory pressure level {level}, "
                                                            "holding the most memory of the tests running\n")
-                                            return process.wait()
-                                if time.time() - log.stat().st_mtime > QUIET:
+                                            return process.wait(), time.monotonic() - started
+                                info = os.fstat(trace.fileno())
+                                if time.time() - max(log.stat().st_mtime, info.st_mtime) > QUIET:
                                     lines = log.read_text(errors="replace").splitlines()
+                                    lines += os.pread(trace.fileno(), info.st_size, 0).decode(errors="replace").splitlines()
                                     if faults(lines) or any(line.startswith("wrong: ") for line in lines):
                                         break
+                        elapsed = time.monotonic() - started
                         where(command, env, process, log)
-                        return None
+                        return None, elapsed
                     finally:
                         RUNNING.discard(process.pid)
                         if process.poll() is None:
@@ -435,6 +502,11 @@ def finish(command, env, seconds, log, cwd=None):
                             PEAKS.with_suffix(f".{os.getpid()}").write_text(json.dumps(known, indent=0, sort_keys=True))
                             PEAKS.with_suffix(f".{os.getpid()}").replace(PEAKS)
                             ADMITTED.notify_all()
+                        if trace.seek(0, os.SEEK_END):
+                            trace.seek(0)
+                            if out.seek(0, os.SEEK_END):
+                                out.write(b"\n")
+                            shutil.copyfileobj(trace, out)
         pressed += 10 * (not calm)
         if pressed > PATIENCE:
             with ADMITTED:
@@ -521,24 +593,36 @@ def faults(lines):
 def run(command, env, seconds, log, cwd=None, host=False):
     """the command's verdict, and what it said last. a test of the host's own is meson's, which judges it by its exit
     status: where it says no result, that is its verdict"""
-    started = time.monotonic()
-    status = finish(command, env, seconds, log, cwd)
+    try:
+        status, elapsed = finish(command, env, seconds, log, cwd)
+    except NotStarted as error:
+        log.write_text(f"failed: {error}\n")
+        return "failed", f"failed: {error}", 0
     lines = [line for line in log.read_text(errors="replace").splitlines() if line.strip()]
     if status is None:
-        return "failed", f"still running after {time.monotonic() - started:.0f} s: {lines[-1] if lines else 'nothing'}", time.monotonic() - started
+        return "failed", f"still running after {elapsed:.0f} s: {lines[-1] if lines else 'nothing'}", elapsed
     # a test's result is the last line that starts with one
     said = next((line for line in reversed(lines) if line.split(":")[0] in (*RESULTS, "failed")), "")
     word = said.split(":")[0]
     if host and not said and status in RESULTS.values():
         word = next(word for word, code in RESULTS.items() if code == status)
         said = lines[-1] if lines else word
-    # a result read while the GPU's work had failed is no result: the readback may hold what an earlier pass left
-    if word == "passed" and faults(lines):
-        return "failed", f"said '{said}' after: {faults(lines)[0]}", time.monotonic() - started
-    if RESULTS.get(word) == status:
-        return word, said, time.monotonic() - started
-    last = lines[-1] if lines else "nothing"
-    return "failed", said if word == "failed" else f"exit status {status} after: {last}", time.monotonic() - started
+    if RESULTS.get(word) == status or (word == "failed" and status == 1):
+        # a readback after a device fault may hold what an earlier pass left, even when it looks wrong
+        if word != "skipped" and (errors := faults(lines)):
+            # a binding error can repeat per dispatch while all pixels and the process return success
+            if word == "passed" and errors[0].startswith("Invalid Metal usage: ") and len(set(errors)) == 1:
+                return "failed", f"exit status 0 after: Metal validation: {errors[0]}", elapsed
+            return "failed", f"said '{said}' after: {errors[0]}", elapsed
+        return word, said, elapsed
+    last = said or (lines[-1] if lines else "nothing")
+    # an assertion in a Metal call ends at the Wine thunk. keep the diagnostic that preceded the thunk's own assertion.
+    if status == 3 and not said and len(lines) >= 4 and last.startswith('Assertion failed: !status && "unix call failed"'):
+        header, detail, end = lines[-4:-1]
+        title = re.fullmatch(r"\w+:\d+: failed assertion `(.+)", header)
+        if title and end == "'" and faults(lines) == [header]:
+            last = f"Metal validation: {title[1]}: {detail}"
+    return "failed", f"exit status {status} after: {last}", elapsed
 
 
 def arguments(parser):
@@ -572,35 +656,50 @@ def system(prefix, kind):
     return windows / "syswow64" if kind == "i386" and (windows / "syswow64").is_dir() else windows / "system32"
 
 
-def compilers(prefix, kind):
+@functools.cache
+def arm64x_reader():
+    check = Path(__file__).resolve().parents[1] / ".github" / "check-arm64x.py"
+    return runpy.run_path(str(check))["is_arm64x"]
+
+
+def compatible(path, arch, kind, arm):
+    return arch == kind or (arm and arch == "aarch64" and kind == "x86_64" and arm64x_reader()(path))
+
+
+def compilers(prefix, kind, arm):
     """the compilers the prefix has for programs of a machine: Microsoft's of that machine, never Wine's own, which
     compiles fewer of the tests' shaders"""
-    return {name for name in COMPILERS for path in [system(prefix, kind) / name]
-            if path.is_file() and machine(path) == kind and not builtin(path)}
+    def present(name):
+        path = system(prefix, kind) / name
+        return path.is_file() and compatible(path, machine(path), kind, arm) and not builtin(path)
+    return {name for name in COMPILERS if present(name) and (name != "dxcompiler.dll" or present("dxil.dll"))}
 
 
-def install_compilers(source, wine, prefix, replace):
+def install_compilers(source, wine, prefix, replace, programs=()):
     """Microsoft's compilers found under source (and DXC's dxil.dll) into the prefix's system directories, each by its
-    machine: those the Wine runs natively, 64-bit in system32 and i386 in syswow64. without replace only what the
-    prefix lacks"""
+    machine. arm64 and emulated x64 programs share system32. without replace only what the prefix lacks"""
     windows = prefix / "drive_c" / "windows"
     ntdll = windows / "system32" / "ntdll.dll"
     native = machine(ntdll) if ntdll.is_file() else (
         "aarch64" if (wine / "lib" / "wine" / "aarch64-windows").is_dir() else "x86_64")
-    kinds = {native}
-    if (windows / "syswow64").is_dir():
-        kinds.add("i386")
+    primary = "x86_64" if native == "aarch64" and "x86_64" in programs and "aarch64" not in programs else native
+    selected = {}
     for path in sorted(source.rglob("*.dll")):
         name = path.name.lower()
         if name not in (*COMPILERS, "dxil.dll"):
             continue
-        kind = machine(path)
-        if not kind or kind not in kinds:
+        arch = machine(path)
+        kind = "i386" if arch == "i386" and (windows / "syswow64").is_dir() else primary
+        if not compatible(path, arch, kind, native == "aarch64"):
             continue
         target = system(prefix, kind) / name
-        if replace or not target.is_file() or machine(target) != kind or builtin(target):
-            shutil.copy2(path, target)
-
+        if target not in selected or arch == native:
+            selected[target] = path, kind
+    copies = {}
+    for target, (path, kind) in selected.items():
+        if replace or not target.is_file() or not compatible(target, machine(target), kind, native == "aarch64") or builtin(target):
+            copies[target] = path
+    install_files(copies)
 
 
 @functools.cache
@@ -653,7 +752,9 @@ def loaded(program, pe, wine):
     """the build's PE libraries a program loads, and those they load, also through the Wine's own (Wine's d3d10_1.dll
     loads the build's d3d10core.dll): each that a library it reaches names"""
     paths = {path.name.lower(): path for path in pe.values()}
-    own = wine / "lib" / "wine" / f"{machine(program)}-windows"
+    lib = wine / "lib" / "wine"
+    kind = machine(program)
+    own = lib / ("aarch64-windows" if kind == "x86_64" and (lib / "aarch64-windows").is_dir() else f"{kind}-windows")
     found, todo = set(), [program]
     while todo:
         for name in held(todo.pop()) - found:
@@ -676,7 +777,7 @@ def identity(path):
             for file in sorted(path.rglob("*")) if file.is_file()]
 
 
-def kept(test, env, pe, unix, prefix, wine, outside):
+def kept(test, env, pe, unix, prefix, wine, outside, emulator=None):
     """where a test's result is kept: the hash of its program, its arguments and settings with the files and
     directories they name, the build's libraries it loads with their unix sides, the compilers it uses, and what is
     outside the build (outside). None for a test that names a path that is not there: what it reads is not known"""
@@ -693,15 +794,26 @@ def kept(test, env, pe, unix, prefix, wine, outside):
         if path and not path.exists():
             return None
         named.append(identity(path) if path else value)
-    parts = [outside, named, libraries, [(name, digest(system(prefix, machine(program)) / name)) for name in sorted(needs(test))]]
+    compilers = needs(test)
+    if "dxcompiler.dll" in compilers:
+        compilers.add("dxil.dll")
+    directory = system(prefix, machine(program))
+    parts = [outside, named, libraries, [(name, digest(directory / name)) for name in sorted(compilers)]]
+    if emulator:
+        parts.append((emulator.name, digest(emulator)))
     return CACHE / (hashlib.sha256(json.dumps(parts).encode()).hexdigest() + ".json")
+
+
+def wine_root(binary):
+    # bin/wine can point inside wine.app. the libraries belong to the installation we invoked.
+    return binary.parent.parent
 
 
 def outside(binary, repeat, installed):
     """what a test's result depends on outside the build: this runner, the Wine (each file's size and time) but for
     the build's libraries installed in it, which a test's key holds as it loads them, the configuration file the
     libraries read from the directory the tests run in, the macOS and the GPU, and how many times each test runs"""
-    wine = binary.resolve().parent.parent
+    wine = wine_root(binary)
     files = [(str(path.relative_to(wine)), path.stat().st_size, path.stat().st_mtime_ns)
              for path in sorted((wine / "lib" / "wine").rglob("*")) if path.is_file() and path.name not in installed]
     configuration = [(name, digest(name)) for name in ("mullion.conf", "dxmt.conf") if Path(name).is_file()]
@@ -723,20 +835,30 @@ def killed(process, binary):
     process.check_returncode()
 
 
-def machines(binary):
-    """the architectures of Windows programs a Wine runs: its own, and with an arm64 Wine x86_64 and i386 programs
-    when it has FEX (xtajit64.dll, and xtajit.dll in a WoW64 Wine) to emulate them"""
+def machines(binary, env, programs):
+    """the architectures a Wine runs, each with its emulator from the 64-bit registry or None for native code"""
     if binary is None:
-        return set()
-    lib = binary.resolve().parent.parent / "lib" / "wine"
-    own = {path.name.split("-")[0] for path in lib.glob("*-windows")}
-    if "aarch64" in own:
-        if not (lib / "aarch64-windows" / "xtajit64.dll").exists():
-            own.discard("x86_64")
-        else:
-            own.add("x86_64")
-        if not ((lib / "aarch64-windows" / "xtajit.dll").exists() or (lib / "i386-windows" / "xtajit.dll").exists()):
-            own.discard("i386")
+        return {}
+    lib = wine_root(binary) / "lib" / "wine"
+    own = {path.name.split("-")[0]: None for path in lib.glob("*-windows")}
+    if "aarch64" not in own:
+        return own
+    system32 = system(Path(env["WINEPREFIX"]), "aarch64")
+    for kind, key, fallback in (("x86_64", "amd64", "xtajit64.dll"), ("i386", "x86", "xtajit.dll")):
+        if kind not in programs or kind == "i386" and kind not in own:
+            continue
+        with alone():
+            query = subprocess.run([binary, "reg", "query", rf"HKLM\Software\Microsoft\Wow64\{key}", "/ve", "/reg:64"],
+                                   env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        if query.returncode not in (0, 1):
+            killed(query, binary)
+        value = re.search(rb"\bREG_SZ\s+([^\r\n]+)", query.stdout)
+        module = os.fsdecode(value[1].strip()) if value else fallback
+        own.pop(kind, None)
+        for directory in (system32, lib / "aarch64-windows"):
+            if (directory / module).is_file():
+                own[kind] = directory / module
+                break
     return own
 
 
@@ -748,19 +870,42 @@ def cloned(args):
     return args.wine
 
 
+def release_turn():
+    # the next stage can wait for this Wine while its new owner waits for our GPU turn.
+    lock = os.environ.get("MULLION_TEST_LOCK")
+    with HOLDERS:
+        if hasattr(alone, "marker"):
+            alone.marker.unlink(missing_ok=True)
+            del alone.marker
+        if lock and HOLDERS.kept and owned(lock):
+            let_go(lock)
+
+
 @contextlib.contextmanager
 def session(args):
     """keep a Wine's installed libraries unchanged until its tests finish, even between GPU turns"""
-    cloned(args)
-    wine = args.wine.resolve().stat()
-    directory = Path("/tmp") / f"mullion-tests-{os.getuid()}"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    if directory.stat().st_uid != os.getuid():
-        raise PermissionError(f"test lock directory is not owned by this user: {directory}")
-    path = directory / f"wine-{wine.st_dev}-{wine.st_ino}.lock"
-    with open(path, "a") as lock:
+    # aliases of the installation share its inode even with different temporary directories.
+    with contextlib.ExitStack() as lifetime:
+        lock = os.open(cloned(args), os.O_RDONLY | os.O_DIRECTORY)
+        lifetime.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield environment(args)
+        lifetime.callback(release_turn)
+        builds, binary, base = environment(args)
+        if not getattr(args, "benchmark", False):
+            if binary and (wine_root(binary) / "lib/wine/aarch64-windows").is_dir():
+                # after a GPU queue wait Wine can restart wineboot under zombies, which faults after fork on macOS.
+                # keep one plain client until the runner closes its stdin, even if the runner itself dies.
+                with alone():
+                    client = lifetime.enter_context(subprocess.Popen(
+                        [binary, "cmd.exe", "/d"], env=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                    ))
+                    if not select.select([client.stdout], [], [], QUIET)[0]:
+                        client.terminate()
+                        raise subprocess.TimeoutExpired(client.args, QUIET)
+                    if not client.stdout.read(1):
+                        raise Unusable(f"{binary}: cmd ended before its prompt")
+            base.update(ZOMBIES)
+        yield builds, binary, base
 
 
 def as_family(base, family):
@@ -782,10 +927,7 @@ def environment(args):
     base.setdefault("MULLION_CONFIG", COMPLETE)
     # and what is not reported by default is: format list casting (src/d3d12/d3d12_device.cpp, OPTIONS12)
     base.setdefault("MULLION_D3D12_FORMAT_CASTING", "1")
-    if getattr(args, "benchmark", False):
-        base.pop("NSZombieEnabled", None)
-    else:
-        base.update(ZOMBIES)
+    base.pop("NSZombieEnabled", None)
     base.pop("MULLION_D3D12_METAL4", None)
     # the build's libraries in place of the Wine's own, Microsoft's shader compiler the prefix has (a test whose
     # compiler the prefix lacks is not run: own), and no installer or debugger that asks in a dialog
@@ -809,23 +951,33 @@ def environment(args):
     binary = wine / "bin" / "wine"
     # a Wine macOS will not run runs no test of Windows: the host's own tests still run
     try:
-        if not (prefix / "drive_c").exists():
-            killed(subprocess.run([binary, "wineboot", "-u"], env=base, stdin=subprocess.DEVNULL), binary)
-        # a display mode a test asks for is Wine's to give (win32u, sysparams.c), never the machine's display's: in
-        # every prefix, as one made before the runner set this changes the real display
-        killed(subprocess.run([binary, "reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "EmulateModeset", "/d", "Y",
-                               "/f"], env=base, stdin=subprocess.DEVNULL), binary)
+        if not args.no_install:
+            # check before wineboot: an x64 test can run on either Wine even when none of the requested DLLs fit
+            lib = wine / "lib" / "wine"
+            dlls = {path: machine(path) for path in pe.values()}
+            for path, kind in dlls.items():
+                if kind == "x86_64" and (lib / "aarch64-windows").is_dir():
+                    raise Unusable(f"{path}: use the arm64 build's libraries with an arm64 Wine")
+                if not kind or not (lib / f"{kind}-windows").is_dir():
+                    raise Unusable(f"{path}: {wine} cannot install {kind} libraries")
+        with alone():
+            if not (prefix / "drive_c").exists():
+                killed(subprocess.run([binary, "wineboot", "-u"], env=base, stdin=subprocess.DEVNULL), binary)
+            # a display mode a test asks for is Wine's to give (win32u, sysparams.c), never the machine's display's: in
+            # every prefix, as one made before the runner set this changes the real display
+            killed(subprocess.run([binary, "reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "EmulateModeset", "/d", "Y",
+                                   "/f"], env=base, stdin=subprocess.DEVNULL), binary)
     except Unusable as reason:
         print(f"{reason}\n", flush=True)
         return builds, None, base
     if not args.no_install:
-        install(wine, prefix, unix, pe)
+        install(wine, prefix, unix, dlls)
     # what --compilers names replaces the prefix's; the build's tests-compilers (tests/compilers.py), then the Wine's
     # own copies (MetalSharp's share/wine/shadercompilers), give what the prefix lacks
     chosen = getattr(args, "compilers", None)
     for source in [chosen] if chosen else [builds[0] / "tests-compilers", wine / "share" / "wine" / "shadercompilers"]:
         if source.is_dir():
-            install_compilers(source, wine, prefix, replace=chosen is not None)
+            install_compilers(source, wine, prefix, replace=chosen is not None, programs=getattr(args, "programs", ()))
     WHERE.update(tool=[binary, *sorted(path for build in builds for path in build.glob("tests/*/where.exe"))][:2],
                  files={path.name.lower(): path for path in pe.values()},
                  symbolizer=functools.cache(lambda: symbolizer(builds)))
@@ -856,6 +1008,12 @@ def signature(said, log):
     said = re.sub(r"^still running after \d+ s:.*", "still running", said)
     wrong = sorted({line for line in log.read_text(errors="replace").splitlines() if line.startswith("wrong: ")})
     return said + (f" [{hashlib.sha256(chr(10).join(wrong).encode()).hexdigest()[:8]}]" if wrong else "")
+
+
+def wrong_result(said):
+    """a test that reached a wrong result, as opposed to a compiler, setup or process failure"""
+    return bool(re.match(r"failed: (?:wrong\b|(?:[1-9]\d* checks, )?[1-9]\d* "
+                         r"(?:wrong\b|mismatch(?:es|ing)\b|of [1-9]\d* (?:reads|checks|pipelines)\b.* wrong\b))", said))
 
 
 def known(path=None):
@@ -901,6 +1059,8 @@ def chosen(args):
     # meson runs a test in its build directory unless it names another
     for t in declared:
         t["workdir"] = t.get("workdir") or str(build)
+        if t["cmd"][0].endswith(".exe"):
+            t["cmd"][0] = str(build / t["cmd"][0])
     # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
     # front end as their first argument (needs)
     def named(t, name):
@@ -917,6 +1077,7 @@ def chosen(args):
     missing = [t["cmd"][0] for t in tests if not Path(t["cmd"][0]).exists()]
     if missing or not tests:
         sys.exit("not built: " + ", ".join(missing) if missing else "no such test")
+    args.programs = {machine(program) for program in {t["cmd"][0] for t in tests if t["cmd"][0].endswith(".exe")}}
     return tests
 
 
@@ -938,7 +1099,7 @@ def own(args, tests, builds, binary, base):
     # run arm64 programs (one macOS ends, or an x86_64 Wine) still runs every test that needs none. so is one whose
     # shader compiler the prefix lacks for its architecture: a missing compiler is missing coverage (docs/TESTING.md,
     # section 4)
-    runs = machines(binary)
+    runs = machines(binary, base, getattr(args, "programs", ()))
     present = {}
     not_run = {}
     for test in tests:
@@ -949,7 +1110,7 @@ def own(args, tests, builds, binary, base):
                                          else "no Wine runs here")
                 continue
             if kind not in present:
-                present[kind] = compilers(Path(base["WINEPREFIX"]), kind)
+                present[kind] = compilers(Path(base["WINEPREFIX"]), kind, "aarch64" in runs)
             missing = needs(test) - present[kind]
             if missing:
                 not_run[test["name"]] = (f"the prefix has no Microsoft {' or '.join(COMPILERS[name] for name in sorted(missing))} "
@@ -959,7 +1120,7 @@ def own(args, tests, builds, binary, base):
     # a benchmark's numbers are its result, and a test of the host's own is not of the Wine's libraries: neither is kept
     keeping = binary is not None and not getattr(args, "benchmark", False)
     beyond = outside(binary, args.repeat, set(unix) | {path.name for path in pe.values()}) if keeping else None
-    wine = binary.resolve().parent.parent if binary else None
+    wine = wine_root(binary) if binary else None
     for old in CACHE.glob("*.json") if keeping else ():
         if time.time() - old.stat().st_mtime > 30 * 24 * 3600:
             old.unlink(missing_ok=True)
@@ -971,7 +1132,9 @@ def own(args, tests, builds, binary, base):
         native = not test["cmd"][0].endswith(".exe")
         command = test["cmd"] if native else [binary] + test["cmd"]
         test_env = dict(env, **test["env"])
-        where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond) if keeping and not native else None
+        where = None
+        if keeping and not native:
+            where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond, runs[machine(command[1])])
         if where and not again and not getattr(args, "fresh", False) and where.is_file():
             verdict, said = results[key] = tuple(json.loads(where.read_text()))
             reused.append(where)

@@ -19,22 +19,14 @@
 #pragma once
 #include "d3d12.h"
 #include "mullion_buffer.hpp"
+#include "mullion_clear_regions.hpp"
 #include "mullion_texture.hpp"
 #include <bit>
 #include <cstdint>
 
-#if UINTPTR_MAX == 0xffffffffffffffffULL
-#define MULLION_USE_EMBEDDED_HEAP_POINTER
-#endif
-
 namespace mullion {
 
 struct EMBEDDED_DESCRIPTOR_HANDLE {
-#ifndef MULLION_USE_EMBEDDED_HEAP_POINTER
-  SIZE_T Tag        : 5;
-  SIZE_T Descriptor : 20;
-  SIZE_T Heap       : 7;
-#else
   // a heap is aligned to a page and a user address has 47 bits, which leaves the heap's bits; consecutive
   // descriptors' handles differ in the bits above the low ones, and the descriptor's index has the rest
   static constexpr unsigned kIncrementBits = 5, kAddressBits = 47,
@@ -55,7 +47,6 @@ struct EMBEDDED_DESCRIPTOR_HANDLE {
     Heap = (SIZE_T)heap >> (kAddressBits - kHeapBits);
     Descriptor = index;
   }
-#endif
 
   EMBEDDED_DESCRIPTOR_HANDLE(D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
     union {
@@ -91,11 +82,6 @@ enum class ShaderVisibleDescriptorType {
   SRVBuffer,
 };
 
-struct SRVTextureCPUStorage {
-  Texture *texture = nullptr;
-  TextureViewKey view{};
-};
-
 struct UAVTextureCPUStorage {
   Texture *texture = nullptr;
   TextureViewKey view{};
@@ -104,35 +90,30 @@ struct UAVTextureCPUStorage {
 };
 
 struct UAVTexelBufferCPUStorage {
-  Buffer *buffer = nullptr;
-  BufferViewKey view{};
-  BufferSlice slice{};
-};
+  Buffer *buffer;
+  uint64_t firstElement;
+  UINT elementCount;
+  uint32_t viewIndex;
 
-using SRVTexelBufferCPUStorage = UAVTexelBufferCPUStorage;
-
-struct CBVCommonStorage {
-  uint64_t address = 0;
-  uint64_t size = 0;
+  // typed buffer descriptors always come from Buffer::createView
+  BufferViewKey
+  view() const {
+    return {viewIndex, std::nullopt};
+  }
 };
 
 struct UAVBufferCPUStorage {
-  Buffer *buffer = nullptr;
-  BufferSlice slice{};
+  Buffer *buffer;
+  BufferClearRange range;
 };
 
-using SRVBufferCPUStorage = UAVBufferCPUStorage;
-
+// only UAV clears read CPU metadata. copies of all other views use the shader's own descriptor.
 struct ShaderVisibleDescriptorCPUStorage {
   ShaderVisibleDescriptorType type;
   union {
-    SRVTextureCPUStorage SRVTexture;
-    CBVCommonStorage ConstantBuffer;
     UAVTextureCPUStorage UAVTexture;
     UAVTexelBufferCPUStorage UAVTexelBuffer;
     UAVBufferCPUStorage UAVBuffer;
-    SRVTexelBufferCPUStorage SRVTexelBuffer;
-    SRVBufferCPUStorage SRVBuffer;
   };
 
   ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}
@@ -159,7 +140,7 @@ public:
   virtual HRESULT AddUnorderedAccessView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
 
   virtual HRESULT AddUnorderedAccessView(
-      UINT Index, Buffer *UAVBuffer, BufferSlice Slice, Buffer *Counter, UINT CounterOffsetInBytes
+      UINT Index, Buffer *UAVBuffer, BufferClearRange Range, Buffer *Counter, UINT CounterOffsetInBytes
   ) = 0;
 
   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
@@ -171,10 +152,6 @@ public:
   virtual HRESULT AddUnorderedAccessView(UINT Index, D3D12_UNORDERED_ACCESS_VIEW_DESC const *pDesc) = 0;
 
   virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
-
-  // a buffer SRV's GPU address, from its offset on, as the view was made (MULLION_D3D12_UPLOAD_CHECK, which keeps
-  // them): read without the buffer, which may be gone from a descriptor no shader reads any more. 0 without
-  virtual uint64_t GetCheckedAddress(UINT Index) = 0;
 };
 
 class alignas(MULLION_PAGE_SIZE) MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {

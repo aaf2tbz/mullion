@@ -1,283 +1,168 @@
 #include "d3d9_swapchain.hpp"
-#include "d3d9_surface.hpp"
+#include "d3d9_device.hpp"
+
+// the Windows SDK's D3D9Ex present flags are missing in MinGW.
+#ifndef D3DPRESENT_FORCEIMMEDIATE
+#define D3DPRESENT_FORCEIMMEDIATE 0x00000100L
+#endif
 
 namespace mullion::d3d9 {
 
-const IID IID_IMTLD3D9PresentSource = {0x9d0f1c62, 0x3b57, 0x4c8e, {0x8a, 0x41, 0x2c, 0xd5, 0x6e, 0x90, 0x14, 0x7b}};
-
-void
-FrontBuffer9::capture(ID3D11Texture2D *shown) {
-  if (!shown)
-    return;
-  ComPtr<ID3D11Device> device;
-  ComPtr<ID3D11DeviceContext> context;
-  shown->GetDevice(&device);
-  if (!device)
-    return;
-  device->GetImmediateContext(&context);
-  D3D11_TEXTURE2D_DESC desc{};
-  shown->GetDesc(&desc);
-  if (copy_) {
-    D3D11_TEXTURE2D_DESC have{};
-    copy_->GetDesc(&have);
-    if (have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format)
-      copy_.Reset();
-  }
-  if (!copy_) {
-    D3D11_TEXTURE2D_DESC copy_desc{};
-    copy_desc.Width = desc.Width;
-    copy_desc.Height = desc.Height;
-    copy_desc.MipLevels = 1;
-    copy_desc.ArraySize = 1;
-    copy_desc.Format = desc.Format;
-    copy_desc.SampleDesc.Count = 1;
-    copy_desc.Usage = D3D11_USAGE_DEFAULT;
-    if (FAILED(device->CreateTexture2D(&copy_desc, nullptr, &copy_)))
-      return;
-  }
-  context->CopyResource(copy_.Get(), shown);
+static D3DGAMMARAMP identity_ramp() {
+  D3DGAMMARAMP ramp;
+  for (UINT i = 0; i < std::size(ramp.red); i++)
+    ramp.red[i] = ramp.green[i] = ramp.blue[i] = WORD(i * 0x101);
+  return ramp;
 }
 
-HRESULT
-FrontBuffer9::read(ID3D11DeviceContext *context, D3DFORMAT format, IDirect3DSurface9 *destination) {
-  if (!copy_ || !destination || !context)
-    return D3DERR_INVALIDCALL;
-  ComPtr<IMTLD3D9Surface> target;
-  if (FAILED(destination->QueryInterface(IID_IMTLD3D9Surface, reinterpret_cast<void **>(target.GetAddressOf()))) ||
-      !target->lockable() || target->depth_stencil())
-    return D3DERR_INVALIDCALL;
-  D3D11_TEXTURE2D_DESC source_desc{}, target_desc{};
-  copy_->GetDesc(&source_desc);
-  target->texture()->GetDesc(&target_desc);
-  if (source_desc.Format != target_desc.Format)
-    return D3DERR_INVALIDCALL;
-  // the display is larger than a window's chain, or smaller: the rows and columns both have are the ones copied
-  const D3D11_BOX box{0, 0, 0, std::min(source_desc.Width, target_desc.Width),
-                      std::min(source_desc.Height, target_desc.Height), 1};
-  context->CopySubresourceRegion(target->texture(), 0, 0, 0, 0, copy_.Get(), 0, &box);
+MTLD3D9SwapChain::MTLD3D9SwapChain(MTLD3D9Device &device, bool additional)
+    : device_(device), device_ref_(&device, additional), ramp_(identity_ramp()) {
+  if (!additional)
+    set_implicit();
+}
 
-  // an X8R8G8B8 frame carries no alpha, and the display's front buffer is opaque: the surface asked for is A8R8G8B8
-  D3DSURFACE_DESC destination_desc{};
-  if (format == D3DFMT_X8R8G8B8 && SUCCEEDED(destination->GetDesc(&destination_desc)) &&
-      destination_desc.Format == D3DFMT_A8R8G8B8) {
-    D3DLOCKED_RECT locked{};
-    if (SUCCEEDED(destination->LockRect(&locked, nullptr, 0))) {
-      for (UINT y = 0; y < box.bottom; y++) {
-        unsigned char *row = static_cast<unsigned char *>(locked.pBits) + (size_t)y * locked.Pitch;
-        for (UINT x = 0; x < box.right; x++)
-          row[x * 4 + 3] = 0xFF;
-      }
-      destination->UnlockRect();
-    }
+MTLD3D9SwapChain::~MTLD3D9SwapChain() {
+  if (!implicit())
+    std::erase(device_.additional_chains_, this);
+  release_buffers();
+}
+
+void MTLD3D9SwapChain::on_implicit_acquire() { device_.AddRef(); }
+void MTLD3D9SwapChain::on_implicit_release() { device_.Release(); }
+
+bool MTLD3D9SwapChain::held_buffers() const {
+  return std::any_of(buffers_.begin(), buffers_.end(), [](const auto &s) { return s && s->public_references(); });
+}
+
+void MTLD3D9SwapChain::release_buffers() {
+  for (auto &surface : buffers_) {
+    if (!surface)
+      continue;
+    device_.unbind_surface(surface.get());
+    if (surface->public_references())
+      surface.release()->detach_as_orphan();
   }
+  buffers_.clear();
+  presentation_target_.Reset();
+  window_view_.Reset();
+  present_count_ = 0;
+}
+
+void MTLD3D9SwapChain::set_gamma_ramp(const D3DGAMMARAMP &ramp) {
+  ramp_ = ramp;
+  gamma_.reset();
+  // applications also write the identity as i << 8
+  auto identity = [](const WORD(&curve)[256]) {
+    return std::all_of(std::begin(curve), std::end(curve), [&](const WORD &w) { return w >> 8 == &w - curve; });
+  };
+  if (identity(ramp.red) && identity(ramp.green) && identity(ramp.blue))
+    return;
+  gamma_ = std::make_unique<MullionGammaRamp>();
+  gamma_->version = ++gamma_version_;
+  // a ramp has 256 entries over the range the presenter's points cover
+  auto spread = [](const WORD(&curve)[256], float(&points)[MULLION_GAMMA_CP_COUNT]) {
+    for (UINT i = 0; i < std::size(points); i++) {
+      const float at = float(i) * (std::size(curve) - 1) / (std::size(points) - 1);
+      const UINT low = UINT(at), high = std::min<UINT>(low + 1, std::size(curve) - 1);
+      points[i] = (curve[low] + (float(curve[high]) - curve[low]) * (at - low)) / 0xffff;
+    }
+  };
+  spread(ramp.red, gamma_->red);
+  spread(ramp.green, gamma_->green);
+  spread(ramp.blue, gamma_->blue);
+}
+
+HRESULT MTLD3D9SwapChain::ensure_buffer(UINT index) {
+  if (!dxgi_)
+    return D3DERR_DEVICELOST;
+  if (buffers_.empty())
+    buffers_.resize(parameters_.BackBufferCount);
+  if (buffers_[index])
+    return S_OK;
+
+  const bool msaa = parameters_.MultiSampleType != D3DMULTISAMPLE_NONE;
+  const bool copy = parameters_.SwapEffect == D3DSWAPEFFECT_COPY;
+  ComPtr<ID3D11Texture2D> texture;
+  if (msaa || copy) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = parameters_.BackBufferWidth;
+    desc.Height = parameters_.BackBufferHeight;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = to_dxgi_format(parameters_.BackBufferFormat);
+    desc.SampleDesc.Count = msaa ? UINT(parameters_.MultiSampleType) : 1;
+    desc.SampleDesc.Quality = parameters_.MultiSampleQuality;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | (copy ? D3D11_BIND_SHADER_RESOURCE : 0);
+    if (HRESULT hr = device_.d3d11_device_->CreateTexture2D(&desc, nullptr, &texture); FAILED(hr))
+      return hr;
+    if (!index) {
+      if (HRESULT hr = dxgi_->GetBuffer(0, IID_PPV_ARGS(&presentation_target_)); FAILED(hr))
+        return hr;
+    }
+  } else if (HRESULT hr = dxgi_->GetBuffer(index, IID_PPV_ARGS(&texture)); FAILED(hr)) {
+    return hr;
+  }
+  auto &surface = buffers_[index];
+  surface = std::make_unique<MTLD3D9Surface>(
+      &device_, texture, parameters_.BackBufferFormat, D3DPOOL_DEFAULT,
+      (parameters_.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER) != 0, device_.context_, D3DUSAGE_RENDERTARGET,
+      false, nullptr, 0, static_cast<IDirect3DSwapChain9 *>(this), 0, true
+  );
+  surface->set_implicit();
   return S_OK;
 }
 
-MTLD3D9AdditionalPresent::~MTLD3D9AdditionalPresent() {
-  for (auto &buffer : buffers_) {
-    if (buffer) {
-      buffer->destroy_implicit();
-      buffer.Detach();
-    }
+HRESULT MTLD3D9SwapChain::copy_to_front(const RECT *source, const RECT *destination, HWND window) {
+  auto *back = buffers_[0].get();
+  auto *context = device_.context_.Get();
+  if (parameters_.MultiSampleType != D3DMULTISAMPLE_NONE) {
+    context->ResolveSubresource(presentation_target_.Get(), 0, back->texture(), 0,
+                                to_dxgi_format(parameters_.BackBufferFormat));
+    // a multisampled chain is D3DSWAPEFFECT_DISCARD's, so its samples need no store
+    device_.context1_->DiscardResource(back->texture());
+    return S_OK;
   }
-}
+  if (!source && !destination) {
+    context->CopyResource(presentation_target_.Get(), back->texture());
+    return S_OK;
+  }
 
-HRESULT
-MTLD3D9AdditionalPresent::init(
-    ID3D11Device *device, ID3D11DeviceContext *context, IDXGIFactory2 *factory, HWND window,
-    D3DPRESENT_PARAMETERS &parameters, IDirect3DDevice9 *owner
-) {
-  if (!device || !context || !factory || !window || !parameters.Windowed || !IsWindow(window))
-    return D3DERR_INVALIDCALL;
-  if (parameters.MultiSampleType != D3DMULTISAMPLE_NONE || parameters.SwapEffect != D3DSWAPEFFECT_DISCARD)
-    return D3DERR_INVALIDCALL;
-  const DXGI_FORMAT format = to_dxgi_format(
-      parameters.BackBufferFormat == D3DFMT_UNKNOWN ? D3DFMT_X8R8G8B8 : parameters.BackBufferFormat
-  );
-  if (format == DXGI_FORMAT_UNKNOWN)
-    return D3DERR_INVALIDCALL;
-  UINT width = parameters.BackBufferWidth, height = parameters.BackBufferHeight;
-  if (!width || !height) {
-    RECT client{};
+  const RECT bounds{0, 0, LONG(parameters_.BackBufferWidth), LONG(parameters_.BackBufferHeight)};
+  RECT dst = bounds;
+  if (destination) {
+    RECT client, clipped;
     if (!GetClientRect(window, &client))
       return D3DERR_INVALIDCALL;
-    if (!width)
-      width = (UINT)(client.right - client.left);
-    if (!height)
-      height = (UINT)(client.bottom - client.top);
+    if (!IntersectRect(&clipped, destination, &client))
+      return S_OK;
+    dst = {MulDiv(clipped.left, bounds.right, client.right), MulDiv(clipped.top, bounds.bottom, client.bottom),
+           MulDiv(clipped.right, bounds.right, client.right), MulDiv(clipped.bottom, bounds.bottom, client.bottom)};
+    if (IsRectEmpty(&dst))
+      return S_OK;
   }
-  // D3D9's count is the number of back buffers the application may address; a flip chain needs at least two to turn
-  // between, so a count of one is a chain of two whose second buffer is not the application's
-  const UINT count = std::max<UINT>(parameters.BackBufferCount, 1);
-  DXGI_SWAP_CHAIN_DESC1 desc{};
-  desc.Width = width;
-  desc.Height = height;
-  desc.Format = format;
-  desc.SampleDesc.Count = 1;
-  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  // a DXGI flip chain keeps 2 to 16 buffers; D3D9's own count stays what the application asked for
-  desc.BufferCount = std::min<UINT>(std::max<UINT>(count, 2), 16);
-  desc.Scaling = DXGI_SCALING_STRETCH;
-  desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-  desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-  HWND present_window = window;
-  HRESULT hr = factory->CreateSwapChainForHwnd(device, present_window, &desc, nullptr, nullptr, &chain_);
-  if (FAILED(hr)) {
-    // A window may already own a flip-model chain (the device's implicit one). D3D9 still allows an additional
-    // swapchain on that window; a bitblt chain is the second presentation path DXGI offers there, and it keeps as
-    // many buffers as the application asked for.
-    ERR_ONCE("D3D9: additional flip swapchain creation failed: 0x", std::hex, hr);
-    desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    desc.BufferCount = std::min<UINT>(count, 16);
-    hr = factory->CreateSwapChainForHwnd(device, present_window, &desc, nullptr, nullptr, &chain_);
+
+  MTLD3D9Surface front(&device_, presentation_target_, parameters_.BackBufferFormat, D3DPOOL_DEFAULT, false,
+                       device_.context_, D3DUSAGE_RENDERTARGET);
+  return device_.StretchRect(back, source, &front, &dst, D3DTEXF_LINEAR);
+}
+
+// a present shows buffer zero and moves the buffers after it up, which the DXGI chain does for the buffers it has. a
+// buffer past the last one the application asked for holds nothing to move
+HRESULT MTLD3D9SwapChain::rotate_multisampled() {
+  UINT last = UINT(buffers_.size()) - 1;
+  while (last && !buffers_[last])
+    last--;
+  if (!last)
+    return S_OK;
+  for (UINT at = 1; at <= last; at++) {
+    if (HRESULT hr = ensure_buffer(at); FAILED(hr))
+      return hr;
+    buffers_[at - 1]->swap_texture(*buffers_[at]);
   }
-  if (FAILED(hr)) {
-    // DXGI: one swap chain per HWND. D3D9 CreateAdditionalSwapChain still succeeds on the device window: bind a
-    // private proxy of the same client size (same approach as the implicit chain when the focus HWND is taken).
-    static ATOM proxy_class = 0;
-    if (!proxy_class) {
-      WNDCLASSEXW wc{};
-      wc.cbSize = sizeof(wc);
-      wc.lpfnWndProc = DefWindowProcW;
-      wc.hInstance = GetModuleHandleW(nullptr);
-      wc.lpszClassName = L"MullionD3D9AdditionalSwapProxy";
-      proxy_class = RegisterClassExW(&wc);
-    }
-    RECT client{0, 0, (LONG)desc.Width, (LONG)desc.Height};
-    AdjustWindowRectEx(&client, WS_POPUP, FALSE, 0);
-    HWND proxy = CreateWindowExW(
-        0, L"MullionD3D9AdditionalSwapProxy", L"", WS_POPUP, 0, 0, client.right - client.left,
-        client.bottom - client.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr
-    );
-    if (!proxy) {
-      ERR_ONCE("D3D9: additional swapchain creation failed: 0x", std::hex, hr);
-      return D3DERR_NOTAVAILABLE;
-    }
-    present_window = proxy;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    desc.BufferCount = std::min<UINT>(std::max<UINT>(count, 2), 16);
-    hr = factory->CreateSwapChainForHwnd(device, present_window, &desc, nullptr, nullptr, &chain_);
-    if (FAILED(hr)) {
-      desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-      desc.BufferCount = std::min<UINT>(count, 16);
-      hr = factory->CreateSwapChainForHwnd(device, present_window, &desc, nullptr, nullptr, &chain_);
-    }
-    if (FAILED(hr)) {
-      DestroyWindow(proxy);
-      ERR_ONCE("D3D9: additional swapchain creation failed: 0x", std::hex, hr);
-      return D3DERR_NOTAVAILABLE;
-    }
-  }
-  DXGI_SWAP_CHAIN_DESC1 created{};
-  chain_->GetDesc1(&created);
-  parameters.BackBufferWidth = created.Width;
-  parameters.BackBufferHeight = created.Height;
-  // the present parameters D3D9 reports are the application's count (at least one), not the two buffers a flip chain
-  // keeps (Wine's device test: a chain made with 0 reports 1)
-  parameters.BackBufferCount = count;
-  parameters.BackBufferFormat =
-      parameters.BackBufferFormat == D3DFMT_UNKNOWN ? D3DFMT_X8R8G8B8 : parameters.BackBufferFormat;
-  parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
-  context_ = context;
-  window_ = present_window;
-  owner_ = owner;
-  format_ = parameters.BackBufferFormat;
-  D3D11_TEXTURE2D_DESC buffer_desc{};
-  buffer_desc.Width = created.Width;
-  buffer_desc.Height = created.Height;
-  buffer_desc.MipLevels = 1;
-  buffer_desc.ArraySize = 1;
-  buffer_desc.Format = created.Format;
-  buffer_desc.SampleDesc.Count = 1;
-  buffer_desc.Usage = D3D11_USAGE_DEFAULT;
-  buffer_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-  buffers_.resize(count);
-  for (UINT at = 0; at < count; at++) {
-    ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(device->CreateTexture2D(&buffer_desc, nullptr, &texture)))
-      return D3DERR_INVALIDCALL;
-    buffers_[at].Attach(new MTLD3D9Surface(
-        owner, texture, parameters.BackBufferFormat, D3DPOOL_DEFAULT, false, context, D3DUSAGE_RENDERTARGET
-    ));
-  }
+  for (UINT at = 0; at < device_.render_target_count_; at++)
+    if (auto *target = device_.render_target_objects_[at])
+      device_.render_target_views_[at] = device_.surface_render_view(target);
+  device_.state_.render().invalidate(RenderState::Binding::Targets);
   return S_OK;
-}
-
-HRESULT
-MTLD3D9AdditionalPresent::front_buffer_data(IDirect3DSurface9 *destination) {
-  return front_.read(context_.Get(), format_, destination);
-}
-
-HRESULT
-MTLD3D9AdditionalPresent::present(const RECT *source, const RECT *, HWND window, const RGNDATA *, DWORD) {
-  if (!chain_)
-    return D3DERR_INVALIDCALL;
-  if (window && window != window_ && !IsWindow(window))
-    return D3DERR_INVALIDCALL;
-  context_->Flush();
-  DXGI_PRESENT_PARAMETERS dirty{};
-  RECT rect{};
-  if (source) {
-    rect = *source;
-    dirty.DirtyRectsCount = 1;
-    dirty.pDirtyRects = &rect;
-  }
-  // The frame that is shown: the chain's current back buffer, which is buffer 0, copied into the DXGI chain's buffer 0
-  // (wined3d_present presents swapchain->back_buffers[0]). Which buffers the application asked for, and in what order,
-  // does not choose it. The copy is made every time rather than only when buffer 0 was named, because a flip chain's
-  // DXGI buffer 0 is the next one to present
-  if (!buffers_.empty() && buffers_[0]) {
-    ComPtr<ID3D11Texture2D> shown;
-    if (FAILED(chain_->GetBuffer(0, IID_PPV_ARGS(&shown))))
-      return D3DERR_INVALIDCALL;
-    context_->CopyResource(shown.Get(), buffers_[0]->texture());
-    // kept for GetFrontBufferData
-    front_.capture(shown.Get());
-  }
-  HRESULT hr = chain_->Present1(0, 0, source ? &dirty : nullptr);
-  if (FAILED(hr))
-    return (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) ? D3DERR_DEVICELOST : D3DERR_INVALIDCALL;
-  return S_OK;
-}
-
-HRESULT
-MTLD3D9AdditionalPresent::back_buffer(UINT index, IDirect3DSurface9 **surface) {
-  if (!surface || index >= buffers_.size() || !buffers_[index])
-    return D3DERR_INVALIDCALL;
-  *surface = buffers_[index].Get();
-  (*surface)->AddRef();
-  return S_OK;
-}
-
-HRESULT
-MTLD3D9AdditionalPresent::display_mode(D3DDISPLAYMODE *mode) {
-  if (!mode || !owner_)
-    return D3DERR_INVALIDCALL;
-  ComPtr<IDirect3D9> d3d;
-  if (FAILED(owner_->GetDirect3D(&d3d)))
-    return D3DERR_INVALIDCALL;
-  return d3d->GetAdapterDisplayMode(0, mode);
-}
-
-MTLD3D9SwapChain::MTLD3D9SwapChain(IDirect3DDevice9 *device, IMTLD3D9PresentSource *source,
-                                   const D3DPRESENT_PARAMETERS &parameters,
-                                   std::unique_ptr<MTLD3D9AdditionalPresent> additional, bool extended)
-    : device_(device), device_ref_(device, additional != nullptr), source_(source),
-      additional_(std::move(additional)), parameters_(parameters), extended_(extended) {
-  if (additional_) {
-    source_ = additional_.get();
-    // an additional chain's back buffers are implicit children of the chain: they start at reference count 0, name
-    // the chain as GetContainer, and take/drop one device reference across 0↔1 (Wine's test_refcount)
-    for (UINT at = 0; at < additional_->buffer_count(); at++) {
-      if (MTLD3D9Surface *buffer = additional_->buffer_at(at)) {
-        buffer->set_container_borrowed(static_cast<IDirect3DSwapChain9 *>(this));
-        buffer->set_implicit();
-      }
-    }
-  } else {
-    // the device's implicit chain starts at reference count 0, and the device frees it with itself
-    set_implicit();
-  }
 }
 
 HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::QueryInterface(REFIID riid, void **object) {
@@ -289,7 +174,7 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::QueryInterface(REFIID riid, void **o
     AddRef();
     return S_OK;
   }
-  if (riid == __uuidof(IDirect3DSwapChain9Ex) && extended_) {
+  if (riid == __uuidof(IDirect3DSwapChain9Ex) && device_.extended_) {
     *object = static_cast<IDirect3DSwapChain9Ex *>(this);
     AddRef();
     return S_OK;
@@ -299,52 +184,99 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::QueryInterface(REFIID riid, void **o
 
 HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::Present(const RECT *source, const RECT *destination, HWND window,
                                                     const RGNDATA *dirty, DWORD flags) {
-  const HRESULT hr = source_->present(source, destination, window, dirty, flags);
-  if (SUCCEEDED(hr))
-    present_count_++;
-  return hr;
+  if (HRESULT hr = device_.lost_reason(); FAILED(hr))
+    return hr;
+  if ((source || destination || dirty) && parameters_.SwapEffect != D3DSWAPEFFECT_COPY)
+    return D3DERR_INVALIDCALL;
+  const bool flipex = parameters_.SwapEffect == D3DSWAPEFFECT_FLIPEX;
+  if (window && flipex)
+    return D3DERR_INVALIDCALL;
+  if (flags & ~(D3DPRESENT_DONOTWAIT | D3DPRESENT_LINEAR_CONTENT | (flipex ? D3DPRESENT_FORCEIMMEDIATE : 0)))
+    return D3DERR_INVALIDCALL;
+  if (HRESULT hr = ensure_buffer(0); FAILED(hr))
+    return hr;
+  if (device_.in_scene_ && (device_.render_targets_[0] == buffers_[0].get() ||
+                            (!device_.render_targets_[0] && implicit())))
+    return D3DERR_INVALIDCALL;
+  auto *chain = dxgi_.Get();
+  if (window && window != parameters_.hDeviceWindow) {
+    HWND current = nullptr;
+    if (window_view_)
+      window_view_->GetHwnd(&current);
+    if (window != current) {
+      ComPtr<IMTLD3D11SwapChain> view;
+      if (HRESULT hr = dxgi_->CreateWindowView(window, &view); FAILED(hr))
+        return hr == DXGI_ERROR_INVALID_CALL ? D3DERR_INVALIDCALL : hr;
+      window_view_ = std::move(view);
+    }
+    chain = window_view_.Get();
+  }
+  const UINT interval = flags & D3DPRESENT_FORCEIMMEDIATE ? 0 : to_sync_interval(parameters_.PresentationInterval);
+  const UINT wait = flags & D3DPRESENT_DONOTWAIT ? DXGI_PRESENT_DO_NOT_WAIT : 0;
+  // asked before the frame's buffers are resolved and discarded: a refused present is made again with them
+  if (wait && chain->Present1(interval, DXGI_PRESENT_TEST | wait, nullptr) == DXGI_ERROR_WAS_STILL_DRAWING)
+    return D3DERR_WASSTILLDRAWING;
+  // before the resolve, while the pass that drew the depth is the last one and can still leave out its store
+  if (auto *depth = device_.depth_stencil_; implicit() && depth && depth->undefined_after_present())
+    device_.context1_->DiscardResource(depth->texture());
+  if (presentation_target_) {
+    if (HRESULT hr = copy_to_front(source, destination, window ? window : parameters_.hDeviceWindow); FAILED(hr))
+      return hr;
+  }
+  // D3DCAPS2_FULLSCREENGAMMA: a windowed chain keeps its ramp and is shown without
+  // D3DPRESENT_LINEAR_CONTENT: ignored in full screen, and for back buffers other than X8R8G8B8
+  chain->SetPresentation(
+      parameters_.Windowed ? nullptr : gamma_.get(),
+      flags & D3DPRESENT_LINEAR_CONTENT && parameters_.Windowed && parameters_.BackBufferFormat == D3DFMT_X8R8G8B8
+  );
+  HRESULT hr = chain->Present1(interval, wait, nullptr);
+  if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+    return D3DERR_WASSTILLDRAWING;
+  if (FAILED(hr))
+    return (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) ? D3DERR_DEVICELOST : D3DERR_INVALIDCALL;
+  if (!presentation_target_ && (parameters_.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER))
+    for (const auto &surface : buffers_)
+      if (surface)
+        surface->invalidate_readback();
+  ++present_count_;
+  if (parameters_.MultiSampleType != D3DMULTISAMPLE_NONE)
+    if (HRESULT rotated = rotate_multisampled(); FAILED(rotated))
+      return rotated;
+  return device_.extended_ && device_.exclusive_occluded() ? S_PRESENT_OCCLUDED : S_OK;
 }
 
-// what the display shows: the frame the chain presented last, copied into a system-memory surface the way
-// GetRenderTargetData copies a render target (Microsoft Learn, IDirect3DSwapChain9::GetFrontBufferData). Before the
-// first Present there is no frame of the chain's to show, which is D3DERR_INVALIDCALL
 HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetFrontBufferData(IDirect3DSurface9 *destination) {
-  if (!destination)
+  if (HRESULT hr = device_.lost_reason(); FAILED(hr))
+    return hr;
+  if (!destination || !present_count_)
     return D3DERR_INVALIDCALL;
-  return source_->front_buffer_data(destination);
+  return device_.read_front_buffer(dxgi_.Get(), parameters_.BackBufferFormat, destination);
 }
 
 HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetBackBuffer(UINT index, D3DBACKBUFFER_TYPE, IDirect3DSurface9 **back_buffer) {
-  // D3D9 ignores the back buffer type: Wine's device test asks for LEFT, RIGHT and an out-of-range value and takes the
-  // same surface each time
-  if (!back_buffer)
+  // unlike the device call, the chain leaves the caller's pointer alone on failure.
+  if (!back_buffer || index >= parameters_.BackBufferCount)
     return D3DERR_INVALIDCALL;
-  // a failed call leaves the caller's pointer as it was (Wine's device test passes 0xdeadbeef and expects it back)
-  return source_->back_buffer(index, back_buffer);
-}
-
-// the same display measurement the device reports: every chain of a device presents on the same display, so the device's
-// output-linked raster status is the chain's too. A chain whose device is not an extended one has no raster query, and
-// reports the blank it cannot see as false rather than inventing a position
-HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetRasterStatus(D3DRASTER_STATUS *status) {
-  if (!status)
-    return D3DERR_INVALIDCALL;
-  ComPtr<IDirect3DDevice9Ex> extended;
-  if (device_ && SUCCEEDED(device_->QueryInterface(__uuidof(IDirect3DDevice9Ex),
-                                                   reinterpret_cast<void **>(extended.GetAddressOf()))))
-    return extended->GetRasterStatus(0, status);
-  status->InVBlank = FALSE;
-  status->ScanLine = 0;
+  if (HRESULT hr = ensure_buffer(index); FAILED(hr))
+    return hr;
+  *back_buffer = buffers_[index].get();
+  (*back_buffer)->AddRef();
   return S_OK;
 }
 
-HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetDisplayMode(D3DDISPLAYMODE *mode) { return source_->display_mode(mode); }
+HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetRasterStatus(D3DRASTER_STATUS *status) {
+  return device_.GetRasterStatus(0, status);
+}
+
+HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetDisplayMode(D3DDISPLAYMODE *mode) {
+  return device_.display_mode(mode);
+}
 
 HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetDevice(IDirect3DDevice9 **device) {
   if (!device)
     return D3DERR_INVALIDCALL;
-  *device = device_;
-  device_->AddRef();
+  *device = &device_;
+  device_.AddRef();
   return S_OK;
 }
 
@@ -358,7 +290,7 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetPresentParameters(D3DPRESENT_PARA
 HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetLastPresentCount(UINT *last_present_count) {
   if (!last_present_count)
     return D3DERR_INVALIDCALL;
-  *last_present_count = present_count_;
+  *last_present_count = UINT(present_count_);
   return S_OK;
 }
 
@@ -366,7 +298,15 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetPresentStats(D3DPRESENTSTATS *sta
   if (!stats)
     return D3DERR_INVALIDCALL;
   *stats = {};
-  stats->PresentCount = present_count_;
+  DXGI_FRAME_STATISTICS shown;
+  UINT last;
+  if (!dxgi_ || FAILED(dxgi_->GetShownFrames(&shown)) || FAILED(dxgi_->GetLastPresentCount(&last)))
+    return S_OK;
+  // GetLastPresentCount's numbers start again with a Reset, which may keep the DXGI chain and its own
+  const UINT waiting = last - shown.PresentCount;
+  if (waiting >= present_count_)
+    return S_OK;
+  *stats = {UINT(present_count_) - waiting, shown.PresentRefreshCount, shown.SyncRefreshCount, shown.SyncQPCTime, {}};
   return S_OK;
 }
 
@@ -375,7 +315,7 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetDisplayModeEx(D3DDISPLAYMODEEX *m
   if (!mode || mode->Size != sizeof(D3DDISPLAYMODEEX))
     return D3DERR_INVALIDCALL;
   D3DDISPLAYMODE current{};
-  const HRESULT hr = source_->display_mode(&current);
+  const HRESULT hr = device_.display_mode(&current);
   if (FAILED(hr))
     return hr;
   mode->Size = sizeof(D3DDISPLAYMODEEX);

@@ -1,206 +1,50 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-#include "DXBCUtils.h"
+
 #include "BlobContainer.h"
+#include <cstdint>
 
 namespace microsoft {
 
-//=================================================================================================================================
-// CDXBCParser
+HRESULT CDXBCParser::ReadDXBC(const void *pContainer, UINT32 ContainerSizeInBytes) {
+  if (!pContainer || ContainerSizeInBytes < sizeof(DXBCHeader))
+    return E_FAIL;
 
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::CDXBCParser
-CDXBCParser::CDXBCParser()
-{
-    m_pHeader = NULL;
-    m_pIndex = NULL;
+  const auto *base = static_cast<const BYTE *>(pContainer);
+  const auto *header = static_cast<const DXBCHeader *>(pContainer);
+  if (header->ContainerSizeInBytes != ContainerSizeInBytes || header->DXBCHeaderFourCC != DXBC_FOURCC_NAME ||
+      header->Version.Major != DXBC_MAJOR_VERSION || header->Version.Minor != DXBC_MINOR_VERSION)
+    return E_FAIL;
+
+  uint64_t expected_offset = sizeof(DXBCHeader) + uint64_t(header->BlobCount) * sizeof(UINT32);
+  if (expected_offset > ContainerSizeInBytes)
+    return E_FAIL;
+
+  const auto *index = reinterpret_cast<const UINT32 *>(base + sizeof(DXBCHeader));
+  for (UINT32 b = 0; b < header->BlobCount; ++b) {
+    uint64_t blob_offset = index[b];
+    if (blob_offset != expected_offset || blob_offset + sizeof(DXBCBlobHeader) > ContainerSizeInBytes)
+      return E_FAIL;
+    const auto *blob = reinterpret_cast<const DXBCBlobHeader *>(base + blob_offset);
+    uint64_t blob_end = blob_offset + sizeof(DXBCBlobHeader) + blob->BlobSize;
+    if (blob_end > ContainerSizeInBytes)
+      return E_FAIL;
+    expected_offset = blob_end;
+  }
+
+  m_pHeader = header;
+  m_pIndex = index;
+  return S_OK;
 }
 
-// a container is read where the program has it, which need not be on 4 bytes: its words are copied out, not loaded in
-// place
-static UINT32 Word( const void* pBase, size_t Offset )
-{
-    UINT32 Value;
-    memcpy( &Value, (const BYTE*)pBase + Offset, sizeof( Value ) );
-    return Value;
+UINT32 CDXBCParser::FindNextMatchingBlob(DXBCFourCC SearchFourCC, UINT32 SearchStartBlobIndex) const {
+  if (!m_pHeader || !m_pIndex)
+    return DXBC_BLOB_NOT_FOUND;
+  for (UINT32 b = SearchStartBlobIndex; b < m_pHeader->BlobCount; ++b) {
+    if (BlobHeader(b)->BlobFourCC == SearchFourCC)
+      return b;
+  }
+  return DXBC_BLOB_NOT_FOUND;
 }
 
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::ReadDXBC()
-HRESULT CDXBCParser::ReadDXBC( const void* pContainer, UINT ContainerSizeInBytes )
-{
-    if (!pContainer)
-    {
-        return E_FAIL;
-    }
-    if (ContainerSizeInBytes < sizeof( DXBCHeader ))
-    {
-        return E_FAIL;
-    }
-    DXBCHeader* pHeader = (DXBCHeader*)pContainer;
-    if (pHeader->ContainerSizeInBytes != ContainerSizeInBytes)
-    {
-        return E_FAIL;
-    }
-    if ((pHeader->DXBCHeaderFourCC != DXBC_FOURCC_NAME) ||
-         (pHeader->Version.Major != DXBC_MAJOR_VERSION) ||
-         (pHeader->Version.Minor != DXBC_MINOR_VERSION))
-    {
-        return E_FAIL;
-    }
-    const void* pContainerEnd = ((const BYTE*)pHeader + ContainerSizeInBytes);
-    if (pContainerEnd < pContainer)
-    {
-        return E_FAIL;
-    }
-    UINT* pIndex = (UINT*)((BYTE*)pHeader + sizeof( DXBCHeader ));
-    if ((const BYTE*)pContainer + sizeof( UINT ) * pHeader->BlobCount < (const BYTE*)pContainer)
-    {
-        return E_FAIL; // overflow would break the calculation of OffsetOfCurrentSegmentEnd below
-    }
-    UINT OffsetOfCurrentSegmentEnd = (UINT)((BYTE*)pIndex - (const BYTE*)pContainer + sizeof( UINT ) * pHeader->BlobCount - 1);
-    // Is the entire index within the container?
-    if (OffsetOfCurrentSegmentEnd > ContainerSizeInBytes)
-    {
-        return E_FAIL;
-    }
-    // Is each blob in the index directly after the previous entry and not past the end of the container?
-    UINT OffsetOfLastSegmentEnd = OffsetOfCurrentSegmentEnd;
-    for (UINT b = 0; b < pHeader->BlobCount; b++)
-    {
-        DXBCBlobHeader* pBlobHeader = (DXBCBlobHeader*)((const BYTE*)pContainer + pIndex[b]);
-        DXBCBlobHeader* pAfterBlobHeader = pBlobHeader + 1;
-
-        if (pAfterBlobHeader < pBlobHeader || pAfterBlobHeader > pContainerEnd)
-        {
-            return E_FAIL;
-        }
-        if (((BYTE*)pBlobHeader < (const BYTE*)pContainer) || (pIndex[b] + sizeof( DXBCBlobHeader ) < pIndex[b]))
-        {
-            return E_FAIL; // overflow because of bad pIndex[b] value
-        }
-        if (pIndex[b] + sizeof( DXBCBlobHeader ) + pBlobHeader->BlobSize < pIndex[b])
-        {
-            return E_FAIL; // overflow because of bad pBlobHeader->BlobSize value
-        }
-        // in 64 bits the sum above cannot wrap, and the 32-bit offset below would hide a size that large
-        if (pIndex[b] + sizeof( DXBCBlobHeader ) + (UINT64)pBlobHeader->BlobSize > ContainerSizeInBytes)
-        {
-            return E_FAIL;
-        }
-        OffsetOfCurrentSegmentEnd = pIndex[b] + sizeof( DXBCBlobHeader ) + pBlobHeader->BlobSize - 1;
-        if (OffsetOfCurrentSegmentEnd > ContainerSizeInBytes)
-        {
-            return E_FAIL;
-        }
-        if (OffsetOfLastSegmentEnd != pIndex[b] - 1)
-        {
-            return E_FAIL;
-        }
-        OffsetOfLastSegmentEnd = OffsetOfCurrentSegmentEnd;
-    }
-
-    // Ok, satisfied with integrity of container, store info.
-    m_pHeader = pHeader;
-    m_pIndex = pIndex;
-    return S_OK;
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::ReadDXBCAssumingValidSize()
-HRESULT CDXBCParser::ReadDXBCAssumingValidSize( const void* pContainer )
-{
-    if (!pContainer)
-    {
-        return E_FAIL;
-    }
-    return ReadDXBC( (const BYTE*)pContainer, DXBCGetSizeAssumingValidPointer( (const BYTE*)pContainer ) );
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::FindNextMatchingBlob
-UINT CDXBCParser::FindNextMatchingBlob( DXBCFourCC SearchFourCC, UINT SearchStartBlobIndex )
-{
-    if (!m_pHeader || !m_pIndex)
-    {
-        return (UINT)DXBC_BLOB_NOT_FOUND;
-    }
-    for (UINT b = SearchStartBlobIndex; b < GetBlobCount(); b++)
-    {
-        if (GetBlobFourCC( b ) == (UINT)SearchFourCC)
-        {
-            return b;
-        }
-    }
-    return (UINT)DXBC_BLOB_NOT_FOUND;
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::GetVersion()
-const DXBCVersion* CDXBCParser::GetVersion()
-{
-    return m_pHeader ? &m_pHeader->Version : NULL;
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::GetHash()
-const DXBCHash* CDXBCParser::GetHash()
-{
-    return m_pHeader ? &m_pHeader->Hash : NULL;
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::GetBlobCount()
-UINT CDXBCParser::GetBlobCount()
-{
-    return m_pHeader ? Word( m_pHeader, offsetof( DXBCHeader, BlobCount ) ) : 0;
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::GetBlob()
-const void* CDXBCParser::GetBlob( UINT BlobIndex )
-{
-    if (!m_pHeader || !m_pIndex || GetBlobCount() <= BlobIndex)
-    {
-        return NULL;
-    }
-    return (BYTE*)m_pHeader + Word( m_pIndex, BlobIndex * sizeof( UINT32 ) ) + sizeof( DXBCBlobHeader );
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::GetBlobSize()
-UINT CDXBCParser::GetBlobSize( UINT BlobIndex )
-{
-    if (!m_pHeader || !m_pIndex || GetBlobCount() <= BlobIndex)
-    {
-        return 0;
-    }
-    return Word( m_pHeader, Word( m_pIndex, BlobIndex * sizeof( UINT32 ) ) + offsetof( DXBCBlobHeader, BlobSize ) );
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::GetBlobFourCC()
-UINT CDXBCParser::GetBlobFourCC( UINT BlobIndex )
-{
-    if (!m_pHeader || !m_pIndex || GetBlobCount() <= BlobIndex)
-    {
-        return 0;
-    }
-    return Word( m_pHeader, Word( m_pIndex, BlobIndex * sizeof( UINT32 ) ) + offsetof( DXBCBlobHeader, BlobFourCC ) );
-}
-
-//---------------------------------------------------------------------------------------------------------------------------------
-// CDXBCParser::RelocateBytecode()
-HRESULT CDXBCParser::RelocateBytecode( UINT ByteOffset )
-{
-    if (!m_pHeader || !m_pIndex)
-    {
-        // bad -- has not been initialized yet
-        return E_FAIL;
-    }
-    m_pHeader = (const DXBCHeader*)((const BYTE*)m_pHeader + ByteOffset);
-    m_pIndex = (const UINT32*)((const BYTE*)m_pIndex + ByteOffset);
-    return S_OK;
-}
-
-}
+} // namespace microsoft

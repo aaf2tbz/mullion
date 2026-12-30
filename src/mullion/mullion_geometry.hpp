@@ -10,6 +10,47 @@
 
 namespace mullion {
 
+inline bool
+is_adjacency_topology(D3D_PRIMITIVE_TOPOLOGY topo) {
+  return topo >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && topo <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+}
+
+inline bool
+is_patch_list(D3D_PRIMITIVE_TOPOLOGY topo) {
+  return topo >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+         topo <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST;
+}
+
+// the primitives `vertices` vertices of `topo` make
+inline uint64_t
+topology_primitives(D3D_PRIMITIVE_TOPOLOGY topo, uint64_t vertices) {
+  auto at_least = [&](uint64_t first) { return vertices >= first ? vertices - first + 1 : 0; };
+  switch (topo) {
+  case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
+    return vertices;
+  case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+    return vertices / 2;
+  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
+    return at_least(2);
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
+    return vertices / 3;
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
+    return at_least(3);
+  case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+    return vertices / 4;
+  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
+    return at_least(4);
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:
+    return vertices / 6;
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
+    return vertices >= 6 ? (vertices - 4) / 2 : 0;
+  default:
+    if (topo < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST)
+      return 0;
+    return vertices / (topo - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1);
+  }
+}
+
 // the vertices of the first primitive and of each following one (D3D11.3 8, primitive topologies)
 inline std::pair<uint32_t, uint32_t> get_primitive_vertex_count(D3D_PRIMITIVE_TOPOLOGY topology) {
   uint32_t per_primitive;
@@ -51,9 +92,14 @@ get_gs_warp(D3D_PRIMITIVE_TOPOLOGY topology, uint32_t registers) {
   return SM50GeometryWarp(per_primitive, step != per_primitive, registers);
 }
 
-// a geometry draw's object threadgroups: the vertices each reads, and how far the next one starts
+// a geometry draw's object threadgroups: the vertices each reads, and how far the next one starts. none for a topology
+// of other primitives than the pipeline's functions were made for (`primitive`, 0 where they were made for the
+// topology), which Direct3D leaves undefined: the payload holds a warp of the pipeline's
 inline std::pair<uint32_t, uint32_t>
-get_gs_vertex_count(D3D_PRIMITIVE_TOPOLOGY topology, uint32_t registers) {
+get_gs_vertex_count(D3D_PRIMITIVE_TOPOLOGY topology, uint32_t registers, uint32_t primitive) {
+  auto vertices = SM50PrimitiveVertices(primitive);
+  if (vertices && vertices != get_primitive_vertex_count(topology).first)
+    return {0, 0};
   auto warp = get_gs_warp(topology, registers);
   return {warp.threads, warp.vertices};
 }
@@ -93,30 +139,6 @@ indirect_geometry_parts(uint64_t max, uint64_t bound) {
     return 1;
   auto capacity = std::max<uint64_t>((max + 1) / 2, 1);
   return uint32_t(bound / capacity + (bound % capacity != 0));
-}
-
-// Apple8 can OOM on large amplification (object) shader grids; split past this many groups per draw
-inline constexpr uint64_t kMaxObjectGridGroups = 65536ull;
-
-struct MeshGridSplit {
-  uint64_t width, rows, slices;
-  bool split;
-};
-
-// split a 3D threadgroup grid into boxes of whole slices, whole rows, or parts of a row, each of at most `limit`
-// groups, with `split == false` when the whole grid fits in one draw
-inline MeshGridSplit
-split_mesh_grid(uint32_t x, uint32_t y, uint32_t z, uint64_t limit) {
-  uint64_t gx = x, gy = y, gz = z;
-  if (!limit || !gx || !gy || !gz)
-    return {gx, gy, gz, false};
-  bool row_fits = gx <= limit && gy <= limit / gx;
-  if (row_fits && gz <= limit / (gx * gy))
-    return {gx, gy, gz, false};
-  uint64_t width = std::min(gx, limit);
-  uint64_t rows = row_fits ? gy : std::max<uint64_t>(limit / gx, 1);
-  uint64_t slices = row_fits ? limit / (gx * gy) : 1;
-  return {width, rows, slices, true};
 }
 
 } // namespace mullion

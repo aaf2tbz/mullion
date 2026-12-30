@@ -1,15 +1,16 @@
 #import <Foundation/Foundation.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include "sqlite3.h"
 #define WINEMETAL_API
-#include "../winemetal_thunks.h"
+#include "../winemetal.h"
 
 @interface CacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
-- (dispatch_data_t)get:(NSData *)key;
+- (dispatch_data_t)get:(NSData *)key NS_RETURNS_RETAINED;
 @end
 
 @interface CacheWriter : NSObject
@@ -31,6 +32,7 @@ enum { kReaderConnections = 8, kBusyTimeoutMs = 100 };
 @interface CacheReader () {
   NSString *_dbPath;
   NSString *_sqlGet;
+  int _directory_fd;
   // the connections no lookup is using. a lookup takes one, or opens another when all are taken, so the lookups of
   // different threads do not wait for each other
   os_unfair_lock _lock;
@@ -49,7 +51,6 @@ reader_open(NSString *path, NSString *sql, struct reader_connection *connection)
     sqlite3_close(connection->db);
     return false;
   }
-  // a lookup waits this long for the store's lock before it counts as a miss
   sqlite3_busy_timeout(connection->db, kBusyTimeoutMs);
   if (sqlite3_prepare_v2(connection->db, sql.UTF8String, -1, &connection->stmt, NULL) != SQLITE_OK) {
     NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(connection->db));
@@ -65,23 +66,59 @@ reader_close(struct reader_connection connection) {
   sqlite3_close(connection.db);
 }
 
+// MULLION_CACHE_ROOT moves the caches and archives of every program to one disk. It must be an absolute path without
+// control characters or "." / ".." components; an invalid value is reported and ignored.
+static const char *
+cache_root(void) {
+  const char *given = getenv("MULLION_CACHE_ROOT");
+  if (!given)
+    return NULL;
+  if (!*given)
+    return NULL;
+  size_t length = strlen(given);
+  bool valid = given[0] == '/' && length < PATH_MAX;
+  for (size_t i = 0; valid && i < length; i++)
+    valid = (unsigned char)given[i] >= 0x20 && (unsigned char)given[i] != 0x7f;
+  for (const char *at = given; valid && *at;) {
+    while (*at == '/')
+      at++;
+    const char *start = at;
+    while (*at && *at != '/')
+      at++;
+    size_t part = (size_t)(at - start);
+    if ((part == 1 && start[0] == '.') || (part == 2 && start[0] == '.' && start[1] == '.'))
+      valid = false;
+  }
+  if (!valid) {
+    NSLog(@"[Cache] Ignoring invalid MULLION_CACHE_ROOT: %s", given);
+    return NULL;
+  }
+  return given;
+}
+
 NSString *
 resolve_cache_dir(NSString *path, bool path_is_file) {
   if (![path hasPrefix:@"/"]) {
+    // confstr does not follow HOME or TMPDIR. Resolve the default shader store, archives and
+    // framework cache under the same optional root, keeping each program's own subdirectory.
     char buf[PATH_MAX];
-    size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
-
-    if (!len) {
-      return nil;
+    const char *root = cache_root();
+    if (!root) {
+      size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+      if (!len || len > sizeof(buf))
+        return nil;
+      root = buf;
     }
-
-    NSString *base = [NSString stringWithUTF8String:buf];
+    NSString *base = [NSString stringWithUTF8String:root];
     path = [base stringByAppendingPathComponent:path];
   }
-  [[NSFileManager defaultManager] createDirectoryAtPath:path_is_file ? [path stringByDeletingLastPathComponent] : path
-                            withIntermediateDirectories:YES
-                                             attributes:nil
-                                                  error:nil];
+  NSString *directory = path_is_file ? [path stringByDeletingLastPathComponent] : path;
+  NSError *error = nil;
+  if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
+                                   withIntermediateDirectories:YES
+                                                    attributes:nil
+                                                         error:&error])
+    NSLog(@"[Cache] Failed to create cache directory %@: %@", directory, error);
   return path;
 }
 
@@ -104,22 +141,92 @@ name_version(NSString *name, NSString *stem) {
 // no version reads what another stored, so a store that kept each grew by a whole version's conversions at every new
 // one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. a newer
 // version's stay: two runtimes of different Mullions can share a game's cache (MetalSharp's FEX and x86_64 builds),
-// and the older one would otherwise remove the newer one's at every switch between them. a process that still has
-// one open keeps it until it ends
+// and the older one would otherwise remove the newer one's at every switch between them. `archives`, when given,
+// takes the numbers and sizes of `kept`'s archive files
 static void
-remove_other_versions(NSString *stem, NSString *kept) {
+remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   NSString *directory = [stem stringByDeletingLastPathComponent];
   NSString *stem_name = [stem lastPathComponent], *kept_name = [kept lastPathComponent];
   uint64_t version = name_version(kept_name, stem_name);
-  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil])
-    if ([name hasPrefix:stem_name] && ![name hasPrefix:kept_name] && name_version(name, stem_name) < version)
+  NSUInteger prefix = [kept_name lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+  int fd = archives ? open(directory.fileSystemRepresentation, O_SEARCH | O_CLOEXEC) : -1;
+  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil]) {
+    if ([name hasPrefix:kept_name]) {
+      if (!archives)
+        continue;
+      const char *filename = name.UTF8String;
+      const char *digits = filename + prefix;
+      if (*digits < '0' || *digits > '9' || (*digits == '0' && digits[1] != '.'))
+        continue;
+      char *end;
+      errno = 0;
+      uint64_t file = strtoull(digits, &end, 10);
+      if (!errno && !strcmp(end, ".metallib")) {
+        struct stat st;
+        struct WMTArchiveFile entry = {file, 0};
+        if (fd >= 0 && !fstatat(fd, filename, &st, 0) && st.st_size > 0)
+          entry.bytes = st.st_size;
+        [archives appendBytes:&entry length:sizeof(entry)];
+      }
+    } else if ([name hasPrefix:stem_name] && name_version(name, stem_name) < version) {
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
+    }
+  }
+  if (fd >= 0)
+    close(fd);
+}
+
+// an open database and a new one at the same path would share their WAL. only a writer starting alone
+// can remove old versions. hold the directory shared until SQLite closes its last connection.
+static int
+hold_directory(NSString *path, NSString *kept) {
+  NSString *directory = [path stringByDeletingLastPathComponent];
+  int fd = open(directory.fileSystemRepresentation, O_SEARCH | O_CLOEXEC);
+  if (fd < 0) {
+    NSLog(@"[Cache] Failed to open %@: %s", directory, strerror(errno));
+    return -1;
+  }
+  if (kept && !flock(fd, LOCK_EX | LOCK_NB))
+    remove_other_versions([[path stringByDeletingPathExtension] stringByAppendingString:@"."], kept, nil);
+  while (flock(fd, LOCK_SH)) {
+    if (errno == EINTR)
+      continue;
+    NSLog(@"[Cache] Failed to lock %@: %s", directory, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+// one batch writing and one collecting need no extra index. when archives or other writers seal more
+// batches before the queue catches up, keep the newest one for each pending key.
+typedef NSMutableDictionary<NSData *, id> WriteBatch;
+typedef NSMutableDictionary<NSData *, WriteBatch *> PendingWrites;
+static os_unfair_lock enqueue_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<NSArray *> *unwritten;
+static NSMutableDictionary<NSString *, PendingWrites *> *backlog;
+
+// whether a write of `key` is still queued, and its value, retained, or nil for a removal: a shader asked for again
+// just after its conversion is not converted twice
+static bool
+find_unwritten(NSString *path, NSData *key, dispatch_data_t *value) {
+  os_unfair_lock_lock(&enqueue_lock);
+  WriteBatch *latest = backlog ? backlog[path][key] : nil;
+  id found = latest[key];
+  for (NSUInteger i = unwritten.count; i-- && !found;)
+    if ([unwritten[i][0] isEqualToString:path])
+      found = unwritten[i][1][key];
+  if (found && found != [NSNull null])
+    *value = (dispatch_data_t)[found retain];
+  os_unfair_lock_unlock(&enqueue_lock);
+  return found;
 }
 
 @implementation CacheReader
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
+    _directory_fd = -1;
     _lock = OS_UNFAIR_LOCK_INIT;
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
@@ -130,7 +237,8 @@ remove_other_versions(NSString *stem, NSString *kept) {
     _dbPath = [versioned(dbPath, version) copy];
     _sqlGet = [[NSString alloc] initWithFormat:@"SELECT value FROM cache_%llu WHERE key = ?;", version];
     // the first connection tells whether the store can be read at all
-    if (!reader_open(_dbPath, _sqlGet, &_idle[0])) {
+    _directory_fd = hold_directory(dbPath, nil);
+    if (_directory_fd < 0 || !reader_open(_dbPath, _sqlGet, &_idle[0])) {
       [self release];
       return nil;
     }
@@ -139,7 +247,10 @@ remove_other_versions(NSString *stem, NSString *kept) {
   return self;
 }
 
-- (dispatch_data_t)get:(NSData *)key {
+- (dispatch_data_t)get:(NSData *)key NS_RETURNS_RETAINED {
+  dispatch_data_t result = nil;
+  if (find_unwritten(_dbPath, key, &result))
+    return result;
   struct reader_connection connection;
   os_unfair_lock_lock(&_lock);
   bool taken = _idle_count > 0;
@@ -152,15 +263,16 @@ remove_other_versions(NSString *stem, NSString *kept) {
   int rc = sqlite3_bind_blob64(connection.stmt, 1, key.bytes, key.length, SQLITE_STATIC);
   if (rc == SQLITE_OK)
     rc = sqlite3_step(connection.stmt);
-  dispatch_data_t result = nil;
   if (rc == SQLITE_ROW) {
     // the value is SQLite's until the statement is reset, and the caller keeps it for as long as the function made
     // of it lives: it is copied out, and the connection given back
-    const void *bytes = sqlite3_column_blob(connection.stmt, 0);
-    if (!bytes && sqlite3_errcode(connection.db) == SQLITE_NOMEM)
+    const void *blob = sqlite3_column_blob(connection.stmt, 0);
+    if (!blob && sqlite3_errcode(connection.db) == SQLITE_NOMEM)
       rc = SQLITE_NOMEM;
+    else if (!blob)
+      result = dispatch_data_create("", 0, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     else
-      result = dispatch_data_create(bytes, sqlite3_column_bytes(connection.stmt, 0), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+      result = dispatch_data_create(blob, sqlite3_column_bytes(connection.stmt, 0), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
   if (rc != SQLITE_ROW && rc != SQLITE_DONE)
     NSLog(@"[CacheReader] Lookup failed (%d): %s", rc, sqlite3_errmsg(connection.db));
@@ -181,6 +293,8 @@ remove_other_versions(NSString *stem, NSString *kept) {
 - (void)dealloc {
   for (unsigned i = 0; i < _idle_count; i++)
     reader_close(_idle[i]);
+  if (_directory_fd >= 0)
+    close(_directory_fd);
   [_dbPath release];
   [_sqlGet release];
   [super dealloc];
@@ -189,20 +303,49 @@ remove_other_versions(NSString *stem, NSString *kept) {
 @end
 
 @interface CacheWriter () {
+  NSString *_dbPath;
   sqlite3 *_db;
-  sqlite3_stmt *_stmt, *_delete_stmt;
-  int _lock_fd;
+  sqlite3_stmt *_stmt, *_delete_stmt, *_archive_stmt;
+  uint64_t _version;
+  int _lock_fd, _directory_fd;
 }
-- (void)write:(NSData *)key value:(dispatch_data_t)value;
+- (void)writeBatch:(NSDictionary *)batch;
 @end
 
-static dispatch_queue_t write_queue;
+static _Atomic(dispatch_queue_t) write_queue;
+static atomic_bool detached;
+// only the last queued block can absorb more writes. the block owns both references.
+static CacheWriter *tail_writer;
+static WriteBatch *tail_batch;
 
 // a process that ends in order writes what it still has queued; one that is killed loses that, and converts it again
 static void
 finish_writes(void) {
-  dispatch_sync(write_queue, ^{
+  dispatch_queue_t queue = atomic_load_explicit(&write_queue, memory_order_acquire);
+  if (queue && !atomic_load_explicit(&detached, memory_order_acquire))
+    dispatch_sync(queue, ^{
+    });
+}
+
+// The last PE thread may outlive its writers: their blocks own all their inputs, run only native code and close
+// the final SQLite connection, which can checkpoint a WAL. A different process can hold the store lock, so bound
+// the wait during process detach and do not wait again at Unix exit. Native clients still drain through atexit.
+int
+_CacheWriter_finish(void *obj) {
+  // At process termination only the last PE thread can call us. Ignore any later attempts to submit work
+  // from its remaining detach handlers, including when no writer has started yet.
+  if (atomic_exchange_explicit(&detached, true, memory_order_acq_rel))
+    return 0;
+  dispatch_queue_t queue = atomic_load_explicit(&write_queue, memory_order_acquire);
+  if (!queue)
+    return 0;
+  dispatch_group_t done = dispatch_group_create();
+  dispatch_group_async(done, queue, ^{
   });
+  long pending = dispatch_group_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+  dispatch_release(done);
+  // Logging under the loader lock can itself block on a stopped thread or a full pipe.
+  return pending ? 0x102 /* STATUS_TIMEOUT */ : 0;
 }
 
 // the queue every writer's writes go through, one after another in the order they were asked for, so that the thread
@@ -211,19 +354,32 @@ static dispatch_queue_t
 writes(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    write_queue = dispatch_queue_create(
+    dispatch_queue_t queue = dispatch_queue_create(
         "mullion.shader-cache.writes", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)
     );
+    atomic_store_explicit(&write_queue, queue, memory_order_release);
     atexit(finish_writes);
   });
-  return write_queue;
+  return atomic_load_explicit(&write_queue, memory_order_acquire);
+}
+
+static NSMutableData *
+new_store_key(const void *bytes, uint64_t length) {
+  NSMutableData *key = [[NSMutableData alloc] initWithBytes:&length length:sizeof(length)];
+  [key appendBytes:bytes length:length];
+  // airconv reads the Unix environment, which Windows environment changes do not update
+  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
+  if (skip)
+    [key appendBytes:skip length:strlen(skip)];
+  return key;
 }
 
 @implementation CacheWriter
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
-    _lock_fd = -1;
+    _lock_fd = _directory_fd = -1;
+    _version = version;
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
       NSLog(@"[CacheReader] Failed to resolve cache path");
@@ -231,10 +387,13 @@ writes(void) {
       return nil;
     }
 
-    // those of the name itself among them: a store from before a version had its own
-    remove_other_versions([[dbPath stringByDeletingPathExtension] stringByAppendingString:@"."],
-                          versioned(dbPath, version));
-    dbPath = versioned(dbPath, version);
+    _dbPath = [versioned(dbPath, version) copy];
+    _directory_fd = hold_directory(dbPath, _dbPath);
+    if (_directory_fd < 0) {
+      [self release];
+      return nil;
+    }
+    dbPath = _dbPath;
     NSString *lockPath = [dbPath stringByAppendingString:@"-lock"];
     _lock_fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
     if (_lock_fd < 0) {
@@ -258,8 +417,8 @@ writes(void) {
       [self release];
       return nil;
     }
-    sqlite3_busy_timeout(_db, kBusyTimeoutMs);
 
+    sqlite3_busy_timeout(_db, kBusyTimeoutMs);
     sqlite3_stmt *mode = NULL;
     int rc = sqlite3_prepare_v2(_db, "PRAGMA journal_mode=WAL;", -1, &mode, NULL);
     if (rc == SQLITE_OK)
@@ -306,119 +465,246 @@ writes(void) {
 }
 
 - (void)set:(NSData *)key value:(dispatch_data_t)value {
-  [key retain];
-  if (value)
-    dispatch_retain(value);
-  // the queue can outlive its caller: keep the writer until the block has run
-  CacheWriter *writer = [self retain];
-  dispatch_async(writes(), ^{
-    [writer write:key value:value];
-    [key release];
-    if (value)
-      dispatch_release(value);
-    [writer release];
-  });
+  if (atomic_load_explicit(&detached, memory_order_acquire))
+    return;
+  os_unfair_lock_lock(&enqueue_lock);
+  if (tail_writer != self) {
+    WriteBatch *batch = [[NSMutableDictionary alloc] init];
+    tail_writer = self;
+    tail_batch = batch;
+    PendingWrites *pending = nil;
+    if (backlog || unwritten.count == 2) {
+      if (!backlog)
+        backlog = [[NSMutableDictionary alloc] init];
+      pending = backlog[_dbPath];
+      if (!pending) {
+        pending = [[NSMutableDictionary alloc] init];
+        backlog[_dbPath] = pending;
+        [pending release];
+      }
+    } else {
+      if (!unwritten)
+        unwritten = [[NSMutableArray alloc] init];
+      NSArray *entry = [[NSArray alloc] initWithObjects:_dbPath, batch, nil];
+      [unwritten addObject:entry];
+      [entry release];
+    }
+    dispatch_async(writes(), ^{
+      os_unfair_lock_lock(&enqueue_lock);
+      if (tail_batch == batch) {
+        tail_writer = nil;
+        tail_batch = nil;
+      }
+      os_unfair_lock_unlock(&enqueue_lock);
+      @autoreleasepool {
+        [self writeBatch:batch];
+      }
+      // a later batch may already hold a newer value. don't stop readers for the entire sweep.
+      if (pending)
+        for (NSData *key in batch) {
+          os_unfair_lock_lock(&enqueue_lock);
+          if (pending[key] == batch)
+            [pending removeObjectForKey:key];
+          os_unfair_lock_unlock(&enqueue_lock);
+        }
+      os_unfair_lock_lock(&enqueue_lock);
+      if (!pending)
+        [unwritten removeObjectAtIndex:0];
+      else if (!pending.count) {
+        [backlog removeObjectForKey:_dbPath];
+        if (!backlog.count) {
+          [backlog release];
+          backlog = nil;
+        }
+      }
+      os_unfair_lock_unlock(&enqueue_lock);
+    });
+    [batch release];
+  }
+  // readers see the transaction at commit, including the last set or removal of each key
+  id change = (id)value ?: [NSNull null];
+  if (backlog) {
+    NSData *name = [key copy];
+    tail_batch[name] = change;
+    backlog[_dbPath][name] = tail_batch;
+    [name release];
+  } else {
+    tail_batch[key] = change;
+  }
+  os_unfair_lock_unlock(&enqueue_lock);
 }
 
-- (void)write:(NSData *)key value:(dispatch_data_t)value {
+- (BOOL)lockStore {
   while (flock(_lock_fd, LOCK_EX)) {
     if (errno == EINTR)
       continue;
     NSLog(@"[CacheWriter] Failed to lock DB: %s", strerror(errno));
-    return;
+    return NO;
   }
+  return YES;
+}
+
+- (int)write:(NSData *)key value:(dispatch_data_t)value {
   sqlite3_stmt *stmt = value ? _stmt : _delete_stmt;
-  sqlite3_reset(stmt);
+  int rc = sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+  dispatch_data_t flat = NULL;
+  if (rc == SQLITE_OK && value) {
+    const void *bytes = NULL;
+    size_t length = 0;
+    flat = dispatch_data_create_map(value, &bytes, &length);
+    rc = sqlite3_bind_blob64(stmt, 2, length ? bytes : "", length, SQLITE_STATIC);
+  }
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_step(stmt);
+    int reset = sqlite3_reset(stmt);
+    if (rc == SQLITE_DONE)
+      rc = reset;
+  }
+  // reset leaves SQLITE_STATIC bindings in place. end both borrows before the block releases the key and data.
   sqlite3_clear_bindings(stmt);
-  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-
-  const void *bytes = NULL;
-  size_t length = 0;
-  dispatch_data_t flat = value ? dispatch_data_create_map(value, &bytes, &length) : NULL;
-  if (value)
-    sqlite3_bind_blob64(stmt, 2, bytes, length, SQLITE_STATIC);
-
-  if (sqlite3_step(stmt) != SQLITE_DONE)
-    NSLog(@"[CacheWriter] Failed to write: %s", sqlite3_errmsg(_db));
-
-  // SQLITE_STATIC borrows both blobs: reset finishes the statement before either is released
-  sqlite3_reset(stmt);
   if (flat)
     dispatch_release(flat);
+  return rc;
+}
+
+- (void)finishTransaction:(int)rc {
+  if (rc == SQLITE_OK)
+    rc = sqlite3_exec(_db, "COMMIT", NULL, NULL, NULL);
+  if (rc != SQLITE_OK) {
+    NSLog(@"[CacheWriter] Failed to write (%d): %s", rc, sqlite3_errmsg(_db));
+    if (!sqlite3_get_autocommit(_db) && sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK)
+      NSLog(@"[CacheWriter] Failed to roll back: %s", sqlite3_errmsg(_db));
+  }
   flock(_lock_fd, LOCK_UN);
+}
+
+- (void)writeBatch:(NSDictionary *)batch {
+  if (![self lockStore])
+    return;
+  int rc = sqlite3_exec(_db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+  for (NSData *key in batch) {
+    if (rc != SQLITE_OK)
+      break;
+    id value = batch[key];
+    rc = [self write:key value:value == [NSNull null] ? NULL : (dispatch_data_t)value];
+  }
+  [self finishTransaction:rc];
+}
+
+- (void)indexArchive:(uint64_t)file keys:(NSData *)keys stride:(uint64_t)stride {
+  if (!_archive_stmt) {
+    NSString *sql = [NSString stringWithFormat:
+        @"INSERT INTO cache_%llu (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
+         "CASE WHEN length(value) = 0 OR length(value) %% %zu THEN excluded.value ELSE "
+         "CAST(substr(value, -%zu) || excluded.value AS BLOB) END",
+        _version, sizeof(file), (WMTArchiveFileLimit - 1) * sizeof(file)];
+    if (sqlite3_prepare_v2(_db, sql.UTF8String, -1, &_archive_stmt, NULL) != SQLITE_OK) {
+      NSLog(@"[CacheWriter] Failed to prepare archive index: %s", sqlite3_errmsg(_db));
+      return;
+    }
+  }
+  NSMutableData *key = [new_store_key(keys.bytes, stride) autorelease];
+  if (![self lockStore])
+    return;
+  int rc = sqlite3_exec(_db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_bind_blob(_archive_stmt, 2, &file, sizeof(file), SQLITE_STATIC);
+  for (size_t offset = 0; rc == SQLITE_OK && offset < keys.length; offset += stride) {
+    memcpy((uint8_t *)key.mutableBytes + sizeof(stride), (const uint8_t *)keys.bytes + offset, stride);
+    rc = sqlite3_bind_blob64(_archive_stmt, 1, key.bytes, key.length, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) {
+      rc = sqlite3_step(_archive_stmt);
+      int reset = sqlite3_reset(_archive_stmt);
+      if (rc == SQLITE_DONE)
+        rc = reset;
+    }
+  }
+  sqlite3_clear_bindings(_archive_stmt);
+  [self finishTransaction:rc];
 }
 
 - (void)dealloc {
   if (_stmt)
     sqlite3_finalize(_stmt);
+  sqlite3_finalize(_archive_stmt);
   if (_delete_stmt)
     sqlite3_finalize(_delete_stmt);
   if (_db)
     sqlite3_close(_db);
   if (_lock_fd >= 0)
     close(_lock_fd);
+  if (_directory_fd >= 0)
+    close(_directory_fd);
+  [_dbPath release];
   [super dealloc];
 }
 
 @end
 
-int
-_CacheReader_alloc_init(void *obj) {
-  struct unixcall_cache_alloc_init *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
-  [path release];
-  return 0;
+obj_handle_t
+unix_CacheReader_alloc_init(const char *path, uint64_t version) {
+  NSString *path_str = [[NSString alloc] initWithCString:path encoding:NSUTF8StringEncoding];
+  obj_handle_t ret = (obj_handle_t)[[CacheReader alloc] initWithPath:path_str version:version];
+  [path_str release];
+  return ret;
 }
 
-int
-_CacheReader_get(void *obj) {
-  struct unixcall_cache_get *params = obj;
-  NSMutableData *key = [[NSMutableData alloc] initWithBytes:&params->key_length length:sizeof(params->key_length)];
-  [key appendBytes:params->key.ptr length:params->key_length];
-  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
-  if (skip)
-    [key appendBytes:skip length:strlen(skip)];
-  CacheReader *reader = (CacheReader *)params->cache;
-  params->ret_data = (obj_handle_t)[reader get:key];
+obj_handle_t
+unix_CacheReader_get(obj_handle_t reader_handle, const void *key_bytes, uint64_t length) {
+  NSData *key = new_store_key(key_bytes, length);
+  CacheReader *reader = (CacheReader *)reader_handle;
+  obj_handle_t ret = (obj_handle_t)[reader get:key];
   [key release];
-  return 0;
+  return ret;
 }
 
-int
-_CacheWriter_alloc_init(void *obj) {
-  struct unixcall_cache_alloc_init *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
-  [path release];
-  return 0;
+obj_handle_t
+unix_CacheWriter_alloc_init(const char *path, uint64_t version) {
+  NSString *path_str = [[NSString alloc] initWithCString:path encoding:NSUTF8StringEncoding];
+  obj_handle_t ret = (obj_handle_t)[[CacheWriter alloc] initWithPath:path_str version:version];
+  [path_str release];
+  return ret;
 }
 
-int
-_CacheWriter_set(void *obj) {
-  struct unixcall_cache_set *params = obj;
-  // airconv reads the Unix environment, which Windows environment changes do not update
-  NSMutableData *key = [[NSMutableData alloc] initWithBytes:&params->key_length length:sizeof(params->key_length)];
-  [key appendBytes:params->key.ptr length:params->key_length];
-  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
-  if (skip)
-    [key appendBytes:skip length:strlen(skip)];
-  CacheWriter *writer = (CacheWriter *)params->cache;
-  [writer set:key value:(dispatch_data_t)params->value_data];
+void
+unix_CacheWriter_set(obj_handle_t writer_handle, const void *key_bytes, uint64_t key_length, obj_handle_t value) {
+  NSData *key = new_store_key(key_bytes, key_length);
+  CacheWriter *writer = (CacheWriter *)writer_handle;
+  [writer set:key value:(dispatch_data_t)value];
   [key release];
-  return 0;
 }
 
-int
-_WMTRemoveOtherVersions(void *obj) {
-  struct unixcall_remove_other_versions *params = obj;
+void
+unix_CacheWriter_indexArchive(
+    obj_handle_t writer_handle, const void *keys_bytes, uint64_t stride, uint64_t count, uint64_t file
+) {
+  if (!stride || !count || count > SIZE_MAX / stride || atomic_load(&detached))
+    return;
+  CacheWriter *writer = (CacheWriter *)writer_handle;
+  NSData *keys = [[NSData alloc] initWithBytes:keys_bytes length:count * stride];
+  // an archive can update a key from the preceding batch. keep later writes after it.
+  os_unfair_lock_lock(&enqueue_lock);
+  tail_writer = nil;
+  tail_batch = nil;
+  dispatch_async(writes(), ^{
+    @autoreleasepool {
+      [writer indexArchive:file keys:keys stride:stride];
+    }
+  });
+  os_unfair_lock_unlock(&enqueue_lock);
+  [keys release];
+}
+
+obj_handle_t
+unix_WMTRemoveOtherVersions(const char *stem_str, const char *kept_str) {
   // the calling thread may have no pool of its own
   @autoreleasepool {
-    NSString *stem = resolve_cache_dir([NSString stringWithUTF8String:params->stem.ptr], true);
+    NSString *stem = resolve_cache_dir([NSString stringWithUTF8String:stem_str], true);
+    NSMutableData *archives = [NSMutableData data];
     if (stem)
-      remove_other_versions(stem, [NSString stringWithUTF8String:params->kept.ptr]);
+      remove_other_versions(stem, [NSString stringWithUTF8String:kept_str], archives);
+    return (obj_handle_t)dispatch_data_create(archives.bytes, archives.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
-  return 0;
 }
 
 #ifndef MULLION_NO_PRIVATE_API
@@ -430,11 +716,7 @@ extern NSString* MTLGetShaderCachePath();
 // added to, and leaves it there when the archive and its process are gone (macOS 27.3, 1.6 MB each). every process
 // holds the cache folder's lock shared for as long as it lives, so one that takes it alone finds only folders of
 // processes that ended: those are removed, off this thread. the lock is this process's alone: one it starts (Wine's
-// explorer) does not keep it.
-// with the lock taken alone, Metal's record of which archive entries the program used (archiveUsage.db, LMDB) is
-// removed too once it is past 768 KB: Metal gives it a map of 1 MB and never trims it, and once full every write to it
-// fails (MDB_MAP_FULL, logged at each) for all the program's later runs. a long session adds some 70 KB. here and not
-// off this thread, before Metal opens it; Metal starts another
+// explorer) does not keep it
 static void
 remove_archive_folders(NSString *cache) {
   int lock = open([cache stringByAppendingPathComponent:@"mullion.lock"].fileSystemRepresentation,
@@ -446,12 +728,13 @@ remove_archive_folders(NSString *cache) {
     for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cache error:nil])
       if ([name hasPrefix:@"gpuarchiver-"])
         [ended addObject:[cache stringByAppendingPathComponent:name]];
+    // Metal's archiveUsage.db has a 1 MB LMDB map and is never trimmed; once full, every write fails with MDB_MAP_FULL.
+    // Remove it synchronously while we hold LOCK_EX before Metal opens it, once past 768 KB.
     NSString *usage = [cache stringByAppendingPathComponent:@"archiveUsage.db"];
     struct stat st;
     if (!stat([usage stringByAppendingPathComponent:@"data.mdb"].fileSystemRepresentation, &st) &&
-        st.st_size >= (768 << 10) && [[NSFileManager defaultManager] removeItemAtPath:usage error:nil])
-      NSLog(@"[mullion] Metal's record of archive use was nearly full (%lld KB): removed %@",
-            (long long)st.st_size >> 10, usage);
+        st.st_size >= (768 << 10))
+      [[NSFileManager defaultManager] removeItemAtPath:usage error:nil];
   }
   while (flock(lock, LOCK_SH) && errno == EINTR)
     ;
@@ -554,28 +837,25 @@ limit_cache_folders(NSString *cache) {
   });
 }
 
-int
-_WMTSetMetalShaderCachePath(void *obj) {
-  struct unixcall_setmetalcachepath *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+bool
+unix_WMTSetMetalShaderCachePath(const char *path_str) {
+  NSString *path = [[NSString alloc] initWithCString:path_str encoding:NSUTF8StringEncoding];
   NSString *resolved_path = resolve_cache_dir(path, false);
   MTLSetShaderCachePath(resolved_path);
-  params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
-  if (params->ret_success) {
+  bool success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
+  if (success) {
     remove_archive_folders(resolved_path);
     limit_cache_folders(resolved_path);
   }
   [path release];
-  return 0;
-};
+  return success;
+}
 
 #else
 
-int
-WMTSetMetalShaderCachePath(void *obj) {
-  struct unixcall_setmetalcachepath *params = obj;
-  params->ret_success = 0;
-  return 0;
+bool
+unix_WMTSetMetalShaderCachePath(const char *path_str) {
+  return false;
 }
 
 #endif

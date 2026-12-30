@@ -3,9 +3,98 @@
 // draw that binds them d3d9_device_draw.cpp's).
 #include "d3d9_device.hpp"
 #include <algorithm>
+#include <bit>
 #include <vector>
 
 namespace mullion::d3d9 {
+
+// what the pools take, the same for a texture of every kind but for the usages it has at all (Wine device.c and
+// d3d9ex.c, test_resource_access)
+HRESULT
+MTLD3D9Device::check_texture_pool(D3DPOOL pool, DWORD usage, DWORD usages) const {
+  // D3D9Ex has no managed pool (Wine d3d9ex.c test_resource_access, tests 14 to 16)
+  if (extended_ && pool == D3DPOOL_MANAGED)
+    return D3DERR_INVALIDCALL;
+  // a default-pool resource belongs to the device the frames failed on, which a Reset replaces: one made while the
+  // device is lost would be a resource of the device that is gone (IDirect3DDevice9::Reset). a managed texture is the
+  // CPU's and is made as it always is
+  if (pool == D3DPOOL_DEFAULT) {
+    if (HRESULT lost = lost_reason(); FAILED(lost))
+      return lost;
+  }
+  const bool target = usage & D3DUSAGE_RENDERTARGET, dynamic = usage & D3DUSAGE_DYNAMIC;
+  const bool pooled = pool == D3DPOOL_DEFAULT ||
+                      ((pool == D3DPOOL_MANAGED || pool == D3DPOOL_SCRATCH) && !dynamic) || pool == D3DPOOL_SYSTEMMEM;
+  // a target is a default-pool texture, and one the CPU streams into is no target
+  if (!pooled || (usage & ~usages) || (target && dynamic) ||
+      ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) && pool != D3DPOOL_DEFAULT)) {
+    ERR_ONCE("D3D9: no texture in pool ", (unsigned)pool, " with usage 0x", std::hex, usage, ".");
+    return D3DERR_INVALIDCALL;
+  }
+  return S_OK;
+}
+
+// the D3D11 texture of a 2D or a cube texture, and the view a draw samples it through. the caller describes its size,
+// levels, slices, format and what it is bound as beyond being sampled.
+// `generate`: its levels below the top one can be made out of it, when the game asks (GenerateMipSubLevels) or, with
+// AUTOGENMIPMAP, when a draw samples it after that one was written: such a texture has the whole chain under the one
+// level the game sees. D3D11 makes them through a render target view of the whole chain. where the format or the
+// device cannot, `generate` is cleared and the levels the game authored are all there: nothing reduces the chain
+// behind its back
+HRESULT
+MTLD3D9Device::create_sampled_texture(
+    D3D11_TEXTURE2D_DESC desc, DXGI_FORMAT read_format, bool cpu_pool, DWORD usage, UINT chain, bool &generate,
+    ComPtr<ID3D11Texture2D> &texture, ComPtr<ID3D11ShaderResourceView> &view
+) {
+  // a dynamic texture's levels are the CPU's and are uploaded on unlock: D3D11 maps a texture with WRITE_DISCARD only,
+  // which would throw away the pixels a NOOVERWRITE lock leaves alone, so the texture is the device's and the bytes
+  // the application writes reach it through the upload (the same rows a map would hand back)
+  desc.SampleDesc.Count = 1;
+  desc.Usage = cpu_pool ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+  desc.CPUAccessFlags = cpu_pool ? (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE) : 0;
+  if (!cpu_pool)
+    desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+  if (usage & D3DUSAGE_RENDERTARGET)
+    desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+
+  UINT support = 0;
+  generate = generate && !cpu_pool && SUCCEEDED(d3d11_device_->CheckFormatSupport(read_format, &support)) &&
+             (support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN);
+  if (generate) {
+    auto generated = desc;
+    generated.BindFlags |= D3D11_BIND_RENDER_TARGET;
+    generated.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    if (usage & D3DUSAGE_AUTOGENMIPMAP)
+      generated.MipLevels = chain;
+    if (SUCCEEDED(d3d11_device_->CreateTexture2D(&generated, nullptr, &texture)))
+      desc = generated;
+    else // the format can but the device refuses the binding it needs
+      generate = false;
+  }
+  if (!generate) {
+    if (HRESULT hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &texture); FAILED(hr)) {
+      ERR("D3D9: no texture of ", desc.Width, "x", desc.Height, " with ", desc.MipLevels, " levels: 0x", std::hex, hr);
+      return D3DERR_INVALIDCALL;
+    }
+  }
+  if (cpu_pool)
+    return S_OK;
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC view_desc{};
+  view_desc.Format = read_format;
+  if (desc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
+    view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    view_desc.TextureCube.MipLevels = desc.MipLevels;
+  } else {
+    view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    view_desc.Texture2D.MipLevels = desc.MipLevels;
+  }
+  if (FAILED(d3d11_device_->CreateShaderResourceView(texture.Get(), &view_desc, &view))) {
+    ERR_ONCE("D3D9: the texture's view is not there, so the texture is not either.");
+    return D3DERR_INVALIDCALL;
+  }
+  return S_OK;
+}
 
 // a texture a draw samples: a D3D11 texture over the same device, whose bytes are the CPU's while its pool lets the
 // CPU write them (a managed texture's are), with the levels asked for and the view a draw samples it through. a level
@@ -57,52 +146,20 @@ MTLD3D9Device::CreateTexture(
     return D3DERR_INVALIDCALL;
   }
   // a compressed texture is stored as four-by-four blocks, so D3D9 makes only ones whose size is whole blocks
-  if (block_size(format) && ((width & 3) || (height & 3))) {
+  if (!valid_block_size(format, width, height)) {
     ERR_ONCE(
         "D3D9: a compressed texture is made of whole four-by-four blocks, so its size is a multiple of four; ", width,
         "x", height, " is not."
     );
     return D3DERR_INVALIDCALL;
   }
-  if (pool != D3DPOOL_DEFAULT && pool != D3DPOOL_MANAGED && pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_SCRATCH &&
-      !user_memory) {
-    ERR_ONCE("D3D9: texture pool ", (unsigned)pool, " is not made.");
-    return D3DERR_INVALIDCALL;
-  }
-  // D3D9Ex has no managed pool at all (Wine d3d9ex.c test_resource_access tests 14 to 16; d3d9 texture.c
-  // d3d9_texture_init refuses D3DPOOL_MANAGED on an extended device)
-  if (extended_ && pool == D3DPOOL_MANAGED)
-    return D3DERR_INVALIDCALL;
-  // a default-pool resource belongs to the device the frames failed on, which a Reset replaces: one made while the
-  // device is lost would be a resource of the device that is gone (IDirect3DDevice9::Reset). A managed texture is the
-  // CPU's and is made as it always is
-  if (pool == D3DPOOL_DEFAULT) {
-    if (HRESULT lost = lost_reason(); FAILED(lost))
-      return lost;
-  }
-  const bool cpu_pool = pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH || user_memory;
-  // A render-target texture is one a frame is drawn into and later samples: it is a default-pool resource with a render
-  // target view of each level. A dynamic texture is one the CPU streams into, locked with DISCARD or NOOVERWRITE: it is
-  // a default-pool resource whose levels are mapped for writing. WRITEONLY is a buffer usage, not a texture's (Wine
-  // device.c test_lockrect_invalid refuses CreateTexture(..., D3DUSAGE_WRITEONLY, ...)).
-  // DEPTHSTENCIL marks a depth texture (Wine test_resource_access).
-  if (usage & D3DUSAGE_WRITEONLY)
-    return D3DERR_INVALIDCALL;
-  if (usage & ~(DWORD)(D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_DYNAMIC | D3DUSAGE_AUTOGENMIPMAP)) {
-    ERR_ONCE(
-        "D3D9: texture usage 0x", std::hex, usage, " is not honoured yet."
-    );
-    return D3DERR_INVALIDCALL;
-  }
-  if ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_DYNAMIC)) && pool != D3DPOOL_DEFAULT) {
-    ERR_ONCE("D3D9: a used texture (render target, depth-stencil or dynamic) is a default-pool texture; pool ",
-             (unsigned)pool, " is refused.");
-    return D3DERR_INVALIDCALL;
-  }
-  if ((usage & D3DUSAGE_RENDERTARGET) && (usage & D3DUSAGE_DYNAMIC)) {
-    ERR_ONCE("D3D9: a texture is a render target or dynamic, not both.");
-    return D3DERR_INVALIDCALL;
-  }
+  // a render target texture is one a frame is drawn into and later samples. a dynamic one the CPU streams into, locked
+  // with DISCARD or NOOVERWRITE. WRITEONLY is a buffer usage, not a texture's (Wine device.c test_lockrect_invalid)
+  if (HRESULT hr = check_texture_pool(
+          pool, usage, D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_DYNAMIC | D3DUSAGE_AUTOGENMIPMAP
+      );
+      FAILED(hr))
+    return hr;
   // D3DUSAGE_AUTOGENMIPMAP stays only out of D3DPOOL_SYSTEMMEM (Wine texture.c d3d9_texture_init), and holds a
   // texture of a single level: the chain is generated from that one when the game asks, so level 1 and beyond are
   // refused to lock and the top level mapping is what a game reads (Wine device.c test_device_create_texture
@@ -115,20 +172,16 @@ MTLD3D9Device::CreateTexture(
     return D3DERR_INVALIDCALL;
 
   // the levels a D3D9 texture is asked for: the ones it names, or (none named) the whole chain down to one texel
-  UINT chain = 1;
-  for (UINT size = std::max(width, height); size > 1; size >>= 1)
-    chain++;
+  const UINT chain = std::bit_width(std::max(width, height));
   if (levels > chain) {
     ERR_ONCE("D3D9: a texture asked for ", levels, " levels; this size has ", chain, " (the whole chain down to one "
                                                                                         "texel).");
     return D3DERR_INVALIDCALL;
   }
-  UINT level_count = levels ? levels : chain;
   // a system-memory texture takes any chain the game names, the whole one and a part of it (Wine device.c
   // test_systemmem: a single level of a 128 texel texture is made, tests/d3d9/d3d9_texture.cpp,
   // tests/d3d9/d3d9_transfer.cpp)
-  if (usage & D3DUSAGE_AUTOGENMIPMAP)
-    level_count = 1;
+  const UINT level_count = usage & D3DUSAGE_AUTOGENMIPMAP ? 1 : levels ? levels : chain;
 
   // a depth texture is made typeless so that the one resource is both the depth-stencil view a draw tests against and
   // the shader resource a shadow map samples (Wine visual.c shadow_test)
@@ -140,76 +193,23 @@ MTLD3D9Device::CreateTexture(
   desc.MipLevels = level_count;
   desc.ArraySize = 1;
   desc.Format = resource_format;
-  desc.SampleDesc.Count = 1;
-  // A dynamic texture's levels are the CPU's and are uploaded on unlock: D3D11 maps a texture with WRITE_DISCARD only,
-  // which would throw away the pixels a NOOVERWRITE lock leaves alone, so the texture is the device's and the bytes
-  // the application writes reach it through the upload (the same rows a map would hand back)
-  desc.Usage = cpu_pool ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
-  desc.BindFlags = 0;
-  desc.CPUAccessFlags = cpu_pool ? (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE) : 0;
-  if (!cpu_pool)
-    desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
-  if (usage & D3DUSAGE_RENDERTARGET)
-    desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-  if (depth_format)
-    desc.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
-  // A managed texture's levels below the top one are made out of it only when the game asks (GenerateMipSubLevels),
-  // which D3D11 does through a render target view of the whole chain; the chain itself is made whether or not this
-  // format can be generated, so the levels the game authored survive and GetLevelCount is the count it asked for. A
-  // compressed format's levels are always the game's own blocks (D3D11 makes no level of a compressed texture out of
-  // another). Nothing reduces the chain to one level behind the game's back.
-  bool can_generate_mips = false;
-  if (!cpu_pool && level_count > 1 && !(usage & D3DUSAGE_DYNAMIC)) {
-    UINT support = 0;
-    if (SUCCEEDED(d3d11_device_->CheckFormatSupport(dxgi_format, &support)) &&
-        (support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)) {
-      desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-      desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
-      can_generate_mips = true;
-    }
-  }
-
+  desc.BindFlags = depth_format ? D3D11_BIND_DEPTH_STENCIL : 0;
+  // a depth format and a compressed one are never made out of another level
+  bool generate = !depth_format &&
+                  (usage & D3DUSAGE_AUTOGENMIPMAP ? chain > 1 : level_count > 1 && !(usage & D3DUSAGE_DYNAMIC));
+  const bool cpu_pool = pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH;
   ComPtr<ID3D11Texture2D> d3d11_texture;
-  HRESULT create_hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &d3d11_texture);
-  if (FAILED(create_hr) && can_generate_mips) {
-    // the format said it can generate mips but the device refuses the render-target binding that needs: the chain is
-    // still the game's, it simply cannot be generated here. The requested level count is kept.
-    desc.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
-    desc.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    can_generate_mips = false;
-    create_hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &d3d11_texture);
-  }
-  if (FAILED(create_hr)) {
-    ERR("D3D9: no texture of ", width, "x", height, " with ", level_count, " levels: 0x", std::hex, create_hr);
-    return D3DERR_INVALIDCALL;
-  }
-
   ComPtr<ID3D11ShaderResourceView> view;
-  if (!cpu_pool) {
-    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc{};
-    view_desc.Format = read_format;
-    view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    view_desc.Texture2D.MostDetailedMip = 0;
-    view_desc.Texture2D.MipLevels = level_count;
-    if (FAILED(d3d11_device_->CreateShaderResourceView(d3d11_texture.Get(), &view_desc, &view))) {
-      ERR_ONCE("D3D9: the texture's view is not there, so the texture is not either.");
-      return D3DERR_INVALIDCALL;
-    }
-  }
+  if (HRESULT hr = create_sampled_texture(desc, read_format, cpu_pool, usage, chain, generate, d3d11_texture, view);
+      FAILED(hr))
+    return hr;
 
   ComPtr<MTLD3D9Texture> result;
   result.Attach(new MTLD3D9Texture(
-      static_cast<IDirect3DDevice9 *>(this), d3d11_texture, view, context_, format, pool, level_count, can_generate_mips,
+      static_cast<IDirect3DDevice9 *>(this), d3d11_texture, view, context_, format, pool, level_count, generate,
       usage, user_memory ? reinterpret_cast<void *>(*shared_handle) : nullptr,
       user_memory ? (format == D3DFMT_L8 ? width : width * 4) : 0
   ));
-
-  if (pool == D3DPOOL_DEFAULT) {
-    uint64_t bytes = (uint64_t)width * height * 4;
-    for (UINT level = 1; level < level_count; level++)
-      bytes += bytes / 4;
-    tracked_texture_bytes_ += bytes;
-  }
 
   *texture = result.Detach();
   return S_OK;
@@ -238,106 +238,46 @@ MTLD3D9Device::CreateCubeTexture(
     );
     return D3DERR_INVALIDCALL;
   }
-  if (block_size(format) && (edge & 3)) {
+  if (!valid_block_size(format, edge, edge)) {
     ERR_ONCE("D3D9: a compressed cube texture's edge is a multiple of four; ", edge, " is not.");
     return D3DERR_INVALIDCALL;
   }
-  if (pool != D3DPOOL_DEFAULT && pool != D3DPOOL_MANAGED && pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_SCRATCH) {
-    ERR_ONCE("D3D9: cube texture pool ", (unsigned)pool, " is not made.");
-    return D3DERR_INVALIDCALL;
-  }
-  // D3D9Ex has no managed pool (Wine d3d9ex.c test_resource_access test 14, CUBE)
-  if (extended_ && pool == D3DPOOL_MANAGED)
-    return D3DERR_INVALIDCALL;
-  if (pool == D3DPOOL_DEFAULT) {
-    if (HRESULT lost = lost_reason(); FAILED(lost))
-      return lost;
-  }
-  if (usage & ~(DWORD)(D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC | D3DUSAGE_AUTOGENMIPMAP)) {
-    ERR_ONCE("D3D9: cube texture usage 0x", std::hex, usage, " is not honoured yet.");
-    return D3DERR_INVALIDCALL;
-  }
-  // AUTOGENMIPMAP is allowed on MANAGED (Wine device.c test_cube_texture_mipmap_gen); RT/DYNAMIC need DEFAULT.
-  if ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC)) && pool != D3DPOOL_DEFAULT) {
-    ERR_ONCE("D3D9: a render-target or dynamic cube texture is a default-pool texture; pool ", (unsigned)pool,
-             " is refused.");
-    return D3DERR_INVALIDCALL;
-  }
-  if ((usage & D3DUSAGE_RENDERTARGET) && (usage & D3DUSAGE_DYNAMIC)) {
-    ERR_ONCE("D3D9: a cube texture is a render target or dynamic, not both.");
-    return D3DERR_INVALIDCALL;
-  }
+  // AUTOGENMIPMAP is allowed on MANAGED (Wine device.c test_cube_texture_mipmap_gen)
+  if (HRESULT hr = check_texture_pool(pool, usage, D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC | D3DUSAGE_AUTOGENMIPMAP);
+      FAILED(hr))
+    return hr;
 
-  UINT chain = 1;
-  for (UINT size = edge; size > 1; size >>= 1)
-    chain++;
+  const UINT chain = std::bit_width(edge);
   if (levels > chain) {
     ERR_ONCE("D3D9: a cube texture asked for ", levels, " levels; this edge has ", chain, ".");
     return D3DERR_INVALIDCALL;
   }
-  UINT level_count = levels ? levels : chain;
+  // an AUTOGENMIPMAP cube is one level, as a 2D texture with the flag is (CreateTexture)
+  if ((usage & D3DUSAGE_AUTOGENMIPMAP) && levels > 1)
+    return D3DERR_INVALIDCALL;
+  const UINT level_count = usage & D3DUSAGE_AUTOGENMIPMAP ? 1 : levels ? levels : chain;
 
-  const bool cpu_pool = pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH;
   D3D11_TEXTURE2D_DESC desc{};
   desc.Width = edge;
   desc.Height = edge;
   desc.MipLevels = level_count;
   desc.ArraySize = 6;
   desc.Format = dxgi_format;
-  desc.SampleDesc.Count = 1;
-  desc.Usage = cpu_pool ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
-  desc.BindFlags = cpu_pool ? 0u : D3D11_BIND_SHADER_RESOURCE;
-  desc.CPUAccessFlags = cpu_pool ? (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE) : 0u;
   desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
-  if (usage & D3DUSAGE_RENDERTARGET)
-    desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-  bool can_generate_mips = false;
-  if (!cpu_pool && level_count > 1 && !(usage & D3DUSAGE_DYNAMIC) &&
-      ((usage & D3DUSAGE_AUTOGENMIPMAP) || !(usage & D3DUSAGE_RENDERTARGET))) {
-    UINT support = 0;
-    if (SUCCEEDED(d3d11_device_->CheckFormatSupport(dxgi_format, &support)) &&
-        (support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)) {
-      desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-      desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
-      can_generate_mips = true;
-    }
-  }
-  if ((usage & D3DUSAGE_AUTOGENMIPMAP) && !cpu_pool) {
-    desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-    desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    can_generate_mips = true;
-  }
-
+  bool generate = usage & D3DUSAGE_AUTOGENMIPMAP
+                      ? chain > 1
+                      : level_count > 1 && !(usage & (D3DUSAGE_DYNAMIC | D3DUSAGE_RENDERTARGET));
+  const bool cpu_pool = pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH;
   ComPtr<ID3D11Texture2D> d3d11_texture;
-  HRESULT create_hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &d3d11_texture);
-  if (FAILED(create_hr) && can_generate_mips) {
-    desc.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
-    desc.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    can_generate_mips = false;
-    create_hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &d3d11_texture);
-  }
-  if (FAILED(create_hr)) {
-    ERR("D3D9: no cube texture of edge ", edge, " with ", level_count, " levels: 0x", std::hex, create_hr);
-    return D3DERR_INVALIDCALL;
-  }
-
   ComPtr<ID3D11ShaderResourceView> view;
-  if (!cpu_pool) {
-    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc{};
-    view_desc.Format = dxgi_format;
-    view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-    view_desc.TextureCube.MostDetailedMip = 0;
-    view_desc.TextureCube.MipLevels = level_count;
-    if (FAILED(d3d11_device_->CreateShaderResourceView(d3d11_texture.Get(), &view_desc, &view))) {
-      ERR_ONCE("D3D9: the cube texture's view is not there, so the texture is not either.");
-      return D3DERR_INVALIDCALL;
-    }
-  }
+  if (HRESULT hr = create_sampled_texture(desc, dxgi_format, cpu_pool, usage, chain, generate, d3d11_texture, view);
+      FAILED(hr))
+    return hr;
 
   ComPtr<MTLD3D9CubeTexture> result;
   result.Attach(new MTLD3D9CubeTexture(
       static_cast<IDirect3DDevice9 *>(this), d3d11_texture, view, context_, format, pool, level_count,
-      can_generate_mips, usage
+      generate, usage
   ));
   *texture = result.Detach();
   return S_OK;
@@ -365,68 +305,38 @@ MTLD3D9Device::CreateVolumeTexture(
     );
     return D3DERR_INVALIDCALL;
   }
-  // GPU pools need a DXGI mapping; SCRATCH/SYSTEMMEM may be CPU-only (Wine test_volume_blocks YUY2).
-  if (dxgi_format == DXGI_FORMAT_UNKNOWN && !cpu_pool) {
+  // GPU pools need a DXGI mapping; SCRATCH and SYSTEMMEM may be CPU-only (Wine test_volume_blocks YUY2).
+  if (dxgi_format == DXGI_FORMAT_UNKNOWN && !(cpu_pool && format_row_pitch(format, width))) {
     ERR_ONCE("D3D9: no volume texture of format ", (unsigned)format, ".");
     return D3DERR_INVALIDCALL;
   }
-  if (dxgi_format == DXGI_FORMAT_UNKNOWN && !format_row_pitch(format, width) && format != D3DFMT_YUY2 &&
-      format != D3DFMT_UYVY) {
-    ERR_ONCE("D3D9: volume format ", (unsigned)format, " has no CPU layout in this build.");
-    return D3DERR_INVALIDCALL;
-  }
-  if (pool != D3DPOOL_DEFAULT && pool != D3DPOOL_MANAGED && pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_SCRATCH) {
-    ERR_ONCE("D3D9: volume texture pool ", (unsigned)pool, " is not made.");
-    return D3DERR_INVALIDCALL;
-  }
-  // D3D9Ex has no managed pool (Wine d3d9ex.c test_resource_access test 14, VOLUME)
-  if (extended_ && pool == D3DPOOL_MANAGED)
-    return D3DERR_INVALIDCALL;
-  if (pool == D3DPOOL_DEFAULT) {
-    if (HRESULT lost = lost_reason(); FAILED(lost))
-      return lost;
-  }
-  if (usage & ~(DWORD)D3DUSAGE_DYNAMIC) {
-    ERR_ONCE("D3D9: volume texture usage 0x", std::hex, usage, " is not honoured yet (dynamic is).");
-    return D3DERR_INVALIDCALL;
-  }
-  // DYNAMIC is DEFAULT or SYSTEMMEM only; MANAGED/SCRATCH + DYNAMIC is INVALIDCALL (Wine device.c volume pool table).
-  if ((usage & D3DUSAGE_DYNAMIC) && pool != D3DPOOL_DEFAULT && pool != D3DPOOL_SYSTEMMEM) {
-    ERR_ONCE("D3D9: a dynamic volume texture is default or system-memory; pool ", (unsigned)pool, " is refused.");
-    return D3DERR_INVALIDCALL;
-  }
+  if (HRESULT hr = check_texture_pool(pool, usage, D3DUSAGE_DYNAMIC); FAILED(hr))
+    return hr;
   // DXT volumes enforce whole-block dimensions (Wine create_size_checked); YUY2 does not.
-  if (block_size(format) && ((width & 3) || (height & 3))) {
+  if (!valid_block_size(format, width, height)) {
     ERR_ONCE("D3D9: a compressed volume texture's width and height are multiples of four; ", width, "x", height,
              " is not.");
     return D3DERR_INVALIDCALL;
   }
-  if (!format_row_pitch(format, width) && dxgi_format == DXGI_FORMAT_UNKNOWN) {
-    ERR_ONCE("D3D9: volume format ", (unsigned)format, " has no CPU layout in this build.");
-    return D3DERR_INVALIDCALL;
-  }
-
-  UINT longest = std::max(width, std::max(height, depth));
-  UINT chain = 1;
-  for (UINT size = longest; size > 1; size >>= 1)
-    chain++;
+  const UINT chain = std::bit_width(std::max({width, height, depth}));
   if (levels > chain) {
     ERR_ONCE("D3D9: a volume texture asked for ", levels, " levels; this size has ", chain, ".");
     return D3DERR_INVALIDCALL;
   }
-  UINT level_count = levels ? levels : chain;
+  const UINT level_count = levels ? levels : chain;
 
+  auto cpu_volume = [&] {
+    *texture = new MTLD3D9VolumeTexture(
+        static_cast<IDirect3DDevice9 *>(this), format, pool, width, height, depth, level_count, usage
+    );
+    return S_OK;
+  };
   // YUY2/UYVY and other non-DXGI volume formats: Wine only creates them without driver support in SCRATCH
   // (test_volume_blocks need_driver_support). SYSTEMMEM/DEFAULT/MANAGED require CheckDeviceFormat support.
   if (dxgi_format == DXGI_FORMAT_UNKNOWN || format == D3DFMT_YUY2 || format == D3DFMT_UYVY) {
     if (pool != D3DPOOL_SCRATCH)
       return D3DERR_INVALIDCALL;
-    ComPtr<MTLD3D9VolumeTexture> result;
-    result.Attach(new MTLD3D9VolumeTexture(
-        static_cast<IDirect3DDevice9 *>(this), format, pool, width, height, depth, level_count, usage
-    ));
-    *texture = result.Detach();
-    return S_OK;
+    return cpu_volume();
   }
 
   D3D11_TEXTURE3D_DESC desc{};
@@ -436,19 +346,13 @@ MTLD3D9Device::CreateVolumeTexture(
   desc.MipLevels = level_count;
   desc.Format = dxgi_format;
   desc.Usage = cpu_pool ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
-  desc.BindFlags = cpu_pool ? 0u : D3D11_BIND_SHADER_RESOURCE;
+  desc.BindFlags = cpu_pool ? 0u : UINT{D3D11_BIND_SHADER_RESOURCE};
   desc.CPUAccessFlags = cpu_pool ? (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE) : 0u;
 
   ComPtr<ID3D11Texture3D> d3d11_texture;
   HRESULT create_hr = d3d11_device_->CreateTexture3D(&desc, nullptr, &d3d11_texture);
-  if (FAILED(create_hr) && cpu_pool) {
-    ComPtr<MTLD3D9VolumeTexture> result;
-    result.Attach(new MTLD3D9VolumeTexture(
-        static_cast<IDirect3DDevice9 *>(this), format, pool, width, height, depth, level_count, usage
-    ));
-    *texture = result.Detach();
-    return S_OK;
-  }
+  if (FAILED(create_hr) && cpu_pool)
+    return cpu_volume();
   if (FAILED(create_hr)) {
     ERR("D3D9: no volume texture of ", width, "x", height, "x", depth, ": 0x", std::hex, create_hr);
     return D3DERR_INVALIDCALL;
@@ -492,7 +396,51 @@ bool texture_stage_slot(DWORD stage, UINT &slot) {
   return false;
 }
 
+// whether a texture is a depth-stencil one: a depth texture is made typeless (to_typeless_depth_format), and a pixel
+// shader comparison-samples it (d3d9_shader.hpp PixelVariant; Wine wined3d glsl_is_shadow_sampler)
+bool
+samples_as_shadow(IMTLD3D9Texture *source) {
+  // INTZ, DF16 and DF24 are read for their depth, not compared against (DXVK D3D9CommonTexture::DetermineShadowState)
+  if (!source || is_depth_fetch_format(source->d3d9_format()) || !source->texture())
+    return false;
+  D3D11_TEXTURE2D_DESC desc{};
+  source->texture()->GetDesc(&desc);
+  switch (desc.Format) {
+  case DXGI_FORMAT_R16_TYPELESS:
+  case DXGI_FORMAT_R24G8_TYPELESS:
+  case DXGI_FORMAT_R32_TYPELESS:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// the formats of one channel, which FETCH4 reads, except the depth ones a sample compares
+bool
+has_fetch4(IMTLD3D9Texture &texture) {
+  if (texture.dimension() != D3DRTYPE_TEXTURE)
+    return false;
+  switch (DWORD(texture.d3d9_format())) {
+  case D3DFMT_L8:
+  case D3DFMT_L16:
+  case D3DFMT_A8:
+  case D3DFMT_R16F:
+  case D3DFMT_R32F:
+  case kATI1Format:
+    return true;
+  default:
+    return is_depth_fetch_format(texture.d3d9_format());
+  }
+}
+
 } // namespace
+
+void
+MTLD3D9Device::update_fetch4(UINT slot) {
+  auto *texture = texture_sources_[slot];
+  const bool fetches = sampler_states_[slot].fetches4() && texture && has_fetch4(*texture);
+  fetch4_textures_ = (fetch4_textures_ & ~(1u << slot)) | UINT(fetches) << slot;
+}
 
 // the textures a draw samples: the sixteen pixel stages, and the four vertex samplers the API names 257..260, each
 // keeping the texture SetTexture set for it. The public id is what a state block records, so the two namespaces
@@ -504,27 +452,22 @@ MTLD3D9Device::SetTexture(DWORD stage, IDirect3DBaseTexture9 *texture) {
     ERR_ONCE("D3D9: stage ", stage, " is not a pixel stage (0..15) or D3DVERTEXTEXTURESAMPLER0..3 (257..260).");
     return D3DERR_INVALIDCALL;
   }
-  if (!texture) {
-    if (texture_sources_[slot]) {
-      texture_sources_[slot]->release_private_ref();
-      texture_sources_[slot] = nullptr;
-    }
-    textures_[slot] = nullptr;
-    if (recording_)
-      record(StateKey{StateKey::Texture, stage, 0});
-    return S_OK;
+  if (texture != textures_[slot]) {
+    auto next = texture_of(texture);
+    if (next)
+      next->add_private_ref();
+    auto old = texture_sources_[slot];
+    texture_sources_[slot] = next;
+    textures_[slot] = texture;
+    if (slot < kFixedStages && fixed_texture(old) != fixed_texture(next))
+      touch_fixed(Stale::No, Stale::Program);
+    depth_textures_ = (depth_textures_ & ~(1u << slot)) | UINT(samples_as_shadow(next)) << slot;
+    generated_textures_ = (generated_textures_ & ~(1u << slot)) | UINT(next && next->generates_levels()) << slot;
+    update_fetch4(slot);
+    touch_textures(1u << slot);
+    if (old)
+      old->release_private_ref();
   }
-
-  // look up without calling through the public vtbl (Wine device.c test_get_set_texture replaces lpVtbl with
-  // 0xdeadbeef and still expects SetTexture to succeed)
-  IMTLD3D9Texture *ours = lookup_base_texture(texture);
-  if (!ours)
-    return D3DERR_INVALIDCALL;
-  if (texture_sources_[slot])
-    texture_sources_[slot]->release_private_ref();
-  ours->add_private_ref();
-  textures_[slot] = texture;
-  texture_sources_[slot] = ours;
   if (recording_)
     record(StateKey{StateKey::Texture, stage, 0});
   return S_OK;
@@ -541,36 +484,6 @@ MTLD3D9Device::GetTexture(DWORD stage, IDirect3DBaseTexture9 **texture) {
   return S_OK;
 }
 
-// the texture a stage with none samples: D3D9's default texture is one opaque white texel, which a program that samples
-// an empty stage reads the way it reads any other texture. it is made once and bound as a draw's input when the pixel
-// shader samples and SetTexture has set nothing
-HRESULT
-MTLD3D9Device::ensure_default_texture() {
-  if (default_texture_view_)
-    return S_OK;
-  D3D11_TEXTURE2D_DESC desc{};
-  desc.Width = 1;
-  desc.Height = 1;
-  desc.MipLevels = 1;
-  desc.ArraySize = 1;
-  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-  desc.SampleDesc.Count = 1;
-  desc.Usage = D3D11_USAGE_DEFAULT;
-  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-  const DWORD white = 0xFFFFFFFF;
-  D3D11_SUBRESOURCE_DATA data{};
-  data.pSysMem = &white;
-  data.SysMemPitch = sizeof(white);
-  if (FAILED(d3d11_device_->CreateTexture2D(&desc, &data, &default_texture_)) ||
-      FAILED(d3d11_device_->CreateShaderResourceView(default_texture_.Get(), nullptr, &default_texture_view_))) {
-    default_texture_.Reset();
-    default_texture_view_.Reset();
-    ERR_ONCE("D3D9: the default texture (the white texel a stage with no texture samples) is not made.");
-    return D3DERR_INVALIDCALL;
-  }
-  return S_OK;
-}
-
 // a sampler is a stage's: D3D9's stage # samples through sampler #. Stages 0..15 are the pixel samplers and 16..19
 // the vertex samplers, which are separate namespaces even though both number their shader registers from 0
 HRESULT
@@ -580,7 +493,13 @@ MTLD3D9Device::SetSamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD va
     ERR_ONCE("D3D9: sampler ", sampler, " is not a pixel sampler (0..15) or D3DVERTEXTEXTURESAMPLER0..3.");
     return D3DERR_INVALIDCALL;
   }
-  const HRESULT hr = sampler_states_[slot].set(type, value);
+  HRESULT hr = S_OK;
+  if (DWORD current; FAILED(sampler_states_[slot].get(type, &current)) || current != value) {
+    touch_textures(1u << slot);
+    hr = sampler_states_[slot].set(type, value);
+    if (type == D3DSAMP_MIPMAPLODBIAS)
+      update_fetch4(slot);
+  }
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::Sampler, sampler, (UINT)type});
   return hr;
@@ -594,8 +513,6 @@ MTLD3D9Device::GetSamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD *v
   return sampler_states_[slot].get(type, value);
 }
 
-// the fixed-function blender has two stages (the caps' MaxTextureBlendStages): stage 0 and the extra the extended
-// pixel shader blends after it
 HRESULT
 MTLD3D9Device::SetTextureStageState(DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value) {
   if (stage >= kMaxBlendStages) {
@@ -603,7 +520,12 @@ MTLD3D9Device::SetTextureStageState(DWORD stage, D3DTEXTURESTAGESTATETYPE type, 
              " stages (MaxTextureBlendStages); stage ", stage, "'s operations are refused.");
     return D3DERR_INVALIDCALL;
   }
+  DWORD before = 0, after = 0;
+  texture_stages_[stage].get(type, &before);
   const HRESULT hr = texture_stages_[stage].set(type, value);
+  texture_stages_[stage].get(type, &after);
+  if (after != before)
+    touch_fixed(fixed_vertex_reads(type), fixed_pixel_reads(type));
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::TextureStage, stage, (UINT)type});
   return hr;

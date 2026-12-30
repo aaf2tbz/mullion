@@ -10,7 +10,7 @@ d3d10_link_depends = []
 d3d10core_deps = [ d3d11_dep, dxgi_dep, util_dep ]
 
 if mullion_crossbuild
-  d3d10core_lib = shared_library('d3d10core', d3d10core_src, d3d10core_res,
+  d3d10core_dll = shared_library('d3d10core', d3d10core_src, d3d10core_res,
     name_prefix         : '',
     dependencies        : d3d10core_deps,
     include_directories : [ mullion_include_path ],
@@ -22,23 +22,23 @@ if mullion_crossbuild
   )
 else
   # Native: linked into the single dylib (see src/mullion-native).
-  d3d10core_lib = static_library('d3d10core', d3d10core_src, d3d10core_res,
+  d3d10core_dll = static_library('d3d10core', d3d10core_src, d3d10core_res,
     dependencies        : d3d10core_deps,
     include_directories : [ mullion_include_path ],
   )
 endif
 
 d3d10core_dep = declare_dependency(
-  link_with           : [ d3d10core_lib ],
+  link_with           : [ d3d10core_dll ],
   include_directories : [ mullion_include_path ],
 )
 
 if wine_builtin_dll
 custom_target('postprocess_libd3d10core',
-  input : d3d10core_lib,
+  input : d3d10core_dll,
   output: 'd3d10core.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : d3d10core_lib,
+  depends : d3d11_builtin,
   build_by_default : true
 )
 endif

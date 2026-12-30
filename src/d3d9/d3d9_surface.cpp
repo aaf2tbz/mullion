@@ -1,5 +1,5 @@
 #include "d3d9_surface.hpp"
-#include "d3d9_texture.hpp"
+#include "d3d9_device.hpp"
 #include "util_d3dkmt.h"
 #include <algorithm>
 
@@ -11,15 +11,15 @@ const IID IID_IMTLD3D9LockTarget = {0x2d0c6f18, 0x5a73, 0x4b62, {0xa1, 0x38, 0x6
 MTLD3D9Surface::MTLD3D9Surface(IDirect3DDevice9 *device, const ComPtr<ID3D11Texture2D> &texture, D3DFORMAT format,
                                D3DPOOL pool, bool lockable, const ComPtr<ID3D11DeviceContext> &context, DWORD usage,
                                bool depth_stencil, IMTLD3D9LockTarget *lock_target, UINT level, IUnknown *container,
-                               UINT array_slice, void *user_memory, UINT user_pitch, bool container_borrowed,
+                               UINT array_slice, bool container_borrowed,
                                bool counted_device)
     : device_(device), device_ref_(device, counted_device), container_(container_borrowed ? nullptr : container),
-      texture_(texture),
-      context_(context), lockable_(lockable), depth_stencil_(depth_stencil), lock_target_(lock_target), level_(level),
-      array_slice_(array_slice), user_memory_(user_memory), user_pitch_(user_pitch),
-      container_borrowed_(container_borrowed ? container : nullptr) {
+      container_borrowed_(container_borrowed ? container : nullptr), texture_(texture), context_(context),
+      lockable_(lockable), depth_stencil_(depth_stencil), lock_target_(lock_target), level_(level),
+      array_slice_(array_slice) {
   D3D11_TEXTURE2D_DESC texture_desc;
   texture_->GetDesc(&texture_desc);
+  subresource_ = D3D11CalcSubresource(level, array_slice, texture_desc.MipLevels);
   desc_ = to_surface_desc(texture_desc, format, pool, level);
   desc_.Usage = usage;
   // Dedicated CreateDepthStencilSurface results (no texture lock target) always report DEPTHSTENCIL on DEFAULT.
@@ -29,6 +29,16 @@ MTLD3D9Surface::MTLD3D9Surface(IDirect3DDevice9 *device, const ComPtr<ID3D11Text
     desc_.Usage = D3DUSAGE_DEPTHSTENCIL | (usage & ~(DWORD)D3DUSAGE_DEPTHSTENCIL);
     desc_.Pool = D3DPOOL_DEFAULT;
   }
+}
+
+MTLD3D9Surface::MTLD3D9Surface(IDirect3DDevice9 *device, D3DSURFACE_DESC desc, UINT pitch, void *memory)
+    : device_(device), device_ref_(device, true), desc_(desc), lockable_(true) {
+  if (!memory) {
+    // GetDC and partial locks expose untouched rows, just as Wine's zeroed system memory does.
+    storage_.resize(size_t(pitch) * format_height_blocks(desc.Format, desc.Height));
+    memory = storage_.data();
+  }
+  mapped_ = {memory, pitch, 0};
 }
 
 HRESULT STDMETHODCALLTYPE MTLD3D9Surface::QueryInterface(REFIID riid, void **object) {
@@ -100,159 +110,91 @@ HRESULT STDMETHODCALLTYPE MTLD3D9Surface::GetDesc(D3DSURFACE_DESC *desc) {
 
 void
 MTLD3D9Surface::add_private_ref() {
-  if (share_parent_) {
-    if (IMTLD3D9Texture *parent = lookup_base_texture(static_cast<IDirect3DBaseTexture9 *>(share_parent_)))
-      parent->add_private_ref();
-    return;
-  }
+  if (share_parent_)
+    return texture_of(static_cast<IDirect3DBaseTexture9 *>(share_parent_))->add_private_ref();
   Object9::AddRefPrivate();
 }
 
 void
 MTLD3D9Surface::release_private_ref() {
-  if (share_parent_) {
-    if (IMTLD3D9Texture *parent = lookup_base_texture(static_cast<IDirect3DBaseTexture9 *>(share_parent_)))
-      parent->release_private_ref();
-    return;
-  }
+  if (share_parent_)
+    return texture_of(static_cast<IDirect3DBaseTexture9 *>(share_parent_))->release_private_ref();
   Object9::ReleasePrivate();
 }
 
-// a surface's bytes: the bytes of a staging texture are the CPU's, so locking
-// it maps the texture. a rect locks the part of it the rect names, as D3D9's
-// does.
 HRESULT STDMETHODCALLTYPE MTLD3D9Surface::LockRect(D3DLOCKED_RECT *locked, const RECT *rect, DWORD flags) {
   if (!locked)
     return D3DERR_INVALIDCALL;
   // A second LockRect while locked must leave the caller's pBits/Pitch unchanged (Wine device.c lock tests).
   // GetDC holds the surface mapped until ReleaseDC (same as Windows / wined3d map_count).
-  if (mapped_valid_ || gdi_dc_)
+  if (this->locked() || gdi_dc_)
     return D3DERR_INVALIDCALL;
-  // Texture-level locks go through the parent first so a refused double-lock does not wipe the caller's outputs.
-  // SCRATCH/SYSTEMMEM/MANAGED pool lock rules (including "invalid" rects that still succeed) live in the storage.
-  if (lock_target_) {
-    D3D11_TEXTURE2D_DESC texture_desc{};
-    texture_->GetDesc(&texture_desc);
-    return lock_target_->lock_level(D3D11CalcSubresource(level_, array_slice_, texture_desc.MipLevels), rect, locked,
-                                    flags);
-  }
+  if (lock_target_)
+    return lock_target_->lock_level(subresource_, rect, locked, flags);
   locked->Pitch = 0;
   locked->pBits = nullptr;
-  if (user_memory_) {
-    if (level_ != 0 || !user_pitch_)
-      return D3DERR_INVALIDCALL;
-    const LONG left = rect ? rect->left : 0;
-    const LONG top = rect ? rect->top : 0;
-    locked->Pitch = (INT)user_pitch_;
-    locked->pBits = static_cast<char *>(user_memory_) + (size_t)top * user_pitch_ + (size_t)left * 4;
-    return S_OK;
-  }
-  if (rt_staging_) {
-    // a lockable render target: the pixels drawn are copied to the CPU's copy, which is what the lock maps. A lock that
-    // discards (D3DLOCK_DISCARD) promises to overwrite what it locks, so the GPU's pixels need not come first
-    if (mapped_valid_)
-      return D3DERR_INVALIDCALL;
-    if (rect && (rect->left < 0 || rect->top < 0 || rect->right > (LONG)desc_.Width || rect->bottom > (LONG)desc_.Height ||
-                 rect->right <= rect->left || rect->bottom <= rect->top))
-      return D3DERR_INVALIDCALL;
-    if (!(flags & D3DLOCK_DISCARD))
-      context_->CopyResource(rt_staging_.Get(), texture_.Get());
-    const D3D11_MAP map = (flags & D3DLOCK_READONLY) ? D3D11_MAP_READ : D3D11_MAP_READ_WRITE;
-    if (FAILED(context_->Map(rt_staging_.Get(), 0, map, 0, &mapped_)))
-      return D3DERR_INVALIDCALL;
-    mapped_valid_ = true;
-    rt_lock_writable_ = !(flags & D3DLOCK_READONLY);
-    locked->Pitch = (INT)mapped_.RowPitch;
-    const LONG left = rect ? rect->left : 0;
-    const LONG top = rect ? rect->top : 0;
-    locked->pBits = static_cast<char *>(mapped_.pData) + (size_t)top * mapped_.RowPitch +
-                    (size_t)left * pixel_size(desc_.Format);
-    return S_OK;
-  }
-  if (!lockable_ || mapped_valid_)
+  if (!lockable_)
     return D3DERR_INVALIDCALL;
-
-  // Offscreen SCRATCH/SYSTEMMEM surfaces: do not reject "invalid" rects here — Wine device.c expects many of them
-  // to succeed on those pools (test_lockrect_invalid / test_pitch).
-  const D3D11_MAP map = (flags & D3DLOCK_READONLY) ? D3D11_MAP_READ : D3D11_MAP_READ_WRITE;
-  if (FAILED(context_->Map(texture_.Get(), 0, map, 0, &mapped_)))
-    return D3DERR_INVALIDCALL;
-  mapped_valid_ = true;
-
-  const UINT blocks = block_size(desc_.Format);
-  // Compressed SCRATCH/SYSTEMMEM plains: D3D9 pitches and LockRect offsets are in whole blocks (Wine device.c
-  // test_lockrect_offset). Report the D3D9 pitch rather than the staging Map's padded RowPitch when they differ.
-  if (blocks) {
-    const UINT d3d_pitch = ((desc_.Width + 3) / 4) * blocks;
-    locked->Pitch = (INT)d3d_pitch;
-    const LONG left = rect ? rect->left : 0;
-    const LONG top = rect ? rect->top : 0;
-    locked->pBits = static_cast<char *>(mapped_.pData) + (size_t)(top / 4) * d3d_pitch +
-                    (size_t)(left / 4) * blocks;
-    return S_OK;
-  }
-  // Uncompressed SYSTEMMEM/SCRATCH plains: D3D9 pitch is DWORD-aligned width*bpp, not the staging RowPitch
-  // (Wine device.c test_pitch: 5x5 R5G6B5 → Pitch 12).
-  {
-    const UINT bpp = pixel_size(desc_.Format);
-    const UINT d3d_pitch = bpp ? ((desc_.Width * bpp + 3u) & ~3u) : (UINT)mapped_.RowPitch;
-    locked->Pitch = (INT)d3d_pitch;
-    const LONG left = rect ? rect->left : 0;
-    const LONG top = rect ? rect->top : 0;
-    if (d3d_pitch == mapped_.RowPitch) {
-      locked->pBits = static_cast<char *>(mapped_.pData) + (size_t)top * mapped_.RowPitch + (size_t)left * bpp;
-    } else {
-      // Present a tightly packed view: copy mapped rows into a D3D9-pitch shadow for the lock duration.
-      const UINT rows = desc_.Height;
-      pitch_shadow_.assign((size_t)d3d_pitch * rows, 0);
-      for (UINT row = 0; row < rows; row++) {
-        const size_t copy = std::min<size_t>(d3d_pitch, mapped_.RowPitch);
-        memcpy(pitch_shadow_.data() + (size_t)row * d3d_pitch,
-               static_cast<const char *>(mapped_.pData) + (size_t)row * mapped_.RowPitch, copy);
-      }
-      pitch_shadow_active_ = true;
-      locked->pBits = pitch_shadow_.data() + (size_t)top * d3d_pitch + (size_t)left * bpp;
+  if (texture_) {
+    if ((flags & D3DLOCK_DISCARD) && (rect || (flags & D3DLOCK_READONLY)))
+      return D3DERR_INVALIDCALL;
+    if (rect && !valid_surface_rect(*rect, desc_.Width, desc_.Height, desc_.Format))
+      return D3DERR_INVALIDCALL;
+    if (!rt_staging_) {
+      D3D11_TEXTURE2D_DESC desc;
+      texture_->GetDesc(&desc);
+      if (desc.SampleDesc.Count != 1)
+        return D3DERR_INVALIDCALL;
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.BindFlags = desc.MiscFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+      ComPtr<ID3D11Device> device;
+      texture_->GetDevice(&device);
+      if (HRESULT hr = device->CreateTexture2D(&desc, nullptr, &rt_staging_); FAILED(hr))
+        return hr;
     }
+    // retry the outstanding transfer. submitting another copy here would keep every poll busy.
+    if (access_ != Access::Pending && !(flags & D3DLOCK_DISCARD))
+      context_->CopyResource(rt_staging_.Get(), texture_.Get());
+    D3D11_MAP map = (flags & D3DLOCK_READONLY) ? D3D11_MAP_READ : D3D11_MAP_READ_WRITE;
+    HRESULT hr = context_->Map(rt_staging_.Get(), 0, map, flags & D3DLOCK_DONOTWAIT ? D3D11_MAP_FLAG_DO_NOT_WAIT : 0,
+                               &mapped_);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+      if (!(flags & D3DLOCK_DISCARD) && access_ != Access::Pending) {
+        access_ = Access::Pending;
+        static_cast<MTLD3D9Device *>(device_)->state_.render().invalidate(RenderState::Binding::Targets);
+      }
+      return D3DERR_WASSTILLDRAWING;
+    }
+    if (FAILED(hr))
+      return D3DERR_INVALIDCALL;
+  } else if (desc_.Pool == D3DPOOL_DEFAULT && rect &&
+             !valid_surface_rect(*rect, desc_.Width, desc_.Height, desc_.Format)) {
+    return D3DERR_INVALIDCALL;
   }
+  // system and scratch surfaces accept even out-of-bounds origins (Wine test_lockrect_invalid).
+  const UINT pitch = lock_pitch(desc_.Format, desc_.Width, mapped_.RowPitch);
+  const ptrdiff_t offset = rect ? lock_offset(desc_.Format, pitch, rect->left, rect->top) : 0;
+  locked->Pitch = pitch;
+  locked->pBits = reinterpret_cast<void *>(uintptr_t(mapped_.pData) + offset);
+  access_ = flags & D3DLOCK_READONLY ? Access::Read : Access::Write;
   return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE MTLD3D9Surface::UnlockRect() {
   if (gdi_dc_)
     return D3DERR_INVALIDCALL;
-  if (user_memory_)
-    return S_OK;
-  if (lock_target_) {
-    D3D11_TEXTURE2D_DESC texture_desc{};
-    texture_->GetDesc(&texture_desc);
-    return lock_target_->unlock_level(D3D11CalcSubresource(level_, array_slice_, texture_desc.MipLevels));
-  }
-  if (!mapped_valid_)
+  if (lock_target_)
+    return lock_target_->unlock_level(subresource_);
+  if (!locked())
     return D3DERR_INVALIDCALL;
-  if (pitch_shadow_active_) {
-    const UINT bpp = pixel_size(desc_.Format);
-    const UINT d3d_pitch = bpp ? ((desc_.Width * bpp + 3u) & ~3u) : (UINT)mapped_.RowPitch;
-    for (UINT row = 0; row < desc_.Height; row++) {
-      const size_t copy = std::min<size_t>(d3d_pitch, mapped_.RowPitch);
-      memcpy(static_cast<char *>(mapped_.pData) + (size_t)row * mapped_.RowPitch,
-             pitch_shadow_.data() + (size_t)row * d3d_pitch, copy);
-    }
-    pitch_shadow_active_ = false;
-    pitch_shadow_.clear();
-  }
   if (rt_staging_) {
-    // what the application wrote becomes the render target's pixels
     context_->Unmap(rt_staging_.Get(), 0);
-    if (rt_lock_writable_)
+    if (access_ == Access::Write)
       context_->CopyResource(texture_.Get(), rt_staging_.Get());
-    rt_lock_writable_ = false;
     mapped_ = {};
-    mapped_valid_ = false;
-    return S_OK;
   }
-  context_->Unmap(texture_.Get(), 0);
-  mapped_ = {};
-  mapped_valid_ = false;
+  access_ = Access::Idle;
   return S_OK;
 }
 
@@ -309,7 +251,7 @@ HRESULT STDMETHODCALLTYPE MTLD3D9Surface::GetDC(HDC *dc) {
   const D3DDDIFORMAT ddi = getdc_ddi_format(desc_.Format);
   // Texture/cube level surfaces are created with lockable_=false; locking goes through lock_target_ (Wine
   // GetSurfaceLevel / GetCubeMapSurface). GetDC must still succeed on those when the parent storage locks.
-  if (ddi == D3DDDIFMT_UNKNOWN || depth_stencil_ || gdi_dc_ || mapped_valid_ || (!lockable_ && !lock_target_))
+  if (ddi == D3DDDIFMT_UNKNOWN || depth_stencil_ || gdi_dc_ || this->locked() || (!lockable_ && !lock_target_))
     return D3DERR_INVALIDCALL;
   // GetDC is exclusive against any LockRect on the parent texture (Wine test_getdc), even of another face/level.
   if (lock_target_ && lock_target_->texture_busy())

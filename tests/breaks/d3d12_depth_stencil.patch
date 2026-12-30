@@ -1,12 +1,12 @@
 # drops the front-face stencil read mask.
---- a/src/d3d12/d3d12_pipeline_graphics.cpp
-+++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -846,7 +846,7 @@
-       info.front_stencil.depth_fail_op = kStencilOperationMap[pDesc->DepthStencilState.FrontFace.StencilDepthFailOp];
-       info.front_stencil.stencil_compare_function = kCompareFunctionMap[pDesc->DepthStencilState.FrontFace.StencilFunc];
-       info.front_stencil.write_mask = pDesc->DepthStencilState.StencilWriteMask;
--      info.front_stencil.read_mask = pDesc->DepthStencilState.StencilReadMask;
-+      info.front_stencil.read_mask = 0;
- 
-       info.back_stencil.depth_stencil_pass_op = kStencilOperationMap[pDesc->DepthStencilState.BackFace.StencilPassOp];
-       info.back_stencil.stencil_fail_op = kStencilOperationMap[pDesc->DepthStencilState.BackFace.StencilFailOp];
+--- a/src/mullion/mullion_state.hpp
++++ b/src/mullion/mullion_state.hpp
+@@ -145,7 +145,7 @@ ToMetalDepthStencil(const auto &desc, uint8_t back_read_mask, uint8_t back_write
+         .read_mask = read_mask,
+     };
+   };
+-  info.front_stencil = face(desc.FrontFace, desc.StencilReadMask, desc.StencilWriteMask);
++  info.front_stencil = face(desc.FrontFace, 0, desc.StencilWriteMask);
+   info.back_stencil = face(desc.BackFace, back_read_mask, back_write_mask);
+   return info;
+ }

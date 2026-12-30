@@ -1,66 +1,119 @@
 #include "d3d9_vertex_declaration.hpp"
+#include <algorithm>
+#include <bit>
 
 namespace mullion::d3d9 {
 
 const IID IID_IMTLD3D9VertexDeclaration = {0x8f3a5c21, 0x5b7e, 0x4c1d, {0x9a, 0x3e, 0x2f, 0x61, 0x7c, 0x4d, 0x0b, 0x95}};
 
+namespace {
+
+struct DeclTypeInfo {
+  DXGI_FORMAT format;
+  uint8_t size;
+  uint8_t mask;
+};
+
+// indexed by D3DDECLTYPE (0..16). DEC3N has no signed 10-bit DXGI format (the vertex shader sign-extends and
+// normalizes it), and UDEC3/DEC3N carry three components (Microsoft Learn, D3DDECLTYPE)
+constexpr DeclTypeInfo kDeclTypes[] = {
+    {DXGI_FORMAT_R32_FLOAT, 4, 0x1},            // FLOAT1
+    {DXGI_FORMAT_R32G32_FLOAT, 8, 0x3},         // FLOAT2
+    {DXGI_FORMAT_R32G32B32_FLOAT, 12, 0x7},     // FLOAT3
+    {DXGI_FORMAT_R32G32B32A32_FLOAT, 16, 0xF},  // FLOAT4
+    {DXGI_FORMAT_B8G8R8A8_UNORM, 4, 0xF},       // D3DCOLOR
+    {DXGI_FORMAT_R8G8B8A8_UINT, 4, 0xF},        // UBYTE4
+    {DXGI_FORMAT_R16G16_SINT, 4, 0x3},          // SHORT2
+    {DXGI_FORMAT_R16G16B16A16_SINT, 8, 0xF},    // SHORT4
+    {DXGI_FORMAT_R8G8B8A8_UNORM, 4, 0xF},       // UBYTE4N
+    {DXGI_FORMAT_R16G16_SNORM, 4, 0x3},         // SHORT2N
+    {DXGI_FORMAT_R16G16B16A16_SNORM, 8, 0xF},   // SHORT4N
+    {DXGI_FORMAT_R16G16_UNORM, 4, 0x3},         // USHORT2N
+    {DXGI_FORMAT_R16G16B16A16_UNORM, 8, 0xF},   // USHORT4N
+    {DXGI_FORMAT_R10G10B10A2_UINT, 4, 0x7},     // UDEC3
+    {DXGI_FORMAT_R10G10B10A2_UINT, 4, 0x7},     // DEC3N
+    {DXGI_FORMAT_R16G16_FLOAT, 4, 0x3},         // FLOAT16_2
+    {DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 0xF},   // FLOAT16_4
+};
+static_assert(std::size(kDeclTypes) == D3DDECLTYPE_UNUSED);
+
+} // namespace
+
 DXGI_FORMAT
 to_dxgi_declaration_format(UINT type) {
-  switch (type) {
-  case D3DDECLTYPE_FLOAT1:
-    return DXGI_FORMAT_R32_FLOAT;
-  case D3DDECLTYPE_FLOAT2:
-    return DXGI_FORMAT_R32G32_FLOAT;
-  case D3DDECLTYPE_FLOAT3:
-    return DXGI_FORMAT_R32G32B32_FLOAT;
-  case D3DDECLTYPE_FLOAT4:
-    return DXGI_FORMAT_R32G32B32A32_FLOAT;
-  case D3DDECLTYPE_D3DCOLOR:
-    return DXGI_FORMAT_B8G8R8A8_UNORM;
-  case D3DDECLTYPE_UBYTE4:
-    return DXGI_FORMAT_R8G8B8A8_UINT;
-  case D3DDECLTYPE_UBYTE4N:
-    return DXGI_FORMAT_R8G8B8A8_UNORM;
-  case D3DDECLTYPE_SHORT2:
-    return DXGI_FORMAT_R16G16_SINT;
-  case D3DDECLTYPE_SHORT2N:
-    return DXGI_FORMAT_R16G16_SNORM;
-  case D3DDECLTYPE_SHORT4:
-    return DXGI_FORMAT_R16G16B16A16_SINT;
-  case D3DDECLTYPE_SHORT4N:
-    return DXGI_FORMAT_R16G16B16A16_SNORM;
-  case D3DDECLTYPE_USHORT2N:
-    return DXGI_FORMAT_R16G16_UNORM;
-  case D3DDECLTYPE_USHORT4N:
-    return DXGI_FORMAT_R16G16B16A16_UNORM;
-  case D3DDECLTYPE_UDEC3:
-    return DXGI_FORMAT_R10G10B10A2_UINT;
-  case D3DDECLTYPE_DEC3N:
-    // DXGI has no signed 10-bit format: the fields are fetched as they are and the vertex shader sign-extends and
-    // normalizes them (d3d9_shader_translator.cpp)
-    return DXGI_FORMAT_R10G10B10A2_UINT;
-  case D3DDECLTYPE_FLOAT16_2:
-    return DXGI_FORMAT_R16G16_FLOAT;
-  case D3DDECLTYPE_FLOAT16_4:
-    return DXGI_FORMAT_R16G16B16A16_FLOAT;
-  default:
-    return DXGI_FORMAT_UNKNOWN;
-  }
+  return type < std::size(kDeclTypes) ? kDeclTypes[type].format : DXGI_FORMAT_UNKNOWN;
 }
 
-MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(IDirect3DDevice9 *device, std::vector<D3DVERTEXELEMENT9> elements,
-                                                   bool counted_device)
-    : device_(device), device_ref_(device, counted_device), elements_(std::move(elements)) {
+UINT
+declaration_type_mask(UINT type) {
+  return type < std::size(kDeclTypes) ? kDeclTypes[type].mask : 0;
+}
+
+static FixedInputs
+fixed_inputs_of(const std::vector<D3DVERTEXELEMENT9> &elements) {
+  FixedInputs inputs;
+  for (const auto &element : elements) {
+    const UINT index = element.UsageIndex;
+    const uint8_t width = std::popcount(declaration_type_mask(element.Type));
+    switch (element.Usage) {
+    case D3DDECLUSAGE_POSITIONT:
+      if (index == 0)
+        inputs.position = FixedInputs::Position::Screen;
+      break;
+    case D3DDECLUSAGE_POSITION:
+      if (index == 0)
+        inputs.position = FixedInputs::Position::Object;
+      else if (index == 1)
+        inputs.second_position = true;
+      break;
+    case D3DDECLUSAGE_NORMAL:
+      if (index < 2)
+        (index ? inputs.second_normal : inputs.normal) = true;
+      break;
+    case D3DDECLUSAGE_COLOR:
+      if (index < 2)
+        (index ? inputs.specular : inputs.diffuse) = true;
+      break;
+    case D3DDECLUSAGE_BLENDWEIGHT:
+      if (index == 0)
+        inputs.weights = width;
+      break;
+    case D3DDECLUSAGE_BLENDINDICES:
+      if (index == 0)
+        inputs.indices = element.Type == D3DDECLTYPE_D3DCOLOR ? FixedInputs::Indices::Colour : FixedInputs::Indices::Bytes;
+      break;
+    case D3DDECLUSAGE_TEXCOORD:
+      if (index < kFixedStages)
+        inputs.coordinates[index] = width;
+      break;
+    default:
+      break;
+    }
+  }
+  return inputs;
+}
+
+MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
+    IDirect3DDevice9 *device, std::vector<D3DVERTEXELEMENT9> elements, bool counted_device
+) :
+    device_(device),
+    counted_device_(counted_device),
+    device_ref_(device, counted_device),
+    elements_(std::move(elements)),
+    fixed_inputs_(fixed_inputs_of(*elements_)) {
   // the names the layout points at, and then the layout itself: a layout entry holds the pointer, so the strings have
   // to be where they end up before the entries are made
-  names_.reserve(elements_.size());
-  for (const auto &element : elements_)
+  names_.reserve(elements_->size());
+  for (const auto &element : *elements_)
     names_.emplace_back(usage_name(element.Usage));
 
-  inputs_.reserve(elements_.size());
-  layout_.reserve(elements_.size());
-  for (UINT at = 0; at < elements_.size(); at++) {
-    const auto &element = elements_[at];
+  inputs_.reserve(elements_->size());
+  layout_.reserve(elements_->size());
+  for (UINT at = 0; at < elements_->size(); at++) {
+    const auto &element = (*elements_)[at];
+    streams_.mask |= 1u << element.Stream;
+    auto &extent = streams_.extent[element.Stream];
+    extent = std::max<UINT>(extent, element.Offset + declaration_element_size(element.Type));
     VertexInput input;
     input.reg = at;
     input.usage = element.Usage;
@@ -112,7 +165,7 @@ MTLD3D9VertexDeclaration::GetDeclaration(D3DVERTEXELEMENT9 *elements, UINT *coun
   if (!count)
     return D3DERR_INVALIDCALL;
   // D3D9's pNumElements is an element count, including the D3DDECL_END terminator, not a byte count.
-  const UINT count_with_end = (UINT)elements_.size() + 1;
+  const UINT count_with_end = (UINT)elements_->size() + 1;
   const UINT capacity = *count;
   *count = count_with_end;
   if (!elements)
@@ -121,47 +174,19 @@ MTLD3D9VertexDeclaration::GetDeclaration(D3DVERTEXELEMENT9 *elements, UINT *coun
   // capacity", while a nonzero count that is too small is still a caller error.
   if (capacity && capacity < count_with_end)
     return D3DERR_INVALIDCALL;
-  memcpy(elements, elements_.data(), elements_.size() * sizeof(D3DVERTEXELEMENT9));
+  memcpy(elements, elements_->data(), elements_->size() * sizeof(D3DVERTEXELEMENT9));
   D3DVERTEXELEMENT9 end{};
   end.Stream = 0xFF;
   end.Type = D3DDECLTYPE_UNUSED;
-  elements[elements_.size()] = end;
+  elements[elements_->size()] = end;
   return S_OK;
 }
 
-namespace {
-
 // the bytes an element of `type` occupies, which is what the next element's offset is laid out from
-WORD
+static WORD
 declaration_type_size(BYTE type) {
-  switch (type) {
-  case D3DDECLTYPE_FLOAT1:
-  case D3DDECLTYPE_D3DCOLOR:
-  case D3DDECLTYPE_UBYTE4:
-  case D3DDECLTYPE_UBYTE4N:
-  case D3DDECLTYPE_SHORT2:
-  case D3DDECLTYPE_SHORT2N:
-  case D3DDECLTYPE_USHORT2N:
-  case D3DDECLTYPE_UDEC3:
-  case D3DDECLTYPE_DEC3N:
-  case D3DDECLTYPE_FLOAT16_2:
-    return 4;
-  case D3DDECLTYPE_FLOAT2:
-  case D3DDECLTYPE_SHORT4:
-  case D3DDECLTYPE_SHORT4N:
-  case D3DDECLTYPE_USHORT4N:
-  case D3DDECLTYPE_FLOAT16_4:
-    return 8;
-  case D3DDECLTYPE_FLOAT3:
-    return 12;
-  case D3DDECLTYPE_FLOAT4:
-    return 16;
-  default:
-    return 0;
-  }
+  return type < std::size(kDeclTypes) ? kDeclTypes[type].size : 0;
 }
-
-} // namespace
 
 UINT
 declaration_element_size(BYTE type) {
@@ -211,6 +236,8 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
   UINT blend_count = has_blend ? 1 + ((blend - D3DFVF_XYZB1) >> 1) : 0;
   if (has_blend_indices)
     blend_count--;
+  // XYZB2 with colour indices has three weights in a colour, and its indices in byte order
+  const bool packed_weights = (fvf & D3DFVF_LASTBETA_D3DCOLOR) && blend == D3DFVF_XYZB2;
 
   if (has_position) {
     if (!has_blend && (fvf & D3DFVF_XYZRHW))
@@ -220,25 +247,11 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
     else
       push(D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_POSITION, 0);
   }
-  if (has_blend && blend_count) {
-    BYTE type;
-    if (blend == D3DFVF_XYZB2 && (fvf & D3DFVF_LASTBETA_D3DCOLOR))
-      type = D3DDECLTYPE_D3DCOLOR;
-    else if (blend_count == 1)
-      type = D3DDECLTYPE_FLOAT1;
-    else if (blend_count == 2)
-      type = D3DDECLTYPE_FLOAT2;
-    else if (blend_count == 3)
-      type = D3DDECLTYPE_FLOAT3;
-    else if (blend_count == 4)
-      type = D3DDECLTYPE_FLOAT4;
-    else
-      return false;
-    push(type, D3DDECLUSAGE_BLENDWEIGHT, 0);
-  }
+  if (blend_count)
+    push(packed_weights ? BYTE(D3DDECLTYPE_D3DCOLOR) : BYTE(D3DDECLTYPE_FLOAT1 + blend_count - 1),
+         D3DDECLUSAGE_BLENDWEIGHT, 0);
   if (has_blend_indices) {
-    const bool ubyte4 = (fvf & D3DFVF_LASTBETA_UBYTE4) ||
-                        (blend == D3DFVF_XYZB2 && (fvf & D3DFVF_LASTBETA_D3DCOLOR));
+    const bool ubyte4 = (fvf & D3DFVF_LASTBETA_UBYTE4) || packed_weights;
     const BYTE type = ubyte4                              ? D3DDECLTYPE_UBYTE4
                       : (fvf & D3DFVF_LASTBETA_D3DCOLOR) ? D3DDECLTYPE_D3DCOLOR
                                                          : D3DDECLTYPE_FLOAT1;
@@ -253,114 +266,13 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
   if (fvf & D3DFVF_SPECULAR)
     push(D3DDECLTYPE_D3DCOLOR, D3DDECLUSAGE_COLOR, 1);
   const UINT tex = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
-  if (tex > 8)
+  if (tex > kMaxTexcoords)
     return false;
   for (UINT at = 0; at < tex; at++) {
-    // The two bits above each texture coordinate are its component count: FORMAT1 is code 3, FORMAT2 code 0,
-    // FORMAT3 code 1 and FORMAT4 code 2 (d3d9types.h, D3DFVF_TEXCOORDSIZEn).
-    const DWORD format = (fvf >> (16 + at * 2)) & 0x3;
-    const BYTE type = format == D3DFVF_TEXTUREFORMAT1 ? D3DDECLTYPE_FLOAT1
-                      : format == D3DFVF_TEXTUREFORMAT3 ? D3DDECLTYPE_FLOAT3
-                      : format == D3DFVF_TEXTUREFORMAT4 ? D3DDECLTYPE_FLOAT4
-                                                       : D3DDECLTYPE_FLOAT2;
+    const BYTE type = D3DDECLTYPE_FLOAT1 + fvf_texcoord_width(fvf, at) - 1;
     push(type, D3DDECLUSAGE_TEXCOORD, (BYTE)at);
   }
   return true;
-}
-
-namespace {
-
-const DWORD kFvfCandidates[] = {
-    D3DFVF_XYZ,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE,
-    // a declaration can carry a texture coordinate with no colour at all (Wine visual.c texture_transform_flags_test's
-    // position + TEXCOORD declaration)
-    D3DFVF_XYZ | D3DFVF_TEX1,
-    D3DFVF_XYZ | D3DFVF_TEX2,
-    D3DFVF_XYZ | D3DFVF_TEX3,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX3,
-    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE,
-    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
-    D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZB1 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB2 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB3 | D3DFVF_DIFFUSE,
-    // the same formats with their single texture coordinate declared as one, three or four components: the size bits
-    // are D3DFVF_TEXCOORD1SIZE(1..4), and the two-component form is the plain candidate above
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16),
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT3 << 16),
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT4 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT3 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT4 << 16),
-};
-
-} // namespace
-
-bool
-fvf_from_elements(const std::vector<D3DVERTEXELEMENT9> &elements, DWORD &fvf) {
-  for (DWORD candidate : kFvfCandidates) {
-    std::vector<D3DVERTEXELEMENT9> generated;
-    if (!elements_from_fvf(candidate, generated))
-      continue;
-    if (generated.size() != elements.size())
-      continue;
-    bool match = true;
-    for (size_t at = 0; at < elements.size(); at++) {
-      const D3DVERTEXELEMENT9 &want = generated[at];
-      const D3DVERTEXELEMENT9 &have = elements[at];
-      if (want.Stream != have.Stream || want.Offset != have.Offset || want.Type != have.Type ||
-          want.Method != have.Method || want.Usage != have.Usage || want.UsageIndex != have.UsageIndex) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      fvf = candidate;
-      return true;
-    }
-  }
-  return false;
-}
-
-bool
-fvf_from_elements_any_stream(const std::vector<D3DVERTEXELEMENT9> &elements, DWORD &fvf) {
-  for (DWORD candidate : kFvfCandidates) {
-    std::vector<D3DVERTEXELEMENT9> generated;
-    if (!elements_from_fvf(candidate, generated))
-      continue;
-    if (generated.size() != elements.size())
-      continue;
-    // the stream, the offset and the order are the layout a declaration chose, not the format it names: a declaration
-    // whose elements are the format's in another order (Wine visual.c texop_test's position, texcoord, colour) is the
-    // same FVF, and the gather into the format's layout reorders it (bind_gathered_declaration_stream)
-    std::vector<bool> matched(elements.size(), false);
-    bool match = true;
-    for (const D3DVERTEXELEMENT9 &want : generated) {
-      bool found = false;
-      for (size_t at = 0; at < elements.size(); at++) {
-        const D3DVERTEXELEMENT9 &have = elements[at];
-        if (matched[at] || want.Type != have.Type || want.Method != have.Method || want.Usage != have.Usage ||
-            want.UsageIndex != have.UsageIndex)
-          continue;
-        matched[at] = true;
-        found = true;
-        break;
-      }
-      if (!found) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      fvf = candidate;
-      return true;
-    }
-  }
-  return false;
 }
 
 } // namespace mullion::d3d9

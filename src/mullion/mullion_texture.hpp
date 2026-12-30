@@ -19,6 +19,7 @@
 #pragma once
 #include "Metal.hpp"
 #include "mullion_deptrack.hpp"
+#include "mullion_heartbeat.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_allocation.hpp"
 #include "rc/util_rc_ptr.hpp"
@@ -88,8 +89,8 @@ class Texture;
 class TextureAllocation;
 
 // takes an allocation whose last reference went, which no work in flight names any more (its commands retain what
-// they use: ArgumentEncodingContext::retainAllocation), to give it to a texture of the same description later:
-// Direct3D 11's pool of released render targets (D3D11TexturePool)
+// they use: ArgumentEncodingContext::retainAllocation), to give it to a texture of the same description later
+// (TexturePool)
 class TextureRecycler {
 public:
   virtual ~TextureRecycler() = default;
@@ -97,12 +98,9 @@ public:
   virtual bool recycle(TextureAllocation *allocation) = 0;
 };
 
-class TextureView {
+class TextureView : public RcObject<TextureView> {
 public:
   virtual ~TextureView() {};
-
-  void incRef();
-  void decRef();
 
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpuResourceID;
@@ -112,6 +110,7 @@ public:
   // no Metal view: one in another layout of an allocation without Metal's format view, of a texture that moves to an
   // allocation with it before the view's first use (Texture::deferFormatView)
   bool awaitsMove = false;
+  const bool isArray;
 
   TextureView(const TextureView &) = delete;
   TextureView(TextureView &&) = delete;
@@ -120,9 +119,6 @@ public:
   TextureView(TextureAllocation *allocation);
   TextureView(TextureAllocation *allocation, unsigned index, TextureViewDescriptor descriptor);
   TextureView(TextureAllocation *allocation, unsigned index, TextureViewDescriptor descriptor, std::nullptr_t);
-
-private:
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 class TextureViewRef : public Rc<TextureView> {
@@ -161,20 +157,29 @@ public:
     return flags_;
   }
 
+  // whether D3D11's residency set holds it (heartbeat::Kept)
+  bool kept() const { return bool(kept_); }
+
   Texture *descriptor;
   void *mappedMemory;
   uint64_t gpuResourceID;
   mach_port_t machPort;
   // made with Metal's format view (WMTTextureUsagePixelFormatView)
   bool formatView;
-  // made with no DRAM storage (WMTResourceStorageModeMemoryless): tile memory only, until Texture::materialize
-  bool memoryless = false;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
+
+  // the old texture is idle or its queued commands already own the views
+  void rebind(Texture &owner) noexcept;
 
 private:
   TextureAllocation(
-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_texture, unsigned offset,
-      const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+      Texture *descriptor, WMT::Device device, const WMTTextureInfo &info, unsigned bytes_per_row,
+      unsigned bytes_per_image, Flags<TextureAllocationFlag> flags
+  );
+  // over a buffer the caller made, whose texture starts at `offset`, which `mapped` points to
+  TextureAllocation(
+      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped, const WMTTextureInfo &info,
+      unsigned bytes_per_row, unsigned offset, Flags<TextureAllocationFlag> flags
   );
   TextureAllocation(
       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
@@ -186,9 +191,11 @@ private:
   TextureAllocation(const TextureAllocation &) = delete;
   TextureAllocation(TextureAllocation &&) = delete;
 
-  WMT::Reference<WMT::Texture> obj_;
+#ifdef __i386__
+  BufferPages pages_;
+#endif
   WMT::Reference<WMT::Buffer> buffer_;
-  uint32_t version_ = 0;
+  WMT::Reference<WMT::Texture> obj_;
   Flags<TextureAllocationFlag> flags_;
   small_vector<TextureViewRef, 4> cached_view_;
   // cached_view_'s views as an array Texture::view reads without the texture's lock: every view an encoder looks up
@@ -201,7 +208,7 @@ private:
   std::vector<std::unique_ptr<TextureView *[]>> published_arrays_;
 
   void publishViews();
-  bool kept_ = false; // in the residency heartbeat's set
+  heartbeat::Kept kept_;
 
 public:
   // where the allocation goes when its last reference does, instead of being freed, with the description a texture
@@ -211,13 +218,15 @@ public:
   uint64_t recycle_size = 0;
 };
 
-class Texture {
+// what a shader's argument table says of a texture beside it: its array length, and the least level it may sample
+inline uint64_t
+TextureMetadata(uint32_t array_length, float min_lod) {
+  return uint64_t(array_length) << 32 | std::bit_cast<uint32_t>(min_lod);
+}
+
+class Texture : public RcObject<Texture> {
 
 public:
-  uint32_t refCount() const { return refcount_.load(); }
-  void incRef();
-  void decRef();
-
   TextureViewKey createView(TextureViewDescriptor const &descriptor);
 
   constexpr TextureAllocation *
@@ -325,18 +334,6 @@ public:
   // writable MSAA textures, SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT); on that array, how many samples a slice has
   Rc<Texture> planes;
   uint32_t plane_count = 0;
-  // a compressed texture's casts Metal has no view of (VulkanOn12, Format List Casting): `blocks`, a texture per mip of
-  // a block a texel, which uncompressed views are of, and `twins`, a texture per other compressed format. the texture
-  // holds their contents, except what the GPU wrote to its blocks since a barrier ordered it (MTLD3D12CommandList)
-  std::vector<Rc<Texture>> blocks, twins;
-  // an uncompressed texture's lazy cross-family cast twin (with WMTTextureUsagePixelFormatView): allocated on first
-  // cross-family view so the main texture keeps Apple GPU lossless compression and is never renamed
-  Rc<Texture> cast_twin;
-  Texture *cast_owner = nullptr;
-  // 0 = synced, 1 = main written, 2 = cast_twin written
-  mutable std::atomic<uint8_t> cast_twin_dirty{0};
-  mutable std::atomic<bool> main_writable{false};
-  mutable std::atomic<bool> cast_twin_writable{false};
   Rc<Buffer> render_buffer;
   uint32_t render_buffer_offset = 0;
 
@@ -350,37 +347,27 @@ public:
   bool centered = false;
   // each of its samples is two of the resource's (RasterSampleCount)
   bool paired = false;
-  // pooled committed RT/DSV without CREATE_NOT_ZEROED: cleared for free on full Clear/Discard, or lazily zeroed on GPU
-  mutable std::atomic<bool> needs_zero{false};
   // a private color target has one subresource and no way to share or alias its storage
-  enum class Storage : uint8_t { Ordinary, Aliasable, PrivateColor } storage = Storage::Ordinary;
+  enum class Storage : uint8_t { Ordinary, Aliasable, PrivateColor, PrivateSampled } storage = Storage::Ordinary;
 
   // `usage`: more than the texture's own
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage = WMTTextureUsageUnknown);
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset = 0);
-  // an allocation with no DRAM storage (tile memory while a render pass uses it), made with `flags`, the ordinary
-  // allocation materialize makes from them; none where Metal could not make one, and the caller allocates ordinarily
-  Rc<TextureAllocation> allocateMemoryless(Flags<TextureAllocationFlag> flags);
-  // give a memoryless texture DRAM storage, once, and return its texture where this call did (the caller registers
-  // its residency); empty where it already has storage or the allocation failed
-  WMT::Texture materialize();
 
   // a texture made without Metal's format view, which costs its lossless compression, though a view of it may cast
   // across layouts (its typeless family's): the first such view makes an allocation with the usage, which a context
   // moves the texture to before the view's first use (MTLD3D11Device::PrepareFormatView), and meanwhile an allocation
   // without the usage makes no such view
   void deferFormatView();
-  // whether a view in `format` may need the allocation formatViewMove makes
+  // whether a view in `format` may need a new allocation with format-view usage
   bool castsWithoutFormatView(WMTPixelFormat format) const;
-  // the allocation with Metal's format view the texture moves to, made once: null where it was made before, and one
-  // without a texture where Metal could not make it, which the next call tries again. its caller serializes calls
-  Rc<TextureAllocation> formatViewMove();
+  // the caller serializes the queue. a failed allocation leaves the move deferred
+  bool queueFormatViewMove(std::vector<std::pair<Rc<Texture>, Rc<TextureAllocation>>> &moves);
   Rc<TextureAllocation> import(mach_port_t mach_port);
   /* Linear texture over a caller-provided buffer (must be constructed with
    * the (bytes_per_image, bytes_per_row, ...) ctor).  Used by the native
    * shm-backed shared-texture path. */
-  Rc<TextureAllocation>
-  allocateFromBuffer(
+  Rc<TextureAllocation> allocateFromBuffer(
       WMT::Reference<WMT::Buffer> &&buffer, void *mapped, unsigned offset, Flags<TextureAllocationFlag> flags
   );
   // an allocation of a Metal texture another API made, of this texture's description (D3D11On12's wrapped resources)
@@ -389,7 +376,7 @@ public:
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
 
-  TextureViewKey checkViewUseArray(TextureViewKey key, bool isArray);
+  TextureView &shaderView(TextureViewKey key, bool array);
   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
@@ -400,6 +387,7 @@ public:
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
 
 private:
+  WMTTextureInfo allocationInfo(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) const;
   void prepareAllocationViews(TextureAllocation* allocation);
   // a view in another layout than the texture's own, not its sRGB twin, needs Metal's format view
   bool castsLayout(WMTPixelFormat format) const;
@@ -412,14 +400,6 @@ private:
   unsigned bytes_per_row_ = 0;
 
   Rc<TextureAllocation> current_;
-  uint32_t version_ = 0;
-  std::atomic<uint32_t> refcount_ = {0u};
-
-  // the flags a materialized allocation is made with, set by allocateMemoryless before it is published
-  Flags<TextureAllocationFlag> materialize_flags_;
-  mullion::mutex materialize_mutex_;
-  // the memoryless allocation materialize replaced: recorded views name it by pointer, so it lives with the texture
-  Rc<TextureAllocation> retired_allocation_;
 
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   // each of viewDescriptors_ by its fields as one word (ViewWord), which createView finds a view it has by
@@ -428,10 +408,8 @@ private:
   WMT::Device device_;
 };
 
-class RenamableTexturePool {
+class RenamableTexturePool : public RcObject<RenamableTexturePool> {
 public:
-  void incRef();
-  void decRef();
   Rc<TextureAllocation> getNext(uint64_t frame_);
 
   RenamableTexturePool(Texture *texture, size_t capacity,Flags<TextureAllocationFlag> allocation_flags);
@@ -443,7 +421,6 @@ private:
   Flags<TextureAllocationFlag> allocation_flags_;
   unsigned capacity_;
   unsigned current_index_ = 0;
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 } // namespace mullion

@@ -22,7 +22,6 @@
 #include "com/com_pointer.hpp"
 #include "d3d12_device.hpp"
 #include "d3d12_device_child.hpp"
-#include "d3d12_upload_check.hpp"
 #include "mullion_sampler.hpp"
 #include "util_math.hpp"
 #include "util_md5.hpp"
@@ -48,8 +47,26 @@ SerializeVersionedRootSignatureImpl(
 
   struct segment {
     size_t offset;
-    std::vector<std::byte> data;
-    segment(size_t offset, size_t size) : offset(offset), data(align(size, 4)) {}
+    size_t size_aligned;
+    void *ptr;
+    segment(size_t offset, size_t size) {
+      this->offset = offset;
+      size_aligned = align(size, 4);
+      ptr = malloc(size_aligned);
+      memset(ptr, 0, size_aligned);
+    }
+    ~segment() {
+      free(ptr);
+    };
+    segment(const segment &copy) = delete;
+    segment(segment &&move) {
+      ptr = move.ptr;
+      size_aligned = move.size_aligned;
+      offset = move.offset;
+      move.ptr = nullptr;
+      move.size_aligned = 0;
+      move.offset = 0;
+    };
   };
   std::vector<segment> segments;
   size_t total_offset = 0;
@@ -62,7 +79,7 @@ SerializeVersionedRootSignatureImpl(
     size_t size = sizeof(TYPE) * count;
     segments.emplace_back(total_offset, size);
     total_offset += size;
-    *ptr = reinterpret_cast<TYPE *>(segments.back().data.data());
+    *ptr = reinterpret_cast<TYPE *>(segments.back().ptr);
     return segments.back().offset;
   };
 
@@ -171,7 +188,7 @@ SerializeVersionedRootSignatureImpl(
   pHeader->RTSOBlobHeader.BlobSize = total_offset;
 
   for (auto &seg : segments) {
-    memcpy(OutBlob + sizeof(DXBC_ROOT_SIGNATURE_BLOB_HEADER) + seg.offset, seg.data.data(), seg.data.size());
+    memcpy(OutBlob + sizeof(DXBC_ROOT_SIGNATURE_BLOB_HEADER) + seg.offset, seg.ptr, seg.size_aligned);
   }
 
   auto hash = md5::hashDxbcBinary(OutBlob, TotalSize);
@@ -331,7 +348,9 @@ RootSignaturePart(
   }
   if (FromLibrary)
     *FromLibrary = found;
-  return found ? S_OK : FAIL(E_FAIL);
+  // a name the library has no root signature under is an invalid argument instead (vkd3d-proton's
+  // test_raytracing_create_root_signature_from_subobject)
+  return found ? S_OK : Name ? FAIL(E_INVALIDARG) : FAIL(E_FAIL);
 }
 
 extern "C" HRESULT WINAPI
@@ -644,30 +663,8 @@ public:
           !bind(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, desc.pStaticSamplers[i].RegisterSpace,
                 desc.pStaticSamplers[i].ShaderRegister, 1, desc.pStaticSamplers[i].ShaderVisibility))
         return FAIL(E_INVALIDARG);
-    // the parameters MULLION_D3D12_UPLOAD_CHECK walks: an unbounded range is taken as its first 64 descriptors
-    if (upload_check::Enabled()) {
-      for (unsigned i = 0; i < desc.NumParameters; i++) {
-        auto &parameter = desc.pParameters[i];
-        auto &checked = CheckedParameters.emplace_back(CheckedParameter{parameter.ParameterType, {}});
-        if (parameter.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
-          continue;
-        uint32_t next = 0;
-        for (unsigned j = 0; j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
-          auto &range = parameter.DescriptorTable.pDescriptorRanges[j];
-          uint32_t offset =
-              range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
-                  ? next
-                  : range.OffsetInDescriptorsFromTableStart;
-          uint32_t count = range.NumDescriptors == UINT_MAX ? 64 : std::min<uint32_t>(range.NumDescriptors, 256);
-          next = offset + count;
-          if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV || range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
-            checked.ranges.push_back({offset, count});
-        }
-      }
-    }
 
-    NumStaticSamplers = desc.NumStaticSamplers;
-    if (NumStaticSamplers) {
+    if (desc.NumStaticSamplers) {
       for (unsigned i = 0; i < desc.NumStaticSamplers; i++) {
         // a static sampler is the device's sampler of its description, as one in a heap is
         MTLD3D12CachedSampler cached;
@@ -675,7 +672,8 @@ public:
         if (FAILED(hr))
           return hr;
         device_->NeedSamplerEmulations(
-            cached.emulations & (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS)
+            cached.emulations &
+            (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS | SM50_SHADER_FLAG_NO_BIASED_ANISO)
         );
         auto &sampler = cached.sampler;
         static_samplers_encoded_.push_back(sampler->sampler_state_handle);
@@ -685,13 +683,13 @@ public:
 
         static_samplers_.emplace_back(std::move(sampler));
       }
-      EncodedStaticSamplers = static_samplers_encoded_.data();
+      EncodedStaticSamplers = static_samplers_encoded_;
       if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) {
-        WMTBufferInfo info{static_samplers_encoded_.size() * sizeof(uint64_t), WMTResourceStorageModeShared};
+        WMTBufferInfo info{EncodedStaticSamplers.size_bytes(), WMTResourceStorageModeShared};
         static_samplers_buffer_ = device_->GetMTLDevice().newBuffer(info);
         if (!static_samplers_buffer_)
           return FAIL(E_OUTOFMEMORY);
-        memcpy(info.memory.get(), EncodedStaticSamplers, info.length);
+        memcpy(info.memory.get(), EncodedStaticSamplers.data(), info.length);
         StaticSamplersAddress = info.gpu_address;
         device_->RegisterResidency(static_samplers_buffer_);
       }

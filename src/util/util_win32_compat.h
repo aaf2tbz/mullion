@@ -157,6 +157,9 @@ inline DWORD GetLastError() {
 
 // Constants Mullion's code tests against, with Windows' values
 
+#ifndef E_PENDING
+#define E_PENDING ((HRESULT)0x8000000AL)
+#endif
 #ifndef MAX_PATH
 #define MAX_PATH 260
 #endif
@@ -168,6 +171,9 @@ inline DWORD GetLastError() {
 #define GENERIC_WRITE 0x40000000u
 #define GENERIC_EXECUTE 0x20000000u
 #define GENERIC_ALL 0x10000000u
+#endif
+#ifndef EVENT_MODIFY_STATE
+#define EVENT_MODIFY_STATE 0x0002
 #endif
 #ifndef PAGE_READWRITE
 #define PAGE_READWRITE 0x04

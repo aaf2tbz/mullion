@@ -51,17 +51,6 @@ NewState(WMT::Device device, WMTSamplerInfo &info) {
   return device.newSamplerState(info);
 }
 
-void
-Sampler::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-Sampler::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
-
 // whether the device's samplers reduce as their reductionMode says: Metal ignores the mode unless the min, mag and mip
 // filters are all linear (MTLSamplerDescriptor.reductionMode), and an M4 (Apple9, macOS 27.2) ignores it always. the
 // bridge measures each device once, when its first sampler that reduces is made
@@ -151,6 +140,16 @@ Sampler::createSampler(
   auto bias = (uint16_t)(int16_t)std::lround(
       std::clamp(std::ldexp(lod_bias, SM50_SAMPLER_METADATA_LOD_FRACTION_BITS), (float)INT16_MIN, (float)INT16_MAX)
   );
+  if (!native && reduction != SM50_SAMPLER_REDUCTION_NONE)
+    ret->emulations |= SM50_SHADER_FLAG_NO_MINMAX_FILTER;
+  if (info.min_filter != WMTSamplerMinMagFilterLinear && info.mag_filter != WMTSamplerMinMagFilterLinear &&
+      (info.compare_function == WMTCompareFunctionEqual || info.compare_function == WMTCompareFunctionNotEqual))
+    ret->emulations |= SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO;
+  if (info.max_anisotroy > 1) {
+    ret->emulations |= SM50_SHADER_FLAG_NO_ANISO_BIAS;
+    if (bias)
+      ret->emulations |= SM50_SHADER_FLAG_NO_BIASED_ANISO;
+  }
   ret->metadata = bias | uint64_t(info.min_filter == WMTSamplerMinMagFilterLinear) << SM50_SAMPLER_METADATA_MIN_LINEAR |
                   uint64_t(info.mag_filter == WMTSamplerMinMagFilterLinear) << SM50_SAMPLER_METADATA_MAG_LINEAR |
                   uint64_t(info.mip_filter == WMTSamplerMipFilterLinear) << SM50_SAMPLER_METADATA_MIP_LINEAR |

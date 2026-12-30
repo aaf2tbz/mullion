@@ -109,38 +109,40 @@ MTLD3D9StateBlock::capture_all() {
 
   keys_.clear();
   recorded_ = false;
-  // the render states are the pixel pipeline's and the vertex pipeline's: each kind of block carries its own
-  {
-    UINT count = 0;
-    const D3DRENDERSTATETYPE *states = RenderState::all_states(count);
-    for (UINT at = 0; at < count; at++)
-      if (carries(type_, states[at]))
-        keys_.push_back(StateKey{StateKey::Render, (UINT)states[at], 0});
-  }
-  if (pixel) {
-    UINT stage_types = 0;
-    const D3DTEXTURESTAGESTATETYPE *types = TextureStageState9::all_types(stage_types);
-    for (UINT stage = 0; stage < MTLD3D9Device::kMaxBlendStages; stage++)
-      for (UINT at = 0; at < stage_types; at++)
+  for (const auto &entry : RenderState::defaults)
+    if (carries(type_, entry.state))
+      keys_.push_back(StateKey{StateKey::Render, UINT(entry.state), 0});
+  // both state block types capture texture coordinates and transforms.
+  UINT stage_types = 0;
+  auto types = TextureStageState9::all_types(stage_types);
+  for (UINT stage = 0; stage < MTLD3D9Device::kMaxBlendStages; stage++)
+    for (UINT at = 0; at < stage_types; at++)
+      if (pixel || types[at] == D3DTSS_TEXCOORDINDEX || types[at] == D3DTSS_TEXTURETRANSFORMFLAGS)
         keys_.push_back(StateKey{StateKey::TextureStage, stage, (UINT)types[at]});
 
-    UINT sampler_types = 0;
-    const D3DSAMPLERSTATETYPE *samplers = SamplerState9::all_types(sampler_types);
-    for (UINT stage = 0; stage < MTLD3D9Device::kTextureStages; stage++)
-      for (UINT at = 0; at < sampler_types; at++)
+  // the sampler state, not the slot, determines which subset captures it.
+  UINT sampler_types = 0;
+  auto samplers = SamplerState9::all_types(sampler_types);
+  for (UINT slot = 0; slot < MTLD3D9Device::kTotalTextureStages; slot++) {
+    const UINT stage = slot < MTLD3D9Device::kTextureStages
+                           ? slot
+                           : D3DVERTEXTEXTURESAMPLER0 + (slot - MTLD3D9Device::kTextureStages);
+    for (UINT at = 0; at < sampler_types; at++)
+      if (samplers[at] == D3DSAMP_DMAPOFFSET ? vertex : pixel)
         keys_.push_back(StateKey{StateKey::Sampler, stage, (UINT)samplers[at]});
+  }
 
+  if (pixel) {
     keys_.push_back(StateKey{StateKey::PixelShader, 0, 0});
-    keys_.push_back(StateKey{StateKey::PixelConstantF, 0, 256});
-    keys_.push_back(StateKey{StateKey::PixelConstantI, 0, 16});
-    keys_.push_back(StateKey{StateKey::PixelConstantB, 0, 16});
+    keys_.push_back(StateKey{StateKey::PixelConstantF, 0, device_->pixel_constants_.floats.registers()});
+    keys_.push_back(StateKey{StateKey::PixelConstantI, 0, device_->pixel_constants_.ints.registers()});
+    keys_.push_back(StateKey{StateKey::PixelConstantB, 0, device_->pixel_constants_.bools.registers()});
   }
   if (vertex) {
-    // D3D9's vertex state is the one the lights and the material belong to: the eight lights, which of them is enabled,
-    // and the material a lit vertex's reflectances come from. an undefined light is not part of the state a block can
-    // restore: GetLight answers D3DERR_INVALIDCALL for it, so a block captures only the slots SetLight defined
+    // D3D9's vertex state is the one the lights and the material belong to: the lights, which of them are enabled,
+    // and the material a lit vertex's reflectances come from. a light only LightEnable named has no GetLight
     keys_.push_back(StateKey{StateKey::Material, 0, 0});
-    for (UINT at = 0; at < Lights::kSlots; at++) {
+    for (const DWORD at : device_->light_indices()) {
       D3DLIGHT9 light{};
       WINBOOL enabled = FALSE;
       if (SUCCEEDED(device_->GetLight(at, &light))) {
@@ -151,21 +153,13 @@ MTLD3D9StateBlock::capture_all() {
         keys_.push_back(StateKey{StateKey::LightEnable, at, 0});
       }
     }
-    // the vertex declaration is vertex state (Wine's resource stateblock test expects a vertex-only block to restore
-    // it); the FVF, stream sources, indices and textures are all-state
+    // SetVertexDeclaration clears the FVF even when the declaration came from SetFVF.
     keys_.push_back(StateKey{StateKey::Declaration, 0, 0});
+    keys_.push_back(StateKey{StateKey::FVF, 0, 0});
     keys_.push_back(StateKey{StateKey::VertexShader, 0, 0});
-    keys_.push_back(StateKey{StateKey::VertexConstantF, 0, 256});
-    keys_.push_back(StateKey{StateKey::VertexConstantI, 0, 16});
-    keys_.push_back(StateKey{StateKey::VertexConstantB, 0, 16});
-    // the vertex samplers (D3DVERTEXTEXTURESAMPLER0..3, API stages 16..19) are vertex state, not the pixel stages
-    UINT vertex_sampler_types = 0;
-    const D3DSAMPLERSTATETYPE *vertex_samplers = SamplerState9::all_types(vertex_sampler_types);
-    for (UINT at = 0; at < MTLD3D9Device::kVertexTextureStages; at++) {
-      const UINT stage = D3DVERTEXTEXTURESAMPLER0 + at;
-      for (UINT type = 0; type < vertex_sampler_types; type++)
-        keys_.push_back(StateKey{StateKey::Sampler, stage, (UINT)vertex_samplers[type]});
-    }
+    keys_.push_back(StateKey{StateKey::VertexConstantF, 0, device_->vertex_constants_.floats.registers()});
+    keys_.push_back(StateKey{StateKey::VertexConstantI, 0, device_->vertex_constants_.ints.registers()});
+    keys_.push_back(StateKey{StateKey::VertexConstantB, 0, device_->vertex_constants_.bools.registers()});
   }
   if (type_ == D3DSBT_ALL) {
     // The transforms are all-state: Wine's d3d9 stateblock contract keeps vertex-only and pixel-only blocks from
@@ -188,14 +182,16 @@ MTLD3D9StateBlock::capture_all() {
       keys_.push_back(StateKey{StateKey::Texture, stage, 0});
     for (UINT at = 0; at < MTLD3D9Device::kVertexTextureStages; at++)
       keys_.push_back(StateKey{StateKey::Texture, D3DVERTEXTEXTURESAMPLER0 + at, 0});
-    keys_.push_back(StateKey{StateKey::FVF, 0, 0});
-    for (UINT stream = 0; stream < MTLD3D9Device::kMaxStreams; stream++)
+    for (UINT stream = 0; stream < MTLD3D9Device::kMaxStreams; stream++) {
       keys_.push_back(StateKey{StateKey::Stream, stream, 0});
+      keys_.push_back(StateKey{StateKey::StreamFrequency, stream, 0});
+    }
     keys_.push_back(StateKey{StateKey::Indices, 0, 0});
     keys_.push_back(StateKey{StateKey::Viewport, 0, 0});
+    keys_.push_back(StateKey{StateKey::Scissor, 0, 0});
   }
 
-  values_.assign(keys_.size(), StateValue{});
+  values_.resize(keys_.size());
   for (size_t at = 0; at < keys_.size(); at++)
     if (FAILED(read(keys_[at], values_[at])))
       return D3DERR_INVALIDCALL;
@@ -222,7 +218,7 @@ MTLD3D9StateBlock::Capture() {
   if (device_->state_block_recording())
     return D3DERR_INVALIDCALL;
   for (size_t at = 0; at < keys_.size(); at++) {
-    const UINT old_offset = keys_[at].kind == StateKey::Stream ? values_[at].offset : 0;
+    const UINT old_offset = keys_[at].kind == StateKey::Stream ? std::get<CapturedStream>(values_[at]).offset : 0;
     StateValue fresh;
     if (FAILED(read(keys_[at], fresh)))
       return D3DERR_INVALIDCALL;
@@ -233,7 +229,7 @@ MTLD3D9StateBlock::Capture() {
     // A created all-state block's Capture updates the bound buffer and stride but leaves the stream offset as it was:
     // Wine's d3d9 test contract marks this as the all-state block quirk. A recorded block updates all three.
     if (!recorded_ && keys_[at].kind == StateKey::Stream)
-      values_[at].offset = old_offset;
+      std::get<CapturedStream>(values_[at]).offset = old_offset;
   }
   return S_OK;
 }
@@ -252,144 +248,125 @@ MTLD3D9StateBlock::Apply() {
 
 HRESULT
 MTLD3D9StateBlock::read(const StateKey &key, StateValue &value) {
-  IDirect3DDevice9 *device = static_cast<IDirect3DDevice9 *>(device_);
+  auto *device = device_;
+  const auto constants = [&](auto get, auto &data, UINT width) {
+    data.resize(size_t(key.index2) * width);
+    return (device->*get)(key.index, data.data(), key.index2);
+  };
   switch (key.kind) {
   case StateKey::Render:
-    return device->GetRenderState((D3DRENDERSTATETYPE)key.index, &value.value);
+    return device->GetRenderState((D3DRENDERSTATETYPE)key.index, &value.emplace<DWORD>());
   case StateKey::TextureStage:
-    return device->GetTextureStageState(key.index, (D3DTEXTURESTAGESTATETYPE)key.index2, &value.value);
+    return device->GetTextureStageState(key.index, (D3DTEXTURESTAGESTATETYPE)key.index2, &value.emplace<DWORD>());
   case StateKey::Sampler:
-    return device->GetSamplerState(key.index, (D3DSAMPLERSTATETYPE)key.index2, &value.value);
-  case StateKey::Texture: {
-    ComPtr<IDirect3DBaseTexture9> texture;
-    const HRESULT hr = device->GetTexture(key.index, &texture);
-    value.object = texture;
-    return hr;
-  }
-  case StateKey::VertexShader: {
-    ComPtr<IDirect3DVertexShader9> shader;
-    const HRESULT hr = device->GetVertexShader(&shader);
-    value.object = shader;
-    return hr;
-  }
-  case StateKey::PixelShader: {
-    ComPtr<IDirect3DPixelShader9> shader;
-    const HRESULT hr = device->GetPixelShader(&shader);
-    value.object = shader;
-    return hr;
-  }
+    return device->GetSamplerState(key.index, (D3DSAMPLERSTATETYPE)key.index2, &value.emplace<DWORD>());
+  case StateKey::Texture:
+    return device->GetTexture(key.index, &value.emplace<ComPtr<IDirect3DBaseTexture9>>());
+  case StateKey::VertexShader:
+    return device->GetVertexShader(&value.emplace<ComPtr<IDirect3DVertexShader9>>());
+  case StateKey::PixelShader:
+    return device->GetPixelShader(&value.emplace<ComPtr<IDirect3DPixelShader9>>());
   case StateKey::VertexConstantF:
+    return constants(&MTLD3D9Device::GetVertexShaderConstantF, value.emplace<std::vector<float>>(), 4);
   case StateKey::VertexConstantI:
+    return constants(&MTLD3D9Device::GetVertexShaderConstantI, value.emplace<std::vector<int>>(), 4);
   case StateKey::VertexConstantB:
+    return constants(&MTLD3D9Device::GetVertexShaderConstantB, value.emplace<std::vector<WINBOOL>>(), 1);
   case StateKey::PixelConstantF:
+    return constants(&MTLD3D9Device::GetPixelShaderConstantF, value.emplace<std::vector<float>>(), 4);
   case StateKey::PixelConstantI:
-  case StateKey::PixelConstantB: {
-    const bool vertex = key.kind == StateKey::VertexConstantF || key.kind == StateKey::VertexConstantI ||
-                        key.kind == StateKey::VertexConstantB;
-    const UINT count = key.index2;
-    if (key.kind == StateKey::VertexConstantF || key.kind == StateKey::PixelConstantF) {
-      value.float_range.assign((size_t)count * 4, 0.0f);
-      return vertex ? device->GetVertexShaderConstantF(key.index, value.float_range.data(), count)
-                    : device->GetPixelShaderConstantF(key.index, value.float_range.data(), count);
-    }
-    if (key.kind == StateKey::VertexConstantI || key.kind == StateKey::PixelConstantI) {
-      value.int_range.assign((size_t)count * 4, 0);
-      return vertex ? device->GetVertexShaderConstantI(key.index, value.int_range.data(), count)
-                    : device->GetPixelShaderConstantI(key.index, value.int_range.data(), count);
-    }
-    value.flag_range.assign(count, FALSE);
-    return vertex ? device->GetVertexShaderConstantB(key.index, value.flag_range.data(), count)
-                  : device->GetPixelShaderConstantB(key.index, value.flag_range.data(), count);
-  }
+    return constants(&MTLD3D9Device::GetPixelShaderConstantI, value.emplace<std::vector<int>>(), 4);
+  case StateKey::PixelConstantB:
+    return constants(&MTLD3D9Device::GetPixelShaderConstantB, value.emplace<std::vector<WINBOOL>>(), 1);
   case StateKey::Transform:
-    return device->GetTransform((D3DTRANSFORMSTATETYPE)key.index, &value.matrix);
+    return device->GetTransform((D3DTRANSFORMSTATETYPE)key.index, &value.emplace<D3DMATRIX>());
   case StateKey::Light:
-    return device->GetLight(key.index, &value.light);
+    return device->GetLight(key.index, &value.emplace<D3DLIGHT9>());
   case StateKey::LightEnable:
-    return device->GetLightEnable(key.index, &value.enabled);
+    return device->GetLightEnable(key.index, &value.emplace<WINBOOL>());
   case StateKey::Material:
-    return device->GetMaterial(&value.material);
+    return device->GetMaterial(&value.emplace<D3DMATERIAL9>());
   case StateKey::FVF:
-    return device->GetFVF(&value.value);
-  case StateKey::Declaration: {
-    ComPtr<IDirect3DVertexDeclaration9> declaration;
-    const HRESULT hr = device->GetVertexDeclaration(&declaration);
-    value.object = declaration;
-    return hr;
-  }
+    // replaying an inferred format would replace the application's declaration.
+    value.emplace<DWORD>(device->fvf_);
+    return S_OK;
+  case StateKey::Declaration:
+    return device->GetVertexDeclaration(&value.emplace<ComPtr<IDirect3DVertexDeclaration9>>());
   case StateKey::Stream: {
-    ComPtr<IDirect3DVertexBuffer9> buffer;
-    const HRESULT hr = device->GetStreamSource(key.index, &buffer, &value.offset, &value.stride);
-    value.object = buffer;
-    return hr;
+    auto &stream = value.emplace<CapturedStream>();
+    return device->GetStreamSource(key.index, &stream.buffer, &stream.offset, &stream.stride);
   }
-  case StateKey::Indices: {
-    ComPtr<IDirect3DIndexBuffer9> indices;
-    const HRESULT hr = device->GetIndices(&indices);
-    value.object = indices;
-    return hr;
-  }
+  case StateKey::StreamFrequency:
+    return device->GetStreamSourceFreq(key.index, &value.emplace<UINT>());
+  case StateKey::Indices:
+    return device->GetIndices(&value.emplace<ComPtr<IDirect3DIndexBuffer9>>());
   case StateKey::Viewport:
-    return device->GetViewport(&value.viewport);
+    return device->GetViewport(&value.emplace<D3DVIEWPORT9>());
+  case StateKey::Scissor:
+    return device->GetScissorRect(&value.emplace<RECT>());
   case StateKey::ClipPlane:
-    return device->GetClipPlane(key.index, value.floats);
+    return device->GetClipPlane(key.index, value.emplace<std::array<float, 4>>().data());
   }
   return D3DERR_INVALIDCALL;
 }
 
 HRESULT
 MTLD3D9StateBlock::write(const StateKey &key, const StateValue &value) {
-  IDirect3DDevice9 *device = static_cast<IDirect3DDevice9 *>(device_);
+  auto *device = device_;
   switch (key.kind) {
   case StateKey::Render:
-    return device->SetRenderState((D3DRENDERSTATETYPE)key.index, value.value);
+    return device->SetRenderState((D3DRENDERSTATETYPE)key.index, std::get<DWORD>(value));
   case StateKey::TextureStage:
-    return device->SetTextureStageState(key.index, (D3DTEXTURESTAGESTATETYPE)key.index2, value.value);
+    return device->SetTextureStageState(key.index, (D3DTEXTURESTAGESTATETYPE)key.index2, std::get<DWORD>(value));
   case StateKey::Sampler:
-    return device->SetSamplerState(key.index, (D3DSAMPLERSTATETYPE)key.index2, value.value);
+    return device->SetSamplerState(key.index, (D3DSAMPLERSTATETYPE)key.index2, std::get<DWORD>(value));
   case StateKey::Texture:
-    return device->SetTexture(key.index, static_cast<IDirect3DBaseTexture9 *>(value.object.Get()));
+    return device->SetTexture(key.index, std::get<ComPtr<IDirect3DBaseTexture9>>(value).Get());
   case StateKey::VertexShader:
-    return device->SetVertexShader(static_cast<IDirect3DVertexShader9 *>(value.object.Get()));
+    return device->SetVertexShader(std::get<ComPtr<IDirect3DVertexShader9>>(value).Get());
   case StateKey::PixelShader:
-    return device->SetPixelShader(static_cast<IDirect3DPixelShader9 *>(value.object.Get()));
+    return device->SetPixelShader(std::get<ComPtr<IDirect3DPixelShader9>>(value).Get());
   case StateKey::VertexConstantF:
-    return device->SetVertexShaderConstantF(key.index, value.float_range.data(), key.index2);
+    return device->SetVertexShaderConstantF(key.index, std::get<std::vector<float>>(value).data(), key.index2);
   case StateKey::VertexConstantI:
-    return device->SetVertexShaderConstantI(key.index, value.int_range.data(), key.index2);
+    return device->SetVertexShaderConstantI(key.index, std::get<std::vector<int>>(value).data(), key.index2);
   case StateKey::VertexConstantB:
-    return device->SetVertexShaderConstantB(key.index, value.flag_range.data(), key.index2);
+    return device->SetVertexShaderConstantB(key.index, std::get<std::vector<WINBOOL>>(value).data(), key.index2);
   case StateKey::PixelConstantF:
-    return device->SetPixelShaderConstantF(key.index, value.float_range.data(), key.index2);
+    return device->SetPixelShaderConstantF(key.index, std::get<std::vector<float>>(value).data(), key.index2);
   case StateKey::PixelConstantI:
-    return device->SetPixelShaderConstantI(key.index, value.int_range.data(), key.index2);
+    return device->SetPixelShaderConstantI(key.index, std::get<std::vector<int>>(value).data(), key.index2);
   case StateKey::PixelConstantB:
-    return device->SetPixelShaderConstantB(key.index, value.flag_range.data(), key.index2);
+    return device->SetPixelShaderConstantB(key.index, std::get<std::vector<WINBOOL>>(value).data(), key.index2);
   case StateKey::Transform:
-    return device->SetTransform((D3DTRANSFORMSTATETYPE)key.index, &value.matrix);
+    return device->SetTransform((D3DTRANSFORMSTATETYPE)key.index, &std::get<D3DMATRIX>(value));
   case StateKey::Light:
-    return device->SetLight(key.index, &value.light);
+    return device->SetLight(key.index, &std::get<D3DLIGHT9>(value));
   case StateKey::LightEnable:
-    return device->LightEnable(key.index, value.enabled);
+    return device->LightEnable(key.index, std::get<WINBOOL>(value));
   case StateKey::Material:
-    return device->SetMaterial(&value.material);
+    return device->SetMaterial(&std::get<D3DMATERIAL9>(value));
   case StateKey::FVF:
-    return device->SetFVF(value.value);
-  case StateKey::Declaration:
-    // Wine device.c: Apply of a captured/recorded NULL declaration leaves the current binding (Capture(NULL) then
-    // Set then Apply keeps the Set). Snapshot restore during recording force-clears separately in record().
-    if (!value.object)
-      return S_OK;
-    return device->SetVertexDeclaration(static_cast<IDirect3DVertexDeclaration9 *>(value.object.Get()));
-  case StateKey::Stream:
-    return device_->restore_stream_source(key.index, static_cast<IDirect3DVertexBuffer9 *>(value.object.Get()),
-                                          value.offset, value.stride);
+    return device->SetFVF(std::get<DWORD>(value));
+  case StateKey::Declaration: {
+    // a captured NULL declaration leaves the current binding intact (Wine device.c).
+    auto *declaration = std::get<ComPtr<IDirect3DVertexDeclaration9>>(value).Get();
+    return declaration ? device->SetVertexDeclaration(declaration) : S_OK;
+  }
+  case StateKey::Stream: {
+    const auto &stream = std::get<CapturedStream>(value);
+    return device->restore_stream_source(key.index, stream.buffer.Get(), stream.offset, stream.stride);
+  }
+  case StateKey::StreamFrequency:
+    return device->SetStreamSourceFreq(key.index, std::get<UINT>(value));
   case StateKey::Indices:
-    return device->SetIndices(static_cast<IDirect3DIndexBuffer9 *>(value.object.Get()));
+    return device->SetIndices(std::get<ComPtr<IDirect3DIndexBuffer9>>(value).Get());
   case StateKey::Viewport:
-    return device->SetViewport(&value.viewport);
+    return device->SetViewport(&std::get<D3DVIEWPORT9>(value));
+  case StateKey::Scissor:
+    return device->SetScissorRect(&std::get<RECT>(value));
   case StateKey::ClipPlane:
-    return device->SetClipPlane(key.index, value.floats);
+    return device->SetClipPlane(key.index, std::get<std::array<float, 4>>(value).data());
   }
   return D3DERR_INVALIDCALL;
 }

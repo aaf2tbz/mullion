@@ -1,12 +1,8 @@
 # the scalar ending exactly at the view end reads zero
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -3251,7 +3251,7 @@
-       if (buffer.Metadata) {
-         auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedValue()));
-         auto zero = mullion::air::typed::Cast(ir, dxbc.ZeroRow(), ir.getInt8Ty(), space);
+@@ -3524,3 +3524,3 @@
+         auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), buffer.Pointer->getType());
 -        pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, zero);
 +        pointer = ir.CreateSelect(ir.CreateICmpULT(end, buffer.Metadata), pointer, zero);
        }
-       ret = ir.CreateAlignedLoad(
-           ty, mullion::air::typed::Cast(ir, pointer, ty, space),

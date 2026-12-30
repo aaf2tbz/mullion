@@ -22,23 +22,8 @@ using namespace microsoft;
 
 namespace {
 
-constexpr UINT kFloatConstants = 256;
-constexpr UINT kIntConstants = 16;
-constexpr UINT kBoolConstants = 16;
-// the constant buffers a D3D11 shader reads its D3D9 tables from: the float registers, the integer ones and the booleans
-constexpr UINT kFloatSlot = 0;
-constexpr UINT kIntSlot = 1;
-constexpr UINT kBoolSlot = 2;
-// and the one the alpha test's reference is read from, which a pixel program with the test carries (D3DRS_ALPHAREF): one
-// register, the reference as a float in 0 to 255 (D3D9 compares an alpha in those units)
-constexpr UINT kAlphaSlot = 3;
-// a vertex program's user clip planes, in clip space: six registers at b3, which only a pixel program's alpha test uses
-// otherwise
-constexpr UINT kClipSlot = 3;
-// a draw whose vertex stage reads D3D9's transformed (POSITIONT) vertices takes the screen-space position the
-// declaration carries, which the conversion maps through the viewport with (b4: x, y, width, height)
-constexpr UINT kViewportSlot = 4;
 constexpr UINT kClipPlanes = 6;
+constexpr UINT kBufferRows = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
 // the texture stages, and so the samplers, a pixel shader's program may sample (D3D9's eight: the device's caps say
 // MaxSimultaneousTextures is eight)
 // ps_3_0's sixteen texture samplers (s0-s15), which is the caps' MaxSimultaneousTextures; a ps_2_0 program reads the
@@ -68,7 +53,11 @@ constexpr UINT kSlotFog = 11;
 // semantic that usage spells, which starts past the fixed-function slots and is allocated per translation
 constexpr UINT kSlotDeclaration = 12;
 constexpr UINT kMaxOutputRegisters = 24;
-// fog parameters share the alpha-test constant buffer (b3): c0 = alpha ref, c1 = start/end/density, c2 = fog colour
+// SV_IsFrontFace, past every register the two stages link through
+constexpr UINT kSlotFrontFace = kMaxOutputRegisters;
+// fog parameters share the alpha-test constant buffer (b3): c0 = alpha ref and the fog coordinate's z, w and offset,
+// c1 = start/end/density, c2 = fog colour
+constexpr UINT kFogCoordinateReg = 0;
 constexpr UINT kFogParamsReg = 1;
 constexpr UINT kFogColorReg = 2;
 // log2(e), so EXP (base-2) yields e^x for D3D9's EXP/EXP2 fog
@@ -112,20 +101,32 @@ UINT register_type(DWORD token) {
   return ((token & D3DSP_REGTYPE_MASK) >> D3DSP_REGTYPE_SHIFT) | ((token & D3DSP_REGTYPE_MASK2) >> D3DSP_REGTYPE_SHIFT2);
 }
 
+// the four float constant register files are read as one
+void name_register(DWORD token, Param &p) {
+  p.regnum = constant_register(token);
+  p.regtype = register_type(token);
+  if (p.regtype >= D3DSPR_CONST2 && p.regtype <= D3DSPR_CONST4)
+    p.regtype = D3DSPR_CONST;
+}
+
 Param destination(DWORD token) {
   Param p;
-  p.regnum = token & D3DSP_REGNUM_MASK;
-  p.regtype = register_type(token);
+  name_register(token, p);
   p.mask = (token & D3DSP_WRITEMASK_ALL) >> 16;
   p.modifier = (token & D3DSP_DSTMOD_MASK) >> D3DSP_DSTMOD_SHIFT;
   p.shift = (token & D3DSP_DSTSHIFT_MASK) >> D3DSP_DSTSHIFT_SHIFT;
   return p;
 }
 
+// one component of a source as its own swizzle orders them, read into every lane
+Param component_of(Param p, UINT at) {
+  p.swizzle = ((p.swizzle >> (2 * at)) & 3) * 0x55;
+  return p;
+}
+
 Param source(DWORD token) {
   Param p;
-  p.regnum = token & D3DSP_REGNUM_MASK;
-  p.regtype = register_type(token);
+  name_register(token, p);
   p.swizzle = (token & D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT;
   p.modifier = (token & D3DSP_SRCMOD_MASK) >> D3DSP_SRCMOD_SHIFT;
   p.relative = (token & D3DSHADER_ADDRESSMODE_MASK) == D3DSHADER_ADDRMODE_RELATIVE;
@@ -155,84 +156,6 @@ bool take_source(const DWORD *params, UINT &index, UINT length, Param &out, UINT
     out.address_component = addr.swizzle & 3;
   }
   return true;
-}
-
-// shader model 1 has no length in the instruction token (that field is shader model 2's). the count is the opcode's
-// own, and a ps_1_4 `texld`/`texcrd` takes the coordinate as a second parameter where ps_1_1's `tex`/`texcoord` does not
-// (Microsoft Learn, tex - ps, texld - ps_1_4)
-UINT sm1_token_count(UINT opcode, UINT minor) {
-  switch (opcode) {
-  case D3DSIO_NOP:
-  case D3DSIO_PHASE:
-    return 0;
-  case D3DSIO_MOV:
-  case D3DSIO_RCP:
-  case D3DSIO_RSQ:
-  case D3DSIO_EXP:
-  case D3DSIO_LOG:
-  case D3DSIO_EXPP:
-  case D3DSIO_LOGP:
-  case D3DSIO_FRC:
-  case D3DSIO_ABS:
-  case D3DSIO_MOVA:
-  case D3DSIO_DSX:
-  case D3DSIO_DSY:
-    return 2;
-  case D3DSIO_ADD:
-  case D3DSIO_SUB:
-  case D3DSIO_MUL:
-  case D3DSIO_DP3:
-  case D3DSIO_DP4:
-  case D3DSIO_MIN:
-  case D3DSIO_MAX:
-  case D3DSIO_SLT:
-  case D3DSIO_SGE:
-  case D3DSIO_DST:
-  case D3DSIO_CRS:
-  case D3DSIO_POW:
-  case D3DSIO_NRM:
-    return 3;
-  case D3DSIO_MAD:
-  case D3DSIO_LRP:
-  case D3DSIO_CND:
-  case D3DSIO_CMP:
-  case D3DSIO_DP2ADD:
-    return 4;
-  case D3DSIO_SINCOS:
-    return 4;
-  case D3DSIO_DEF:
-    return 5;
-  case D3DSIO_DCL:
-    // vs_1_1 / ps_1_x: dcl_usage + register (Wine device.c test_null_stream)
-    return 2;
-  case D3DSIO_TEXCOORD:
-  case D3DSIO_TEX:
-    return minor >= 4 ? 2 : 1;
-  case D3DSIO_BEM:
-    return 3;
-  case D3DSIO_TEXKILL:
-  case D3DSIO_TEXBEM:
-  case D3DSIO_TEXBEML:
-  case D3DSIO_TEXREG2AR:
-  case D3DSIO_TEXREG2GB:
-  case D3DSIO_TEXREG2RGB:
-  case D3DSIO_TEXM3x2PAD:
-  case D3DSIO_TEXM3x2TEX:
-  case D3DSIO_TEXM3x3PAD:
-  case D3DSIO_TEXM3x3TEX:
-  case D3DSIO_TEXM3x3DIFF:
-  case D3DSIO_TEXM3x3VSPEC:
-  case D3DSIO_TEXDP3TEX:
-  case D3DSIO_TEXDP3:
-  case D3DSIO_TEXM3x2DEPTH:
-  case D3DSIO_TEXM3x3:
-  case D3DSIO_TEXDEPTH:
-    return 1;
-  case D3DSIO_TEXM3x3SPEC:
-    return 2;
-  default:
-    return 0;
-  }
 }
 
 const char *usage_name_of(UINT usage) {
@@ -270,47 +193,17 @@ const char *usage_name_of(UINT usage) {
   }
 }
 
-// the components an element of `type` carries, and 0 for a type this build has no input layout format for
-UINT mask_of_type(UINT type) {
-  switch (type) {
-  case D3DDECLTYPE_FLOAT1:
-    return 0x1;
-  case D3DDECLTYPE_FLOAT2:
-  case D3DDECLTYPE_SHORT2:
-  case D3DDECLTYPE_SHORT2N:
-  case D3DDECLTYPE_USHORT2N:
-  case D3DDECLTYPE_FLOAT16_2:
-    return 0x3;
-  case D3DDECLTYPE_FLOAT3:
-  // UDEC3 and DEC3N are three components, (x, y, z, 1) (Microsoft Learn, D3DDECLTYPE); their 2-bit fourth field is not
-  // read
-  case D3DDECLTYPE_UDEC3:
-  case D3DDECLTYPE_DEC3N:
-    return 0x7;
-  case D3DDECLTYPE_FLOAT4:
-  case D3DDECLTYPE_D3DCOLOR:
-  case D3DDECLTYPE_UBYTE4:
-  case D3DDECLTYPE_UBYTE4N:
-  case D3DDECLTYPE_SHORT4:
-  case D3DDECLTYPE_SHORT4N:
-  case D3DDECLTYPE_USHORT4N:
-  case D3DDECLTYPE_FLOAT16_4:
-    return 0xF;
-  default:
-    return 0;
-  }
-}
-
 // the class that translates one program
 class Translator {
 public:
   Translator(
       const ShaderCode &code, const AlphaTest *alpha, const FogState *fog, const TexProjectState *project,
-      const BumpEnvState *bump, bool clip_planes, UINT texcoord_slot, bool flat, UINT shadow_mask, bool srgb_out
+      bool clip_planes, bool flat, UINT shadow_mask, bool srgb_out, bool software, Fetch4 fetch4
   )
-      : code_(code), alpha_(alpha), fog_(fog), project_(project), bump_(bump),
-        clip_planes_(clip_planes && !code.pixel), texcoord_slot_(texcoord_slot), flat_(flat),
-        shadow_mask_(code.pixel ? shadow_mask : 0), srgb_out_(code.pixel && srgb_out) {}
+      : code_(code), alpha_(alpha), fog_(fog), project_(project),
+        clip_planes_(clip_planes && !code.pixel), flat_(flat),
+        shadow_mask_(code.pixel ? shadow_mask : 0), srgb_out_(code.pixel && srgb_out),
+        fetch4_(fetch4), software_(code.software || software) {}
 
   bool run(
       const std::vector<VertexInput> *vertex_inputs, const std::vector<dxbc::SignatureElement> *pixel_inputs,
@@ -349,17 +242,18 @@ public:
     alpha_test_ = code_.pixel && alpha_ && alpha_->enabled;
     alpha_compare_ = alpha_test_ && alpha_->func != D3DCMP_ALWAYS;
     fog_enabled_ = code_.pixel && fog_ && fog_->enabled();
-    project_div_ = code_.pixel && project_ && project_->divide_component >= 1 && project_->divide_component <= 3
-                       ? project_->divide_component
-                       : 0;
-    force_alpha_one_ = code_.pixel && project_ && project_->force_alpha_one;
+    if (ps1_ && project_) {
+      sampler_cube_ = project_->cube;
+      sampler_volume_ = project_->volume;
+    }
 
     writer_.reset(new dxbc::Writer(code_.pixel ? dxbc::Stage::Pixel : dxbc::Stage::Vertex));
     if (!scan())
       return false;
     if (fog_enabled_) {
-      // table/vertex-Z fog need depth; fog-coord needs the FOG interpolator a foggy VS writes; Full needs neither
-      if (fog_->source == FogSource::Table || fog_->source == FogSource::VertexZ) {
+      // table fog needs the position; fog-coord needs the FOG interpolator a foggy VS writes and Specular the
+      // COLOR1 a fixed-function vertex does; Full needs none of them
+      if (fog_->source == FogSource::Table) {
         if (!register_input(kSlotPosition, "SV_Position", 0)) {
           reason_ = "fog needs SV_Position and that interpolator is already taken";
           return false;
@@ -374,6 +268,13 @@ public:
         }
         fog_coord_reg_ = kSlotFog;
       }
+      if (fog_->source == FogSource::Specular) {
+        if (!register_input(kSlotColour + 1, "COLOR", 1)) {
+          reason_ = "fog needs the specular interpolator and that register is already taken";
+          return false;
+        }
+        fog_coord_reg_ = kSlotColour + 1;
+      }
     }
     if (!declare())
       return false;
@@ -383,8 +284,8 @@ public:
     out.dxbc = writer_->container();
     out.inputs = inputs_;
     out.outputs = outputs_;
-    out.writes_fog = writes_fog_;
-    out.samples = sampled_ != 0;
+    out.bindings = {sampled_,        writer_->buffer_mask(), float_constants_, int_constants_,
+                    bool_constants_, sampler_cube_,          sampler_volume_};
     return true;
   }
 
@@ -394,23 +295,7 @@ public:
 private:
   // ---- the first pass: what the program declares, defines and uses -----------------------------------------------
   bool scan() {
-    const DWORD *tokens = code_.tokens.data();
-    const UINT count = (UINT)code_.tokens.size();
-    for (UINT at = 1; at < count;) {
-      const DWORD head = tokens[at];
-      const UINT opcode = head & 0xFFFF;
-      if (opcode == D3DSIO_END)
-        break;
-      if (opcode == D3DSIO_COMMENT) {
-        at += 1 + ((head >> 16) & 0x7FFF);
-        continue;
-      }
-      const UINT length = instruction_length(head);
-      if (length > count - at - 1) {
-        reason_ = "an instruction of the program runs past its end";
-        return false;
-      }
-      const DWORD *params = tokens + at + 1;
+    const bool read = each_instruction(code_, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
       if (opcode == D3DSIO_DCL) {
         if (length < 2) {
           reason_ = "a dcl without a register";
@@ -424,9 +309,15 @@ private:
       } else {
         if (!scan_registers(opcode, params, length))
           return false;
+        for (UINT which = 1; ps1_ && which < length; which++)
+          if (const Param constant = source(params[which]);
+              constant.regtype == D3DSPR_CONST && constant.regnum < kPs1Constants)
+            ps1_constants_read_ |= 1u << constant.regnum;
       }
-      at += 1 + length;
-    }
+      return true;
+    });
+    if (!read)
+      return false;
     // a ps_1.x texture register that `tex` or `texcoord` writes is a temporary from then on, claimed after every other
     // temporary the program names so the two do not share a register
     if (ps1_) {
@@ -436,22 +327,11 @@ private:
         tex_temp_[reg] = max_temp_ + 1;
         max_temp_ = tex_temp_[reg];
       }
+      ps1_constant_base_ = max_temp_ + 1;
+      max_temp_ += kPs1Constants;
       uses_colour_out_[0] = true;
     }
     return true;
-  }
-
-  // the parameter count of one instruction. shader model 2 stores it in the token; shader model 1 does not, so a token
-  // whose length field is 0 is the opcode's own count (a hand-written stream that does store the count is read as that)
-  UINT instruction_length(DWORD head) const {
-    const UINT opcode = head & 0xFFFF;
-    if (opcode == D3DSIO_COMMENT)
-      return (head >> 16) & 0x7FFF;
-    const UINT encoded = (head >> 24) & 0xF;
-    // SM1 vertex and pixel shaders omit the length nibble; only SM2+ stores it (vs_1_1 dcl is two params).
-    if (code_.major < 2 && encoded == 0 && opcode != D3DSIO_END)
-      return sm1_token_count(opcode, code_.minor);
-    return encoded;
   }
 
   bool scan_declaration(DWORD usage_token, DWORD register_token) {
@@ -502,9 +382,9 @@ private:
         // test_vshader_input's decl_twotexcrd_rightorder). a usage the declaration has no element for (an FVF's
         // D3DFVF_XYZRHW is D3DDECLUSAGE_POSITIONT, which no POSITION dcl reads) is still drawn, and reads zero, as
         // current hardware and Wine's test of it do (decl_nocolor); Source games draw that way. a POSITION dcl over a
-        // declaration whose position is D3D9's transformed one (an FVF's D3DFVF_XYZRHW) reads that position: D3D9 does
-        // no vertex processing on a transformed vertex (wined3d's use_vs is false for it), and the translation maps the
-        // screen-space position through the viewport where the program writes it (transformed_input_)
+        // declaration whose position is D3D9's transformed one (an FVF's D3DFVF_XYZRHW) reads that position. only the
+        // device's own program is drawn over one, and the translation maps the screen-space position through the
+        // viewport where the program writes it (transformed_input_)
         if (register_param.regnum >= kVertexInputs) {
           reason_ = "a vertex shader input past v" + std::to_string(kVertexInputs - 1);
           return false;
@@ -547,7 +427,7 @@ private:
           reason_ = "a pixel shader texture coordinate past " + std::to_string(kTexcoordSlots) + " stages";
           return false;
         }
-        slot = texcoord_slot_ + usage_index;
+        slot = kSlotTexcoord + usage_index;
       } else if (code_.major == 3 && usage == D3DDECLUSAGE_COLOR) {
         // a pixel shader reads the diffuse and specular colours the declaration supplies, at the usage index the dcl
         // named, not the register it reads (Wine's own dcl_color1 v0 reads COLOR1)
@@ -566,7 +446,8 @@ private:
         // a ps_2_0's v# is the colour the register names (the coordinates live in the texture register file)
         slot = kSlotColour + std::min<UINT>(register_param.regnum, 1);
       }
-      if (!register_input(slot, usage == D3DDECLUSAGE_COLOR ? "COLOR" : usage_name_of(usage),
+      // below ps_3_0 a dcl names no usage: v# is a colour
+      if (!register_input(slot, code_.major < 3 || usage == D3DDECLUSAGE_COLOR ? "COLOR" : usage_name_of(usage),
                           code_.major == 3 ? usage_index : register_param.regnum)) {
         reason_ = "a pixel shader input this build has no place for";
         return false;
@@ -575,16 +456,16 @@ private:
       if (usage == D3DDECLUSAGE_TEXCOORD)
         declared_texcoord_input_[register_param.regnum] = slot;
     } else if (register_param.regtype == D3DSPR_TEXTURE) {
-      if (!register_input(texcoord_slot_ + register_param.regnum, "TEXCOORD", register_param.regnum)) {
+      if (!register_input(kSlotTexcoord + register_param.regnum, "TEXCOORD", register_param.regnum)) {
         reason_ = "a pixel shader texture coordinate register this build has no place for";
         return false;
       }
     } else if (register_param.regtype == D3DSPR_MISCTYPE) {
-      // ps_3_0's vPos is the pixel's position on the target, read from SV_Position as fog's depth is (run); its
-      // value is made in the prologue (declare). vFace is not translated yet
-      if (register_param.regnum != D3DSMO_POSITION) {
-        reason_ = "vFace, which this translator does not read yet";
-        return false;
+      // ps_3_0's vPos is the pixel's position on the target, read from SV_Position as fog's depth is (run), and vFace
+      // the side of its triangle. their values are made in the prologue (declare)
+      if (register_param.regnum == D3DSMO_FACE) {
+        uses_vface_ = true;
+        return true;
       }
       if (!register_input(kSlotPosition, "SV_Position", 0) || pixel_inputs_[kSlotPosition].semantic != "SV_Position") {
         reason_ = "vPos needs SV_Position and that interpolator is already taken";
@@ -599,32 +480,34 @@ private:
   bool scan_definition(UINT opcode, const DWORD *params, UINT length) {
     if (opcode == D3DSIO_DEF && length >= 5) {
       const Param register_param = destination(params[0]);
-      if (register_param.regtype != D3DSPR_CONST || register_param.regnum >= kFloatConstants) {
+      if (register_param.regtype != D3DSPR_CONST || register_param.regnum >= float_limit_) {
         reason_ = "a def of a register that is not a float constant";
         return false;
       }
-      memcpy(defined_[register_param.regnum], params + 1, sizeof(float) * 4);
-      defined_valid_[register_param.regnum] = true;
+      auto &defined = defined_[register_param.regnum];
+      memcpy(defined.data(), params + 1, sizeof(defined));
+      // ps_1.x constants lie between -1 and 1, a def's as well as SetPixelShaderConstantF's (declare)
+      if (ps1_)
+        for (float &value : defined)
+          value = std::clamp(value, -1.0f, 1.0f);
       return true;
     }
     if (opcode == D3DSIO_DEFI && length >= 5) {
       const Param register_param = destination(params[0]);
-      if (register_param.regtype != D3DSPR_CONSTINT || register_param.regnum >= kIntConstants) {
+      if (register_param.regtype != D3DSPR_CONSTINT || register_param.regnum >= int_limit_) {
         reason_ = "a defi of a register that is not an integer constant";
         return false;
       }
-      memcpy(defined_int_[register_param.regnum], params + 1, sizeof(int) * 4);
-      defined_int_valid_[register_param.regnum] = true;
+      memcpy(defined_int_[register_param.regnum].data(), params + 1, sizeof(int) * 4);
       return true;
     }
     if (opcode == D3DSIO_DEFB && length >= 2) {
       const Param register_param = destination(params[0]);
-      if (register_param.regtype != D3DSPR_CONSTBOOL || register_param.regnum >= kBoolConstants) {
+      if (register_param.regtype != D3DSPR_CONSTBOOL || register_param.regnum >= bool_limit_) {
         reason_ = "a defb of a register that is not a boolean constant";
         return false;
       }
       defined_bool_[register_param.regnum] = params[1] != 0;
-      defined_bool_valid_[register_param.regnum] = true;
       return true;
     }
     return true;
@@ -692,7 +575,7 @@ private:
       // kills on one of its inputs reads that input
       if (code_.pixel && opcode == D3DSIO_TEXKILL) {
         if (dest_param.regtype == D3DSPR_TEXTURE &&
-            !register_input(texcoord_slot_ + dest_param.regnum, "TEXCOORD", dest_param.regnum)) {
+            !register_input(kSlotTexcoord + dest_param.regnum, "TEXCOORD", dest_param.regnum)) {
           reason_ = "a texkill of a texture coordinate register this build has no place for";
           return false;
         }
@@ -707,26 +590,21 @@ private:
           return false;
         }
       }
-      // a texld samples the sampler its third parameter names, which is the stage whose texture it reads. a ps_1.x
-      // `tex tn` names no sampler: the stage is the destination register (Microsoft Learn, tex - ps). a vertex shader's
-      // texldl names one the same way a pixel shader's does (Microsoft Learn, texldl - vs)
-      // texbem and texbeml may carry the source whose red and green the bump matrix multiplies (texbem t1, t0), which is
-      // a second parameter; a ps_1_4 texld is TEX with three and names its sampler in the third, which the sampler branch
-      // below reads instead
-      const bool bump_texture_op = opcode == D3DSIO_TEXBEM || opcode == D3DSIO_TEXBEML;
+      // ps_1.x selects its sampler by destination. only texld and texcrd in ps_1_4 name a coordinate source.
       if (ps1_ &&
-          (opcode == D3DSIO_TEX || opcode == D3DSIO_TEXCOORD || bump_texture_op ||
+          (opcode == D3DSIO_TEX || opcode == D3DSIO_TEXCOORD || opcode == D3DSIO_TEXBEM || opcode == D3DSIO_TEXBEML ||
            opcode == D3DSIO_TEXM3x2TEX || opcode == D3DSIO_TEXM3x3TEX || opcode == D3DSIO_TEXDP3TEX) &&
           length >= 1 && length < 3) {
         const UINT stage = dest_param.regnum;
-        // a bump op samples its own stage's interpolator; the source token is the bump offset's source, not a coordinate
-        const UINT coord = bump_texture_op ? stage : (length >= 2 ? source(params[1]).regnum : stage);
-        if (stage >= kSamplers || coord >= kSamplers) {
+        const bool explicit_coord = length == 2 && (opcode == D3DSIO_TEX || opcode == D3DSIO_TEXCOORD);
+        if (stage >= kSamplers || (explicit_coord && source(params[1]).regnum >= kSamplers)) {
           reason_ = "a ps_1.x texture register past the stages this device has";
           return false;
         }
-        ps1_tex_written_ |= 1u << stage;
-        if (!register_input(texcoord_slot_ + coord, "TEXCOORD", coord)) {
+        if (dest_param.regtype == D3DSPR_TEXTURE)
+          ps1_tex_written_ |= 1u << stage;
+        // explicit coordinates are registered with the other source operands below.
+        if (!explicit_coord && !register_input(kSlotTexcoord + stage, "TEXCOORD", stage)) {
           reason_ = "a ps_1.x texture coordinate this build has no place for";
           return false;
         }
@@ -779,12 +657,6 @@ private:
         uses_a0_ = true;
       if (src.regtype == D3DSPR_TEMP)
         max_temp_ = std::max(max_temp_, src.regnum);
-      if (src.regtype == D3DSPR_CONST2 || src.regtype == D3DSPR_CONST3 || src.regtype == D3DSPR_CONST4) {
-        if (!src.relative) {
-          reason_ = "a constant bank past c255 is not this device's MaxVertexShaderConst";
-          return false;
-        }
-      }
       if (!code_.pixel && src.regtype == D3DSPR_ADDR)
         uses_a0_ = true;
       if (code_.pixel && src.regtype == D3DSPR_INPUT && code_.major < 3 && src.regnum > 1) {
@@ -792,7 +664,7 @@ private:
         return false;
       }
       if (code_.pixel && src.regtype == D3DSPR_TEXTURE) {
-        if (!register_input(texcoord_slot_ + src.regnum, "TEXCOORD", src.regnum)) {
+        if (!register_input(kSlotTexcoord + src.regnum, "TEXCOORD", src.regnum)) {
           reason_ = "a pixel shader texture coordinate register this build has no place for";
           return false;
         }
@@ -875,14 +747,12 @@ private:
     case D3DDECLUSAGE_TEXCOORD:
       if (usage_index >= kTexcoordSlots)
         return UINT_MAX;
-      return read_slot("TEXCOORD", usage_index, texcoord_slot_ + usage_index);
+      return read_slot("TEXCOORD", usage_index, kSlotTexcoord + usage_index);
     case D3DDECLUSAGE_FOG:
       // oFog is a scalar interpolator the pixel fog epilogue reads when FOGTABLEMODE is NONE (Wine fog_with_shader_test)
       return read_slot("FOG", 0, kSlotFog);
+    // a point is one pixel here (MaxPointSize), so its size is an output nothing reads
     case D3DDECLUSAGE_PSIZE:
-      // point size is not a Metal vertex output this build makes yet
-      reason_ = "the point-size output is not translated yet";
-      return UINT_MAX;
     default: {
       // a vs_3_0 may write any usage a vertex declaration carries as an output: the link is the semantic its dcl
       // named (Microsoft Learn, "Declaration Types and Usage Flags"), which the pixel stage reads where it declared
@@ -937,8 +807,7 @@ private:
   }
 
   // D3D9's rasterizer takes screen-space positions: a vertex the declaration carries as POSITIONT is already in the
-  // viewport's pixels, with rhw in its w, and the position a pixel stage is fed is the viewport mapping of it, as the
-  // fixed-function pre-transformed vertex shader writes it (fixed_function_shaders.cpp):
+  // viewport's pixels, with rhw in its w, and the position a pixel stage is fed is the viewport mapping of it:
   //   w = 1 / rhw; out = ((x - vp.x) * 2 / vw - 1) * w, (1 - (y - vp.y) * 2 / vh) * w, z * w, w
   // the viewport is b4's x, y, width, height (the draw binds it). the temporaries are the ones one instruction
   // borrows, which no instruction's own expansion is using once the source operand is built
@@ -949,10 +818,15 @@ private:
       negate_operand(source);
       return source;
     };
-    // w = 1 / rhw, held in all four of hold's components
+    // w = 1 / rhw, held in all four of hold's components. an rhw of 0 draws with a w of 1 (Wine visual.c
+    // test_table_fog_zw)
     writer_->instruction(D3D11_SB_OPCODE_RCP, false,
                          {dxbc::dest_temp(scratch, 0x1), swizzled_source(first, 0xFF)});
-    writer_->mov(dxbc::dest_temp(hold, 0xF), dxbc::src_temp(scratch, 0x00));
+    writer_->instruction(D3D10_SB_OPCODE_NE, false,
+                         {dxbc::dest_temp(scratch, 0x2), swizzled_source(first, 0xFF), dxbc::src_immediate_value(0.0f)});
+    writer_->instruction(D3D10_SB_OPCODE_MOVC, false,
+                         {dxbc::dest_temp(hold, 0xF), dxbc::src_temp(scratch, 0x55), dxbc::src_temp(scratch, 0x00),
+                          dxbc::src_immediate_value(1.0f)});
     // 1/vw and 1/vh, then 2/vw and 2/vh
     writer_->instruction(D3D11_SB_OPCODE_RCP, false, {dxbc::dest_temp(scratch, 0x1), vp(0xAA)});
     writer_->instruction(D3D10_SB_OPCODE_MAD, false,
@@ -993,6 +867,8 @@ private:
 
   // the slot a vertex shader's output register is written to, and whether it is one this build has
   bool note_vertex_output(const Param &dest_param) {
+    if (vs_output_slot_.count(dest_param.regtype * 256 + dest_param.regnum))
+      return true;
     UINT slot = UINT_MAX;
     UINT usage = D3DDECLUSAGE_TEXCOORD;
     UINT usage_index = 0;
@@ -1025,13 +901,13 @@ private:
             usage_index = named->second.usage_index;
           }
         } else if (dest_param.regnum < 8) {
-          slot = output_slot(D3DDECLUSAGE_TEXCOORD, dest_param.regnum, texcoord_slot_ + dest_param.regnum);
+          slot = output_slot(D3DDECLUSAGE_TEXCOORD, dest_param.regnum, kSlotTexcoord + dest_param.regnum);
           usage_index = dest_param.regnum;
         }
       } else if (dest_param.regnum < 8) {
         // the register the pixel stage reads this coordinate at when it named one, and the family's own slot otherwise:
         // a game's vs_1_1 drawn over the fixed-function pixel stage has to write oT0 where that shader reads TEXCOORD0
-        slot = output_slot(D3DDECLUSAGE_TEXCOORD, dest_param.regnum, texcoord_slot_ + dest_param.regnum);
+        slot = output_slot(D3DDECLUSAGE_TEXCOORD, dest_param.regnum, kSlotTexcoord + dest_param.regnum);
         usage_index = dest_param.regnum;
       }
     } else if (dest_param.regtype == D3DSPR_OUTPUT) {
@@ -1050,8 +926,6 @@ private:
     vs_output_slot_[dest_param.regtype * 256 + dest_param.regnum] = slot;
     written_outputs_[slot].usage = usage;
     written_outputs_[slot].usage_index = usage_index;
-    if (usage == D3DDECLUSAGE_FOG)
-      writes_fog_ = true;
     return true;
   }
 
@@ -1060,27 +934,12 @@ private:
   // scan only records colour outputs, so the program is walked for the instruction here (its tokens are already
   // validated by scan(), and a texdepth is not one of the instructions that changes the parse)
   bool program_writes_depth() const {
-    const DWORD *tokens = code_.tokens.data();
-    const UINT count = (UINT)code_.tokens.size();
-    for (UINT at = 1; at < count;) {
-      const DWORD head = tokens[at];
-      const UINT opcode = head & 0xFFFF;
-      if (opcode == D3DSIO_END)
-        break;
-      if (opcode == D3DSIO_COMMENT) {
-        at += 1 + ((head >> 16) & 0x7FFF);
-        continue;
-      }
-      if (opcode == D3DSIO_TEXDEPTH)
-        return true;
+    return !each_instruction(code_, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
       // a ps_2_0 or later writes oDepth directly
-      const UINT length = instruction_length(head);
-      if (code_.major >= 2 && length >= 1 && opcode != D3DSIO_DCL && opcode != D3DSIO_DEF &&
-          opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && register_type(tokens[at + 1]) == D3DSPR_DEPTHOUT)
-        return true;
-      at += 1 + length;
-    }
-    return false;
+      const bool writes = code_.major >= 2 && length >= 1 && opcode != D3DSIO_DCL && opcode != D3DSIO_DEF &&
+                          opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && register_type(params[0]) == D3DSPR_DEPTHOUT;
+      return opcode != D3DSIO_TEXDEPTH && !writes;
+    });
   }
 
   bool declare() {
@@ -1093,6 +952,8 @@ private:
       for (const auto &entry : pixel_inputs_) {
         inputs_.push_back(entry.second);
       }
+      if (uses_vface_)
+        inputs_.push_back({"SV_IsFrontFace", 0, kSlotFrontFace, 0x1, D3D_NAME_IS_FRONT_FACE, D3D_REGISTER_COMPONENT_UINT32});
       // each colour output the program writes is a target; a program that writes none still links against the first,
       // as D3D9's pixel shader does
       bool any = false;
@@ -1221,9 +1082,10 @@ private:
           );
         }
       }
-      // the six clip distances, three to a register, after every output the pixel shader reads
+      // the six clip distances, three to a register, after every other output, the ones added above included
       if (clip_planes_) {
-        clip_slot_ = written_outputs_.empty() ? 1 : written_outputs_.rbegin()->first + 1;
+        for (const auto &output : outputs_)
+          clip_slot_ = std::max(clip_slot_, output.reg + 1);
         for (UINT half = 0; half < 2; half++) {
           dxbc::SignatureElement element;
           element.semantic = "SV_ClipDistance";
@@ -1249,10 +1111,6 @@ private:
     for (const auto &element : outputs_)
       writer_->output(element);
 
-    // the D3D9 constant tables, as the three constant buffers a draw binds
-    writer_->declare_constant_buffer(kFloatSlot, kFloatConstants);
-    writer_->declare_constant_buffer(kIntSlot, kIntConstants);
-    writer_->declare_constant_buffer(kBoolSlot, kBoolConstants);
     // the viewport a transformed vertex's position is mapped through
     if (transformed_input_)
       writer_->declare_constant_buffer(kViewportSlot, 1);
@@ -1288,6 +1146,8 @@ private:
     input_shadow_.assign(code_.pixel ? 0 : kVertexInputs, UINT_MAX);
     if (uses_vpos_)
       vpos_temp_ = scratch_++;
+    if (uses_vface_)
+      vface_temp_ = scratch_++;
     if (!code_.pixel) {
       for (const auto &entry : vs_inputs_) {
         if (!entry.second.supplied || entry.second.mask != 0xF || integer_type(entry.second.type))
@@ -1310,11 +1170,15 @@ private:
     }
     if (uses_a0_)
       a0_temp_ = scratch_++;
-    // the comparison sample of a depth texture (ShadowState): one temporary holds the reference, another the sample
-    if (code_.pixel && shadow_mask_) {
+    // the comparison sample of a depth texture (PixelVariant): one temporary holds the reference, another the sample
+    shadow_mask_ &= sampled_;
+    if (shadow_mask_) {
       shadow_temp_ = scratch_++;
       shadow_ref_temp_ = scratch_++;
     }
+    fetch4_.stages &= sampled_;
+    if (fetch4_.stages)
+      fetch4_temp_ = scratch_++;
     loop_temps_base_ = scratch_;
     scratch_ += 8;
     if (alpha_compare_ || fog_enabled_)
@@ -1327,10 +1191,13 @@ private:
     // every declaration before the first instruction that uses what it declares, as a program's container has them.
     // the four past scratch_ are the source-modifier temporaries one instruction borrows (bias, sign, complement, x2)
     mod_base_ = scratch_ + 1;
-    writer_->temps(mod_base_ + 10);
+    far_base_ = mod_base_ + 10;
+    writer_->temps(software_ ? far_base_ + 7 : far_base_);
     for (const auto &element : inputs_) {
       if (code_.pixel && element.system_value == D3D_NAME_POSITION)
         writer_->declare_input_ps_siv(element.reg, D3D_NAME_POSITION, element.mask);
+      else if (element.system_value == D3D_NAME_IS_FRONT_FACE)
+        writer_->declare_input_front_face(element.reg);
       else if (code_.pixel && flat_ && element.semantic == "COLOR")
         // D3DSHADE_FLAT: the colour reaches every pixel of the triangle from its first vertex, which is the provoking
         // vertex D3D11's constant interpolation reads (Wine visual.c test_shademode's ps_1_1 and ps_2_0 cases)
@@ -1360,6 +1227,11 @@ private:
                            {dxbc::dest_temp(vpos_temp_, 0x3), dxbc::src_input(kSlotPosition, 0xE4)});
       writer_->mov(dxbc::dest_temp(vpos_temp_, 0xC), dxbc::src_immediate(0.0f, 0.0f, 0.0f, 0.0f));
     }
+    // vFace is negative on a counter-clockwise triangle, the one this build's rasterizer calls the front
+    if (vface_temp_ != UINT_MAX)
+      writer_->instruction(D3D10_SB_OPCODE_MOVC, false,
+                           {dxbc::dest_temp(vface_temp_), dxbc::src_input(kSlotFrontFace, 0x00),
+                            dxbc::src_immediate(-1.0f, -1.0f, -1.0f, -1.0f), dxbc::src_immediate(1.0f, 1.0f, 1.0f, 1.0f)});
     for (UINT at = 0; at < (UINT)input_shadow_.size(); at++) {
       const UINT shadow = input_shadow_[at];
       if (shadow == UINT_MAX)
@@ -1429,29 +1301,66 @@ private:
     return true;
   }
 
+  // a depth texture's sample: 1 where `reference` is at most the texel's depth, 0 elsewhere (PixelVariant::shadow). the
+  // reference and the sample each have a temporary, and the comparison takes both from there (a partial-write sample is
+  // one more thing for the backend to get wrong, so the sample writes every component it can)
+  void compare_sample(const std::vector<DWORD> &dest, const std::vector<DWORD> &reference) {
+    writer_->mov(dxbc::dest_temp(shadow_ref_temp_, 0x4), reference);
+    // the comparison's answer as a number: GE's result feeds a MOVC (the same pair the comparisons of this
+    // translation use), because the backend hands the comparison to the program as a raw integer-in-float whose
+    // bit pattern is 0 or 1, not the 0.0 and 1.0 the Direct3D contract names (a MOVC reads it as its condition)
+    writer_->instruction(
+        D3D10_SB_OPCODE_GE, false,
+        {dxbc::dest_temp(shadow_temp_, 0xF), dxbc::src_temp(shadow_temp_, 0x00), dxbc::src_temp(shadow_ref_temp_, 0xAA)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MOVC, false,
+        {dest, dxbc::src_temp(shadow_temp_, 0x00), dxbc::src_immediate_value(1.0f), dxbc::src_immediate_value(0.0f)}
+    );
+  }
+
+  bool fetches4(UINT stage) const { return fetch4_.stages & (1u << stage); }
+
+  // alpha, red, green and blue take the texel under the coordinate and those right of it, below it and diagonal to it
+  // (Wine visual.c test_fetch4). a gather takes the four around the coordinate, so it is moved half a texel to the
+  // middle of them, and answers below, diagonal, right and the texel itself
+  void sample_fetch4(const std::vector<DWORD> &dest, const std::vector<DWORD> &coordinate, UINT stage, DWORD swizzle) {
+    constexpr DWORD kOrder[] = {2, 0, 1, 3};
+    DWORD order = 0;
+    for (UINT component = 0; component < 4; component++)
+      order |= kOrder[(swizzle >> (2 * component)) & 3] << (2 * component);
+    writer_->texel_size(dxbc::dest_temp(fetch4_temp_, 0x3), stage);
+    writer_->instruction(
+        D3D10_SB_OPCODE_MAD, false,
+        {dxbc::dest_temp(fetch4_temp_, 0x3), dxbc::src_temp(fetch4_temp_), dxbc::src_immediate_value(0.5f), coordinate}
+    );
+    writer_->gather4(dest, dxbc::src_temp(fetch4_temp_), stage, stage, fetch4_.alpha & (1u << stage) ? 3 : 0, order);
+  }
+
   // ---- the body --------------------------------------------------------------------------------------------------
   bool emit_body() {
-    const DWORD *tokens = code_.tokens.data();
-    const UINT count = (UINT)code_.tokens.size();
-    for (UINT at = 1; at < count;) {
-      const DWORD head = tokens[at];
-      const UINT opcode = head & 0xFFFF;
-      if (opcode == D3DSIO_END)
-        return finish();
-      if (opcode == D3DSIO_COMMENT) {
-        at += 1 + ((head >> 16) & 0x7FFF);
+    for (UINT reg = 0; reg < kPs1Constants; reg++) {
+      if (!(ps1_constants_read_ & (1u << reg)) || defined_.contains(reg))
         continue;
-      }
-      const UINT length = instruction_length(head);
-      mod_cursor_ = 0;
-      if (!emit_instruction(head, tokens + at + 1, length))
-        return false;
-      if (scale_after_ && !apply_dest_scale())
+      writer_->declare_constant_buffer(kFloatSlot, kFloatConstants);
+      float_constants_ = std::max(float_constants_, reg + 1);
+      const UINT clamped = ps1_constant_base_ + reg;
+      writer_->instruction(
+          D3D10_SB_OPCODE_MIN, false,
+          {dxbc::dest_temp(clamped), dxbc::src_constant(kFloatSlot, reg, 0xE4), dxbc::src_immediate_value(1.0f)}
+      );
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAX, false,
+          {dxbc::dest_temp(clamped), dxbc::src_temp(clamped), dxbc::src_immediate_value(-1.0f)}
+      );
+    }
+    return each_instruction(code_, [&](UINT, DWORD head, const DWORD *params, UINT length) {
+      mod_cursor_ = far_cursor_ = 0;
+      if (!emit_instruction(head, params, length) || (scale_after_ && !apply_dest_scale()))
         return false;
       scale_after_ = false;
-      at += 1 + length;
-    }
-    return finish();
+      return true;
+    }) && finish();
   }
 
   // the end of a pixel program that carries D3D9's alpha test: its first target's alpha, in the 0-to-255 units
@@ -1568,28 +1477,57 @@ private:
     );
   }
 
+  bool stage_projected(UINT stage) const { return project_ && (project_->projected & (1u << stage)); }
+
+  // a coordinate over its w, in scratch_. a w of 0 leaves 0 (Wine visual.c texture_transform_flags_test)
+  std::vector<DWORD>
+  divided_by_w(const std::vector<DWORD> &coordinate, const std::vector<DWORD> &w) {
+    writer_->instruction(D3D11_SB_OPCODE_RCP, false, {dxbc::dest_temp(scratch_, 0x1), w});
+    writer_->instruction(
+        D3D10_SB_OPCODE_NE, false, {dxbc::dest_temp(scratch_, 0x2), w, dxbc::src_immediate_value(0.0f)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MOVC, false,
+        {dxbc::dest_temp(scratch_, 0x1), dxbc::src_temp(scratch_, 0x55), dxbc::src_temp(scratch_, 0x00),
+         dxbc::src_immediate_value(0.0f)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MUL, false, {dxbc::dest_temp(scratch_), coordinate, dxbc::src_temp(scratch_, 0x00)}
+    );
+    return dxbc::src_temp(scratch_);
+  }
+
   // blend fog colour into colour_shadow_.rgb (factor in scratch_.x; diff in scratch_+1)
   bool apply_fog() {
     const UINT factor_tmp = scratch_;
     const UINT work_tmp = scratch_ + 1;
     if (fog_->source == FogSource::Full) {
       writer_->mov(dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_immediate_value(0.0f));
-    } else if (fog_->source == FogSource::FogCoord) {
+    } else if (fog_->source == FogSource::FogCoord || fog_->source == FogSource::Specular) {
       writer_->instruction(
           D3D10_SB_OPCODE_MOV, true,
-          {dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_input(fog_coord_reg_, 0x0000)}
+          {dxbc::dest_temp(factor_tmp, 0x1),
+           dxbc::src_input(fog_coord_reg_, fog_->source == FogSource::Specular ? 0xFF : 0x00)}
       );
     } else {
-      // depth = SV_Position.z into work_tmp.x; zzzz swizzle is 0xAA
-      writer_->mov(
-          dxbc::dest_temp(work_tmp, 0x1), dxbc::src_input(fog_position_reg_, 0xAA)
+      // the coordinate's magnitude is the distance, and work_tmp.x is read through its absolute value first
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAD, false,
+          {dxbc::dest_temp(work_tmp, 0x1), dxbc::src_input(fog_position_reg_, 0xAA),
+           dxbc::src_constant(kAlphaSlot, kFogCoordinateReg, 0x55),
+           dxbc::src_constant(kAlphaSlot, kFogCoordinateReg, 0xFF)}
+      );
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAD, false,
+          {dxbc::dest_temp(work_tmp, 0x1), dxbc::src_input(fog_position_reg_, 0xFF),
+           dxbc::src_constant(kAlphaSlot, kFogCoordinateReg, 0xAA), dxbc::src_temp(work_tmp, 0x00)}
       );
       const DWORD mode = fog_->mode;
       if (mode == D3DFOG_EXP || mode == D3DFOG_EXP2) {
         // e^(-density*d) via EXP(base2): 2^(-density*d*log2(e)); density is c1.z
         writer_->instruction(
             D3D10_SB_OPCODE_MUL, false,
-            {dxbc::dest_temp(work_tmp, 0x1), dxbc::src_temp(work_tmp, 0x0000),
+            {dxbc::dest_temp(work_tmp, 0x1), dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_ABS),
              dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0xAAAA)}
         );
         if (mode == D3DFOG_EXP2) {
@@ -1609,25 +1547,16 @@ private:
              dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_NEG)}
         );
       } else {
-        // LINEAR: saturate((end - d) / max(end - start, 1e-5)); c1.xy = start, end
+        // LINEAR: saturate((end - d) * scale); c1.xy = scale, end (RenderState::fog_scale)
         writer_->instruction(
             D3D10_SB_OPCODE_ADD, false,
             {dxbc::dest_temp(work_tmp, 0x2), dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x5555),
-             dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_NEG)}
+             dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_ABSNEG)}
         );
         writer_->instruction(
-            D3D10_SB_OPCODE_ADD, false,
-            {dxbc::dest_temp(work_tmp, 0x4), dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x5555),
-             dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x0000, D3D10_SB_OPERAND_MODIFIER_NEG)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAX, false,
-            {dxbc::dest_temp(work_tmp, 0x4), dxbc::src_temp(work_tmp, 0xAAAA),
-             dxbc::src_immediate(1e-5f, 1e-5f, 1e-5f, 1e-5f)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_DIV, true,
-            {dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_temp(work_tmp, 0x5555), dxbc::src_temp(work_tmp, 0xAAAA)}
+            D3D10_SB_OPCODE_MUL, true,
+            {dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_temp(work_tmp, 0x5555),
+             dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x0000)}
         );
       }
     }
@@ -1642,6 +1571,22 @@ private:
         {dxbc::dest_temp(colour_shadow_, 0x7), dxbc::src_temp(factor_tmp, 0x0000), dxbc::src_temp(work_tmp, 0xE4),
          dxbc::src_constant(kAlphaSlot, kFogColorReg, 0xE4)}
     );
+    return true;
+  }
+
+  // the comparison an ifc, breakc or setp token names, of two operands. shader model 5 compares for less, greater or
+  // equal, equal and not equal, so the other two take the operands in turn
+  bool compare(DWORD head, const std::vector<DWORD> &dest, const std::vector<DWORD> &left, const std::vector<DWORD> &right) {
+    static constexpr D3D10_SB_OPCODE_TYPE kOpcodes[] = {D3D10_SB_OPCODE_LT, D3D10_SB_OPCODE_EQ, D3D10_SB_OPCODE_GE,
+                                                        D3D10_SB_OPCODE_LT, D3D10_SB_OPCODE_NE, D3D10_SB_OPCODE_GE};
+    static_assert(D3DSPC_GT == 1 && D3DSPC_LE == 6);
+    const UINT cmp = (head >> 16) & 7;
+    if (cmp < D3DSPC_GT || cmp > D3DSPC_LE) {
+      reason_ = "a comparison this translator does not read";
+      return false;
+    }
+    const bool swapped = cmp == D3DSPC_GT || cmp == D3DSPC_LE;
+    writer_->instruction(kOpcodes[cmp - D3DSPC_GT], false, {dest, swapped ? right : left, swapped ? left : right});
     return true;
   }
 
@@ -1766,7 +1711,7 @@ private:
       writer_->breakc_nz(dxbc::src_temp(slot, 0xFFFF));
       return true;
     }
-    if (opcode == D3DSIO_IF || opcode == D3DSIO_IFC) {
+    if (opcode == D3DSIO_IF || opcode == D3DSIO_IFC || opcode == D3DSIO_BREAKC) {
       UINT cursor = 0;
       Param first;
       if (!take_source(params, cursor, length, first, code_.major)) {
@@ -1782,42 +1727,18 @@ private:
       }
       Param second;
       if (!take_source(params, cursor, length, second, code_.major)) {
-        reason_ = "an ifc without two sources";
+        reason_ = "a comparison without two sources";
         return false;
       }
       std::vector<DWORD> left, right;
       if (!source_operand(first, left) || !source_operand(second, right))
         return false;
-      const UINT cmp = (head >> 16) & 7;
-      D3D10_SB_OPCODE_TYPE sm5 = D3D10_SB_OPCODE_EQ;
-      bool swapped = false;
-      switch (cmp) {
-      case D3DSPC_GT:
-        sm5 = D3D10_SB_OPCODE_LT;
-        swapped = true;
-        break;
-      case D3DSPC_EQ:
-        sm5 = D3D10_SB_OPCODE_EQ;
-        break;
-      case D3DSPC_GE:
-        sm5 = D3D10_SB_OPCODE_GE;
-        break;
-      case D3DSPC_LT:
-        sm5 = D3D10_SB_OPCODE_LT;
-        break;
-      case D3DSPC_NE:
-        sm5 = D3D10_SB_OPCODE_NE;
-        break;
-      case D3DSPC_LE:
-        sm5 = D3D10_SB_OPCODE_GE;
-        swapped = true;
-        break;
-      default:
-        reason_ = "an ifc comparison this translator does not read";
+      if (!compare(head, dxbc::dest_temp(scratch_, 0x1), left, right))
         return false;
-      }
-      writer_->instruction(sm5, false, {dxbc::dest_temp(scratch_, 0x1), swapped ? right : left, swapped ? left : right});
-      writer_->if_nz(dxbc::src_temp(scratch_, 0x0000));
+      if (opcode == D3DSIO_BREAKC)
+        writer_->breakc_nz(dxbc::src_temp(scratch_, 0x0000));
+      else
+        writer_->if_nz(dxbc::src_temp(scratch_, 0x0000));
       return true;
     }
     if (length < 2 && opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && opcode != D3DSIO_TEXKILL) {
@@ -2173,39 +2094,9 @@ private:
         return false;
       if (predicate_temp_ == UINT_MAX)
         predicate_temp_ = scratch_++;
-      const UINT cmp = (head >> 16) & 7;
-      D3D10_SB_OPCODE_TYPE sm5 = D3D10_SB_OPCODE_EQ;
-      bool swapped = false;
-      switch (cmp) {
-      case D3DSPC_GT:
-        sm5 = D3D10_SB_OPCODE_LT;
-        swapped = true;
-        break;
-      case D3DSPC_EQ:
-        sm5 = D3D10_SB_OPCODE_EQ;
-        break;
-      case D3DSPC_GE:
-        sm5 = D3D10_SB_OPCODE_GE;
-        break;
-      case D3DSPC_LT:
-        sm5 = D3D10_SB_OPCODE_LT;
-        break;
-      case D3DSPC_NE:
-        sm5 = D3D10_SB_OPCODE_NE;
-        break;
-      case D3DSPC_LE:
-        sm5 = D3D10_SB_OPCODE_GE;
-        swapped = true;
-        break;
-      default:
-        reason_ = "a setp comparison this translator does not read";
-        return false;
-      }
       const DWORD mask = target.mask ? target.mask : 0xF;
-      writer_->instruction(
-          sm5, false,
-          {dxbc::dest_temp(predicate_temp_, mask), swapped ? second : first, swapped ? first : second}
-      );
+      if (!compare(head, dxbc::dest_temp(predicate_temp_, mask), first, second))
+        return false;
       for (UINT comp = 1; comp < 4; comp++) {
         if (!(mask & (1u << comp)))
           continue;
@@ -2298,30 +2189,26 @@ private:
     case D3DSIO_M3x4:
     case D3DSIO_M3x3:
     case D3DSIO_M3x2: {
-      std::vector<DWORD> vector_operand;
-      if (!source_at(1, vector_operand))
+      std::vector<DWORD> vector_operand, row_operand;
+      if (!source_at(1, vector_operand) || sources.size() < 2)
         return false;
-      const Param matrix = source(params[2]);
+      Param matrix = sources[1];
       if (matrix.regtype != D3DSPR_CONST) {
         reason_ = "a matrix multiply whose matrix is not a float constant";
         return false;
       }
       const UINT rows = opcode == D3DSIO_M4x4 || opcode == D3DSIO_M3x4 ? 4 : opcode == D3DSIO_M4x3 || opcode == D3DSIO_M3x3 ? 3 : 2;
       const bool four = opcode == D3DSIO_M4x4 || opcode == D3DSIO_M4x3 || opcode == D3DSIO_M3x4;
-      for (UINT row = 0; row < rows; row++) {
+      for (UINT row = 0; row < rows; row++, matrix.regnum++) {
         if (!(dest_param.mask & (1 << row)))
           continue;
-        const UINT row_reg = matrix.regnum + row;
-        if (row_reg >= kFloatConstants) {
-          reason_ = "a matrix multiply past the float constants";
+        if (!source_operand(matrix, row_operand))
           return false;
-        }
         std::vector<DWORD> output = dest;
         output[0] &= ~(D3D10_SB_OPERAND_4_COMPONENT_MASK_MASK);
         output[0] |= ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK((1u << row) << 4);
         writer_->instruction(
-            four ? D3D10_SB_OPCODE_DP4 : D3D10_SB_OPCODE_DP3, saturate,
-            {output, vector_operand, dxbc::src_constant(kFloatSlot, row_reg)}
+            four ? D3D10_SB_OPCODE_DP4 : D3D10_SB_OPCODE_DP3, saturate, {output, vector_operand, row_operand}
         );
       }
       return true;
@@ -2440,13 +2327,13 @@ private:
         return false;
       }
       const DWORD coord_mask = dest_param.mask ? dest_param.mask : 0xF;
-      std::vector<DWORD> value = dxbc::src_input(texcoord_slot_ + coord_param.regnum, 0xE4);
+      std::vector<DWORD> value = dxbc::src_input(kSlotTexcoord + coord_param.regnum, 0xE4);
       // ps_1.4's projected forms divide every written component by .z (DZ) or .w (DW) of the coordinate
       if (!texture_dest && (coord_param.modifier == kModDz || coord_param.modifier == kModDw)) {
         const DWORD divisor = coord_param.modifier == kModDz ? 0xAAu : 0xFFu;
         writer_->instruction(
             D3D11_SB_OPCODE_RCP, false,
-            {dxbc::dest_temp(scratch_, 0x1), dxbc::src_input(texcoord_slot_ + coord_param.regnum, divisor)}
+            {dxbc::dest_temp(scratch_, 0x1), dxbc::src_input(kSlotTexcoord + coord_param.regnum, divisor)}
         );
         writer_->instruction(
             D3D10_SB_OPCODE_MUL, false,
@@ -2457,7 +2344,6 @@ private:
       if (!texture_dest) {
         // ps_1.4's temporary is not clamped, and its w is the coordinate's own
         writer_->instruction(D3D10_SB_OPCODE_MOV, false, {dxbc::dest_temp(dst_temp, coord_mask), value});
-        tex_ready_ |= 1u << dest_param.regnum;
         return true;
       }
       if (coord_mask & 0x7)
@@ -2475,30 +2361,34 @@ private:
       // ps_1_4 `texld` names the coordinate. neither form names a sampler: the stage is the destination register
       if (ps1_ && opcode == D3DSIO_TEX && length < 3) {
         const UINT stage = dest_param.regnum;
-        const UINT coord = length >= 2 && !sources.empty() ? sources[0].regnum : stage;
-        if (stage >= kSamplers || tex_temp_[stage] == UINT_MAX) {
-          reason_ = "a ps_1.x tex of a stage this device does not have";
+        const bool texture_dest = dest_param.regtype == D3DSPR_TEXTURE;
+        if (!texture_dest && dest_param.regtype != D3DSPR_TEMP) {
+          reason_ = "a ps_1.x tex destination must be a texture or temporary register";
           return false;
         }
-        std::vector<DWORD> uv = dxbc::src_input(texcoord_slot_ + coord, 0xE4);
-        if (project_div_ != 0) {
-          // D3DTSS PROJECTED: sample at texcoord.xy / texcoord.[div] (Microsoft Learn, D3DTTFF_PROJECTED)
-          const DWORD div_swizzle = project_div_ == 1 ? 0x55u : project_div_ == 2 ? 0xAAu : 0xFFu;
-          writer_->instruction(
-              D3D11_SB_OPCODE_RCP, false,
-              {dxbc::dest_temp(scratch_, 0x1), dxbc::src_input(texcoord_slot_ + coord, div_swizzle)}
-          );
-          writer_->instruction(
-              D3D10_SB_OPCODE_MUL, false,
-              {dxbc::dest_temp(scratch_, 0x3), uv, dxbc::src_temp(scratch_, 0x0000)}
-          );
-          uv = dxbc::src_temp(scratch_, 0xE4);
+        std::vector<DWORD> uv;
+        if (length == 1)
+          uv = dxbc::src_input(kSlotTexcoord + stage, 0xE4);
+        else if (!source_at(1, uv))
+          return false;
+        if (length == 1 && stage_projected(stage))
+          uv = divided_by_w(uv, dxbc::src_input(kSlotTexcoord + stage, 0xFF));
+        if (shadow_mask_ & (1u << stage)) {
+          // a write of .z alone reads the coordinate's third component, whatever its own swizzle and projection
+          writer_->sample(dxbc::dest_temp(shadow_temp_), uv, stage, stage);
+          compare_sample(dest, uv);
+        } else if (fetches4(stage)) {
+          sample_fetch4(dest, uv, stage, 0xE4);
+        } else {
+          writer_->sample(dest, uv, stage, stage);
         }
-        writer_->sample(dxbc::dest_temp(tex_temp_[stage], 0xF), uv, stage, stage);
         // D3D9 V8U8/V16U16: missing .ba are 1.0 (Wine visual.c test_signed_formats)
-        if (force_alpha_one_)
-          writer_->mov(dxbc::dest_temp(tex_temp_[stage], 0xC), dxbc::src_immediate_value(1.0f));
-        tex_ready_ |= 1u << stage;
+        if (project_ && (project_->force_alpha_one & (1u << stage)) && (dest_param.mask & 0xC)) {
+          const UINT reg = scale_after_ ? scale_temp_ : (texture_dest ? tex_temp_[stage] : stage);
+          writer_->mov(dxbc::dest_temp(reg, dest_param.mask & 0xC), dxbc::src_immediate_value(1.0f));
+        }
+        if (texture_dest)
+          tex_ready_ |= 1u << stage;
         return true;
       }
       // `texld r#, t#, s#`: the texels the texture bound to that sampler holds at the coordinate. texldp divides by
@@ -2510,32 +2400,33 @@ private:
         return false;
       bool divided = false;
       if (opcode == D3DSIO_TEX && (head & D3DSI_TEXLD_PROJECT)) {
-        Param w = source(params[1]);
-        w.swizzle = 0xFF; // .wwww
         std::vector<DWORD> divisor;
-        if (!source_operand(w, divisor))
+        if (!source_operand(component_of(source(params[1]), 3), divisor))
           return false;
-        writer_->instruction(D3D11_SB_OPCODE_RCP, false, {dxbc::dest_temp(scratch_), divisor});
-        writer_->instruction(
-            D3D10_SB_OPCODE_MUL, false, {dxbc::dest_temp(scratch_), coordinate, dxbc::src_temp(scratch_)}
-        );
-        coordinate = dxbc::src_temp(scratch_);
+        coordinate = divided_by_w(coordinate, divisor);
         divided = true;
       }
-      const UINT stage = source(params[2]).regnum;
-      if (opcode == D3DSIO_TEXLDL || !code_.pixel) {
+      const Param sampler = source(params[2]);
+      const UINT stage = sampler.regnum;
+      const bool compared = shadow_mask_ & (1u << stage);
+      const auto texel = compared ? dxbc::dest_temp(shadow_temp_) : dest;
+      const DWORD swizzle = compared ? 0xE4 : sampler.swizzle;
+      if (fetches4(stage)) {
+        sample_fetch4(dest, coordinate, stage, sampler.swizzle);
+      } else if (opcode == D3DSIO_TEXLDL || !code_.pixel) {
         std::vector<DWORD> lod_op;
         if (opcode == D3DSIO_TEXLDL) {
-          Param lod = source(params[1]);
-          lod.swizzle = 0xFF;
-          if (!source_operand(lod, lod_op))
+          if (!source_operand(component_of(source(params[1]), 3), lod_op))
             return false;
         } else {
           lod_op = dxbc::src_immediate(0, 0, 0, 0);
         }
-        writer_->sample_l(dest, coordinate, stage, stage, lod_op);
-      } else if ((shadow_mask_ & (1u << stage)) && shadow_temp_ != UINT_MAX) {
-        // a depth texture: the sample answers the comparison, not the texel (d3d9_shader.hpp ShadowState). the
+        writer_->sample_l(texel, coordinate, stage, stage, lod_op, swizzle);
+      } else {
+        writer_->sample(texel, coordinate, stage, stage, swizzle);
+      }
+      if (compared) {
+        // a depth texture: the sample answers the comparison, not the texel (d3d9_shader.hpp PixelVariant). the
         // reference is the coordinate's third component (divided by the fourth already, for a projected sample), the
         // LEQUAL test passes when it is at most the texel's depth, and every component the destination writes takes
         // the comparison's answer (Wine wined3d's sampler2DShadow: shadow_test's texld and texldp)
@@ -2544,32 +2435,10 @@ private:
           // the projected divide left the coordinate in the scratch register: its .z is the divided reference
           reference = dxbc::src_temp(scratch_, 0xAA);
         } else {
-          Param z = source(params[1]);
-          z.swizzle = 0xAA; // .zzzz
-          z.modifier = kModNone;
-          if (!source_operand(z, reference))
+          if (!source_operand(component_of(source(params[1]), 2), reference))
             return false;
         }
-        // the reference is parked in its own temporary, the sample fills one of its own, and the comparison takes
-        // both from there (a partial-write sample is one more thing for the backend to get wrong, so the sample
-        // writes every component it can)
-        writer_->mov(dxbc::dest_temp(shadow_ref_temp_, 0x2), reference);
-        writer_->sample(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage);
-        // the comparison's answer as a number: GE's result feeds a MOVC (the same pair the comparisons of this
-        // translation use), because the backend hands the comparison to the program as a raw integer-in-float whose
-        // bit pattern is 0 or 1, not the 0.0 and 1.0 the Direct3D contract names (a MOVC reads it as its condition)
-        writer_->instruction(
-            D3D10_SB_OPCODE_GE, false,
-            {dxbc::dest_temp(shadow_temp_, 0xF), dxbc::src_temp(shadow_temp_, 0x0000),
-             dxbc::src_temp(shadow_ref_temp_, 0x5555)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MOVC, false,
-            {dest, dxbc::src_temp(shadow_temp_, 0x0000), dxbc::src_immediate_value(1.0f),
-             dxbc::src_immediate_value(0.0f)}
-        );
-      } else {
-        writer_->sample(dest, coordinate, stage, stage);
+        compare_sample(dest, reference);
       }
       return true;
     }
@@ -2662,13 +2531,24 @@ private:
         reason_ = "a texldd without a sampler";
         return false;
       }
-      writer_->sample_d(dest, coordinate, sources[1].regnum, sources[1].regnum, ddx, ddy);
+      const UINT stage = sources[1].regnum;
+      if (fetches4(stage)) {
+        sample_fetch4(dest, coordinate, stage, sources[1].swizzle);
+      } else if (shadow_mask_ & (1u << stage)) {
+        writer_->sample_d(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage, ddx, ddy, 0xE4);
+        std::vector<DWORD> reference;
+        if (!source_operand(component_of(sources[0], 2), reference))
+          return false;
+        compare_sample(dest, reference);
+      } else {
+        writer_->sample_d(dest, coordinate, stage, stage, ddx, ddy, sources[1].swizzle);
+      }
       return true;
     }
     case D3DSIO_BEM: {
       // bem dst, src0, src1 (ps_1_2 and ps_1_3): dst.xy = src0.xy + the stage's bump-environment matrix times
       // src1.xy, and dst's other components are left alone (Microsoft Learn, bem; Wine shader_glsl_bem)
-      if (!ps1_ || dest_param.regnum >= BumpEnvState::kStages || !bump_) {
+      if (!ps1_ || dest_param.regnum >= BumpEnvState::kStages) {
         reason_ = "a bem of a stage this build has no bump-environment matrix for";
         return false;
       }
@@ -2682,28 +2562,8 @@ private:
       std::vector<DWORD> source_x, source_y;
       if (!source_operand(second_x, source_x) || !source_operand(second_y, source_y))
         return false;
-      const float *matrix = bump_->matrix[dest_param.regnum];
       writer_->instruction(D3D10_SB_OPCODE_MOV, false, {dxbc::dest_temp(scratch_, 0x3), first});
-      writer_->instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(scratch_, 0x1), source_x, dxbc::src_immediate(matrix[0], matrix[0], matrix[0], matrix[0]),
-           dxbc::src_temp(scratch_, 0x0000)}
-      );
-      writer_->instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(scratch_, 0x1), source_y, dxbc::src_immediate(matrix[2], matrix[2], matrix[2], matrix[2]),
-           dxbc::src_temp(scratch_, 0x0000)}
-      );
-      writer_->instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(scratch_, 0x2), source_x, dxbc::src_immediate(matrix[1], matrix[1], matrix[1], matrix[1]),
-           dxbc::src_temp(scratch_, 0x5555)}
-      );
-      writer_->instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(scratch_, 0x2), source_y, dxbc::src_immediate(matrix[3], matrix[3], matrix[3], matrix[3]),
-           dxbc::src_temp(scratch_, 0x5555)}
-      );
+      add_bump(dest_param.regnum, source_x, source_y);
       const DWORD written = dest_param.mask & 0x3;
       if (written) {
         std::vector<DWORD> out = dest;
@@ -2730,11 +2590,12 @@ private:
         reason_ = "a ps_1.x bump or matrix texture op of a stage this device does not have";
         return false;
       }
-      std::vector<DWORD> coordinate = dxbc::src_input(texcoord_slot_ + stage, 0xE4);
+      std::vector<DWORD> coordinate = dxbc::src_input(kSlotTexcoord + stage, 0xE4);
+      if (stage_projected(stage))
+        coordinate = divided_by_w(coordinate, dxbc::src_input(kSlotTexcoord + stage, 0xFF));
       if ((opcode == D3DSIO_TEXBEM || opcode == D3DSIO_TEXBEML) && length >= 2 && !sources.empty()) {
-        // texbem tn, tm: sample stage n at interpolator n plus the stage's bump matrix times tm.rg. the matrix comes
-        // from D3DTSS_BUMPENVMAT* and is baked into this variant, which is keyed by it
-        if (!bump_ || stage >= BumpEnvState::kStages) {
+        // texbem tn, tm: sample stage n at interpolator n plus the stage's bump matrix times tm.rg
+        if (stage >= BumpEnvState::kStages) {
           reason_ = "a texbem without the bump-environment matrix its stage holds";
           return false;
         }
@@ -2745,33 +2606,14 @@ private:
         std::vector<DWORD> source_x, source_y;
         if (!source_operand(value_x, source_x) || !source_operand(value_y, source_y))
           return false;
-        const float *matrix = bump_->matrix[stage];
         writer_->instruction(D3D10_SB_OPCODE_MOV, false, {dxbc::dest_temp(scratch_, 0x3), coordinate});
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_, 0x1), source_x,
-             dxbc::src_immediate(matrix[0], matrix[0], matrix[0], matrix[0]), dxbc::src_temp(scratch_, 0x0000)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_, 0x1), source_y,
-             dxbc::src_immediate(matrix[2], matrix[2], matrix[2], matrix[2]), dxbc::src_temp(scratch_, 0x0000)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_, 0x2), source_x,
-             dxbc::src_immediate(matrix[1], matrix[1], matrix[1], matrix[1]), dxbc::src_temp(scratch_, 0x5555)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_, 0x2), source_y,
-             dxbc::src_immediate(matrix[3], matrix[3], matrix[3], matrix[3]), dxbc::src_temp(scratch_, 0x5555)}
-        );
+        add_bump(stage, source_x, source_y);
         coordinate = dxbc::src_temp(scratch_, 0xE4);
       }
-      writer_->sample(
-          dxbc::dest_temp(tex_temp_[stage], 0xF), coordinate, stage, stage
-      );
+      if (fetches4(stage))
+        sample_fetch4(dxbc::dest_temp(tex_temp_[stage], 0xF), coordinate, stage, 0xE4);
+      else
+        writer_->sample(dxbc::dest_temp(tex_temp_[stage], 0xF), coordinate, stage, stage);
       if (opcode == D3DSIO_TEXBEML && !sources.empty()) {
         // texbeml scales the sample's rgb by the source's blue times D3DTSS_BUMPENVLSCALE plus
         // D3DTSS_BUMPENVLOFFSET (Microsoft Learn, texbeml; Wine shader_glsl_texbem's luminance)
@@ -2780,16 +2622,14 @@ private:
         std::vector<DWORD> source_z;
         if (!source_operand(value_z, source_z))
           return false;
-        const float scale = bump_ ? bump_->lscale[stage] : 0.0f;
-        const float offset = bump_ ? bump_->loffset[stage] : 0.0f;
         writer_->instruction(
             D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_ + 1, 0x1), source_z, dxbc::src_immediate(scale, scale, scale, scale),
-             dxbc::src_immediate(offset, offset, offset, offset)}
+            {dxbc::dest_temp(scratch_ + 1, 0x1), source_z, dxbc::src_constant(kBumpSlot, stage * 2 + 1, 0x00),
+             dxbc::src_constant(kBumpSlot, stage * 2 + 1, 0x55)}
         );
         writer_->instruction(
             D3D10_SB_OPCODE_MUL, false,
-            {dxbc::dest_temp(tex_temp_[stage], 0x7), dxbc::src_temp(tex_temp_[stage], 0x7),
+            {dxbc::dest_temp(tex_temp_[stage], 0x7), dxbc::src_temp(tex_temp_[stage]),
              dxbc::src_temp(scratch_ + 1, 0x0000)}
         );
       }
@@ -2800,6 +2640,22 @@ private:
       reason_ = "an instruction this translator does not read yet (d3dbc opcode " + std::to_string(opcode) + ")";
       return false;
     }
+  }
+
+  // adds the stage's bump-environment matrix times (x, y) to scratch_.xy
+  void add_bump(UINT stage, const std::vector<DWORD> &x, const std::vector<DWORD> &y) {
+    writer_->declare_constant_buffer(kBumpSlot, sizeof(BumpEnvState) / (4 * sizeof(float)));
+    const auto add = [&](DWORD mask, const std::vector<DWORD> &value, DWORD entry, DWORD sum) {
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAD, false,
+          {dxbc::dest_temp(scratch_, mask), value, dxbc::src_constant(kBumpSlot, stage * 2, entry),
+           dxbc::src_temp(scratch_, sum)}
+      );
+    };
+    add(0x1, x, 0x00, 0x00);
+    add(0x1, y, 0xAA, 0x00);
+    add(0x2, x, 0x55, 0x55);
+    add(0x2, y, 0xFF, 0x55);
   }
 
   // ---- operands --------------------------------------------------------------------------------------------------
@@ -2878,11 +2734,14 @@ private:
     if (!source_operand(plain, raw))
       return false;
     const UINT temp = mod_base_ + mod_cursor_++;
-    const bool negate = p.modifier == kModBiasNegate || p.modifier == kModSignNegate || p.modifier == kModX2Negate;
-    const UINT kind = negate && p.modifier == kModBiasNegate ? kModBias
-                      : negate && p.modifier == kModSignNegate ? kModSign
-                      : negate && p.modifier == kModX2Negate ? kModX2
-                                                             : p.modifier;
+    DWORD kind = p.modifier;
+    if (kind == kModBiasNegate)
+      kind = kModBias;
+    else if (kind == kModSignNegate)
+      kind = kModSign;
+    else if (kind == kModX2Negate)
+      kind = kModX2;
+    const bool negate = kind != p.modifier;
     if (kind == kModBias) {
       writer_->instruction(
           D3D10_SB_OPCODE_ADD, false, {dxbc::dest_temp(temp), raw, dxbc::src_immediate(-0.5f, -0.5f, -0.5f, -0.5f)}
@@ -2995,27 +2854,69 @@ private:
     return true;
   }
 
+  // the temporary c[index + element] is read to where the registers are more than one constant buffer's rows: the two
+  // buffers are each read inside their rows, and the index picks one
+  UINT indexed_float(UINT element, UINT index_temp, UINT component) {
+    constexpr int kRows = kBufferRows;
+    const UINT row = far_base_, high = far_base_ + 1, value = far_base_ + 2 + far_cursor_++ % 5;
+    const auto all = [](int x) { return dxbc::src_immediate_int(x, x, x, x); };
+    writer_->declare_constant_buffer(kFloatSlot, kBufferRows);
+    writer_->declare_constant_buffer(kFarFloatSlot, kBufferRows);
+    writer_->instruction(
+        D3D10_SB_OPCODE_IADD, false,
+        {dxbc::dest_temp(row, 0x1), dxbc::src_temp(index_temp, component * 0x55), all(int(element))}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_IMIN, false, {dxbc::dest_temp(row, 0x2), dxbc::src_temp(row, 0x00), all(kRows - 1)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_IMAX, false, {dxbc::dest_temp(row, 0x4), dxbc::src_temp(row, 0x00), all(kRows)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_IADD, false, {dxbc::dest_temp(row, 0x4), dxbc::src_temp(row, 0xAA), all(-kRows)}
+    );
+    writer_->mov(
+        dxbc::dest_temp(value),
+        dxbc::src_constant_relative(kFloatSlot, 0, row, 0xE4, D3D10_SB_OPERAND_MODIFIER_NONE, 1)
+    );
+    writer_->mov(
+        dxbc::dest_temp(high),
+        dxbc::src_constant_relative(kFarFloatSlot, 0, row, 0xE4, D3D10_SB_OPERAND_MODIFIER_NONE, 2)
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_ILT, false, {dxbc::dest_temp(row, 0x1), dxbc::src_temp(row, 0x00), all(kRows)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MOVC, false,
+        {dxbc::dest_temp(value), dxbc::src_temp(row, 0x00), dxbc::src_temp(value), dxbc::src_temp(high)}
+    );
+    return value;
+  }
+
   // the SM5 operand a d3dbc source is read as, with its swizzle and its modifier
   bool source_operand(const Param &p, std::vector<DWORD> &out) {
     // a defi/defb constant is read as the immediate the program defined
-    if (!p.relative && p.regtype == D3DSPR_CONSTINT && p.regnum < kIntConstants && defined_int_valid_[p.regnum]) {
-      const int *values = defined_int_[p.regnum];
+    if (auto defined = defined_int_.find(p.regnum);
+        !p.relative && p.regtype == D3DSPR_CONSTINT && defined != defined_int_.end()) {
+      const auto &values = defined->second;
       out = dxbc::src_immediate_int(
           values[(p.swizzle >> 0) & 3], values[(p.swizzle >> 2) & 3], values[(p.swizzle >> 4) & 3],
           values[(p.swizzle >> 6) & 3]
       );
       return true;
     }
-    if (!p.relative && p.regtype == D3DSPR_CONSTBOOL && p.regnum < kBoolConstants && defined_bool_valid_[p.regnum]) {
-      const int value = defined_bool_[p.regnum] ? 1 : 0;
+    if (auto defined = defined_bool_.find(p.regnum);
+        !p.relative && p.regtype == D3DSPR_CONSTBOOL && defined != defined_bool_.end()) {
+      const int value = defined->second ? 1 : 0;
       out = dxbc::src_immediate_int(value, value, value, value);
       return true;
     }
     // a constant the program defined is read as the immediate it defined
-    if (p.regtype == D3DSPR_CONST && !p.relative && p.regnum < kFloatConstants && defined_valid_[p.regnum]) {
+    if (auto defined = defined_.find(p.regnum);
+        p.regtype == D3DSPR_CONST && !p.relative && defined != defined_.end()) {
       float values[4];
       for (UINT at = 0; at < 4; at++)
-        values[at] = defined_[p.regnum][(p.swizzle >> (2 * at)) & 3];
+        values[at] = defined->second[(p.swizzle >> (2 * at)) & 3];
       const float divisor_z = values[2];
       const float divisor_w = values[3];
       if (!apply_scalar_modifier(p.modifier, values, divisor_z, divisor_w))
@@ -3085,61 +2986,72 @@ private:
         out = dxbc::src_temp(tex_temp_[p.regnum], p.swizzle, modifier);
         return true;
       }
-      out = dxbc::src_input(texcoord_slot_ + p.regnum, p.swizzle, modifier);
+      out = dxbc::src_input(kSlotTexcoord + p.regnum, p.swizzle, modifier);
       return true;
-    case D3DSPR_CONST:
-    case D3DSPR_CONST2:
-    case D3DSPR_CONST3:
-    case D3DSPR_CONST4: {
-      UINT element = p.regnum;
-      if (p.regtype == D3DSPR_CONST2)
-        element += 2048;
-      else if (p.regtype == D3DSPR_CONST3)
-        element += 4096;
-      else if (p.regtype == D3DSPR_CONST4)
-        element += 6144;
+    case D3DSPR_CONST: {
+      if (ps1_ && p.regnum < kPs1Constants) {
+        out = dxbc::src_temp(ps1_constant_base_ + p.regnum, p.swizzle, modifier);
+        return true;
+      }
       if (p.relative) {
         UINT index_temp, component;
         if (!address_of(p, index_temp, component))
           return false;
-        out = dxbc::src_constant_relative(kFloatSlot, element, index_temp, p.swizzle, modifier, component);
+        float_constants_ = float_limit_;
+        if (software_) {
+          out = dxbc::src_temp(indexed_float(p.regnum, index_temp, component), p.swizzle, modifier);
+          return true;
+        }
+        writer_->declare_constant_buffer(kFloatSlot, float_rows_);
+        out = dxbc::src_constant_relative(kFloatSlot, p.regnum, index_temp, p.swizzle, modifier, component);
         return true;
       }
-      if (element >= kFloatConstants)
+      if (p.regnum >= float_limit_)
         return false;
-      out = dxbc::src_constant(kFloatSlot, element, p.swizzle, modifier);
+      float_constants_ = std::max(float_constants_, p.regnum + 1);
+      const UINT slot = p.regnum < kBufferRows ? kFloatSlot : kFarFloatSlot;
+      writer_->declare_constant_buffer(slot, float_rows_);
+      out = dxbc::src_constant(slot, p.regnum % kBufferRows, p.swizzle, modifier);
       return true;
     }
     case D3DSPR_CONSTINT:
+      writer_->declare_constant_buffer(kIntSlot, int_limit_);
       if (p.relative) {
         UINT index_temp, component;
         if (!address_of(p, index_temp, component))
           return false;
+        int_constants_ = int_limit_;
         out = dxbc::src_constant_relative(kIntSlot, p.regnum, index_temp, p.swizzle, modifier, component);
         return true;
       }
-      if (p.regnum >= kIntConstants)
+      if (p.regnum >= int_limit_)
         return false;
+      int_constants_ = std::max(int_constants_, p.regnum + 1);
       out = dxbc::src_constant(kIntSlot, p.regnum, p.swizzle, modifier);
       return true;
     case D3DSPR_CONSTBOOL:
-      if (p.regnum >= kBoolConstants)
+      if (p.regnum >= bool_limit_)
         return false;
-      out = dxbc::src_constant(kBoolSlot, p.regnum, p.swizzle, modifier);
+      // four scalar BOOLs share one DXBC row. broadcast the addressed component.
+      bool_constants_ = std::max(bool_constants_, (p.regnum / 4 + 1) * 4);
+      writer_->declare_constant_buffer(kBoolSlot, bool_limit_ / 4);
+      out = dxbc::src_constant(kBoolSlot, p.regnum / 4, (p.regnum % 4) * 0x55, modifier);
       return true;
     case D3DSPR_PREDICATE:
       if (p.regnum != 0 || predicate_temp_ == UINT_MAX || !predicate_valid_)
         return false;
       out = dxbc::src_temp(predicate_temp_, p.swizzle, modifier);
       return true;
-    case D3DSPR_MISCTYPE:
-      if (!code_.pixel || p.regnum != D3DSMO_POSITION || vpos_temp_ == UINT_MAX) {
+    case D3DSPR_MISCTYPE: {
+      const UINT temp = p.regnum == D3DSMO_FACE ? vface_temp_ : vpos_temp_;
+      if (temp == UINT_MAX) {
         if (reason_.empty())
           reason_ = "a vPos or vFace read this translation has no value for";
         return false;
       }
-      out = dxbc::src_temp(vpos_temp_, p.swizzle, modifier);
+      out = dxbc::src_temp(temp, p.swizzle, modifier);
       return true;
+    }
     default:
       if (reason_.empty())
         reason_ = "a source register of type " + std::to_string(p.regtype) + " this translator does not read yet";
@@ -3188,12 +3100,8 @@ private:
   const AlphaTest *alpha_ = nullptr;
   const FogState *fog_ = nullptr;
   const TexProjectState *project_ = nullptr;
-  const BumpEnvState *bump_ = nullptr;
   bool alpha_test_ = false;
   bool fog_enabled_ = false;
-  UINT project_div_ = 0;
-  bool force_alpha_one_ = false;
-  bool writes_fog_ = false;
   UINT fog_position_reg_ = UINT_MAX;
   UINT fog_coord_reg_ = UINT_MAX;
   bool alpha_compare_ = false;
@@ -3204,7 +3112,6 @@ private:
   UINT position_slot_ = kSlotPosition;
   // where this translation's TEXCOORD0 starts: 2 for the unlit fixed-function textured vertex shaders, 3 for the
   // lit/eight-stage families and translated game vertex shaders (COLOR1 occupies 2 there)
-  UINT texcoord_slot_ = kSlotTexcoord;
   // a ps_3_0's declared inputs, each register to the slot its dcl decided, and the slots the usages outside the
   // colours and the texture coordinates were allocated in this translation
   std::map<UINT, UINT> declared_pixel_input_;
@@ -3215,11 +3122,13 @@ private:
   std::set<UINT> claimed_outputs_;
   // whether the pixel shader's colour inputs are read flat (D3DRS_SHADEMODE is D3DSHADE_FLAT)
   bool flat_ = false;
-  // the pixel stages whose bound texture is a depth one (d3d9_shader.hpp ShadowState); their texld/texldp answer the
+  // the pixel stages whose bound texture is a depth one (d3d9_shader.hpp PixelVariant); their texld/texldp answer the
   // depth comparison rather than the texel
   UINT shadow_mask_ = 0;
   // D3DRS_SRGBWRITEENABLE done by the program: its first target's colour encoded to sRGB at its end (finish)
   bool srgb_out_ = false;
+  Fetch4 fetch4_;
+  UINT fetch4_temp_ = UINT_MAX;
   UINT shadow_temp_ = UINT_MAX;
   UINT shadow_ref_temp_ = UINT_MAX;
   UINT position_shadow_ = UINT_MAX;
@@ -3236,10 +3145,17 @@ private:
   // screen-space vertex through the viewport
   bool transformed_input_ = false;
   UINT ps1_tex_written_ = 0;
+  // c0 to c7 of a ps_1.x program, a bit for each it reads, and the temporaries their clamped values are held in
+  static constexpr UINT kPs1Constants = 8;
+  UINT ps1_constants_read_ = 0;
+  UINT ps1_constant_base_ = 0;
   UINT tex_ready_ = 0;
   std::array<UINT, kSamplers> tex_temp_{};
   UINT mod_base_ = 0;
   UINT mod_cursor_ = 0;
+  // indexed_float's two temporaries and the last five values read: a matrix instruction keeps its vector over four rows
+  UINT far_base_ = 0;
+  UINT far_cursor_ = 0;
   bool scale_after_ = false;
   int scale_shift_ = 0;
   bool scale_sat_ = false;
@@ -3266,21 +3182,29 @@ private:
            type == D3DDECLTYPE_UDEC3 || type == D3DDECLTYPE_DEC3N;
   }
   std::map<UINT, VsInput> vs_inputs_;
-  // ps_3_0's vPos: whether the program declares it, and the temporary its value is held in
+  // ps_3_0's vPos and vFace: whether the program declares each, and the temporary its value is held in
   bool uses_vpos_ = false;
   UINT vpos_temp_ = UINT_MAX;
-  bool defined_valid_[kFloatConstants] = {};
-  float defined_[kFloatConstants][4] = {};
+  bool uses_vface_ = false;
+  UINT vface_temp_ = UINT_MAX;
+  std::map<UINT, std::array<float, 4>> defined_;
   // defi and defb define an integer or boolean constant inside the program, read as the immediate it defined
-  int defined_int_[kIntConstants][4] = {};
-  bool defined_int_valid_[kIntConstants] = {};
-  bool defined_bool_[kBoolConstants] = {};
-  bool defined_bool_valid_[kBoolConstants] = {};
+  std::map<UINT, std::array<int, 4>> defined_int_;
+  std::map<UINT, bool> defined_bool_;
+  // whether the program has software vertex processing's constants, and how many of each kind there are
+  bool software_ = false;
+  UINT float_limit_ = software_ ? kSoftwareFloatConstants : kFloatConstants;
+  UINT int_limit_ = software_ ? kSoftwareIntConstants : kIntConstants;
+  UINT bool_limit_ = software_ ? kSoftwareBoolConstants : kBoolConstants;
+  UINT float_rows_ = std::min(float_limit_, kBufferRows);
   // setp's p0: the comparison's truth, kept for the if, breakp and callnz that read it
   UINT predicate_temp_ = UINT_MAX;
   bool predicate_valid_ = false;
   // the stages the program samples and the samplers it declares, a bit each
   UINT sampled_ = 0;
+  UINT float_constants_ = 0;
+  UINT int_constants_ = 0;
+  UINT bool_constants_ = 0;
   UINT declared_samplers_ = 0;
   UINT sampler_cube_ = 0;
   UINT sampler_volume_ = 0;
@@ -3312,20 +3236,9 @@ private:
 
 } // namespace
 
-// the parameter count a shader model 1 instruction's opcode carries (this file's own table), for callers that read a
-// d3dbc program outside the translator's pass
-UINT sm1_instruction_tokens(UINT opcode, UINT minor) {
-  return sm1_token_count(opcode, minor);
-}
-
 const char *
 usage_name(UINT usage) {
   return usage_name_of(usage);
-}
-
-UINT
-declaration_type_mask(UINT type) {
-  return mask_of_type(type);
 }
 
 // whether `opcode` is an instruction this translator reads. CreateVertexShader and CreatePixelShader refuse a program
@@ -3429,10 +3342,10 @@ bool
 translate_shader(
     const ShaderCode &code, const std::vector<VertexInput> *vertex_inputs,
     const std::vector<dxbc::SignatureElement> *pixel_inputs, const AlphaTest *alpha, const FogState *fog,
-    const TexProjectState *project, const BumpEnvState *bump, bool clip_planes, TranslatedProgram &out,
-    std::string &reason, UINT texcoord_slot, bool flat, UINT shadow_mask, bool srgb_out
+    const TexProjectState *project, bool clip_planes, TranslatedProgram &out, std::string &reason, bool flat,
+    UINT shadow_mask, bool srgb_out, bool software, Fetch4 fetch4
 ) {
-  Translator translator(code, alpha, fog, project, bump, clip_planes, texcoord_slot, flat, shadow_mask, srgb_out);
+  Translator translator(code, alpha, fog, project, clip_planes, flat, shadow_mask, srgb_out, software, fetch4);
   if (translator.run(vertex_inputs, pixel_inputs, out))
     return true;
   reason = translator.reason();

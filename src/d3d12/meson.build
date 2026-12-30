@@ -19,7 +19,6 @@ d3d12_src = [
   'd3d12_state_object.cpp',
   'd3d12_swapchain.cpp',
   'd3d12_texture.cpp',
-  'd3d12_upload_check.cpp',
   '../d3d10/d3d10_blob.cpp',
 ]
 
@@ -64,13 +63,14 @@ else
   )
 endif
 
-if wine_builtin_dll and mullion_crossbuild
-foreach dll : [ d3d12_dll, d3d12core_dll ]
-custom_target('postprocess_lib' + dll.name(),
+if wine_builtin_dll
+d3d12_builtin = dxgi_builtin
+foreach dll : [ d3d12core_dll, d3d12_dll ]
+d3d12_builtin = custom_target('postprocess_lib' + dll.name(),
   input : dll,
   output: dll.name() + '.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : dll,
+  depends : d3d12_builtin,
   build_by_default : true
 )
 endforeach

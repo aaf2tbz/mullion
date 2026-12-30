@@ -1,19 +1,27 @@
 #include "d3d11_on12.hpp"
 #include "d3d11_resource.hpp"
 #include "mullion_command_queue.hpp"
+#include "mullion_texture_info.hpp"
 #include "log/log.hpp"
 
 namespace mullion {
 
 D3D11On12Device::D3D11On12Device(
-    IUnknown *container, MTLD3D11Device *device, ID3D12Device *d3d12, IMTLD3D11On12Source *source,
-    ID3D12CommandQueue *queue
+    IUnknown *container, MTLD3D11Device *device, ID3D12Device *d3d12, IMTLD3D11On12Source2 *source,
+    ID3D12CommandQueue *queue, DeviceRemovalListener &listener
 ) :
     container_(container),
     device_(device),
     d3d12_(d3d12),
     source_(source),
-    queue_(queue) {}
+    queue_(queue),
+    listener_(listener) {
+  source_->RegisterRemoval(&listener_);
+}
+
+D3D11On12Device::~D3D11On12Device() {
+  source_->UnregisterRemoval(&listener_);
+}
 
 HRESULT STDMETHODCALLTYPE
 D3D11On12Device::QueryInterface(REFIID riid, void **ppvObject) {
@@ -63,21 +71,6 @@ D3D11On12Device::QueueAfterContext(ID3D12CommandQueue *queue) {
     return hr;
   hr = device_->GetImmediateContextPrivate()->SignalFence(fence.ptr(), 1);
   return FAILED(hr) ? hr : queue->Wait(fence.ptr(), 1);
-}
-
-// the D3D11 bindings a D3D12 resource's flags allow, which a wrapped resource without D3D11_RESOURCE_FLAGS takes
-static UINT
-DefaultBindFlags(const D3D12_RESOURCE_DESC &desc) {
-  UINT bind = 0;
-  if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-    bind |= D3D11_BIND_SHADER_RESOURCE;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-    bind |= D3D11_BIND_RENDER_TARGET;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-    bind |= D3D11_BIND_DEPTH_STENCIL;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-    bind |= D3D11_BIND_UNORDERED_ACCESS;
-  return bind;
 }
 
 HRESULT
@@ -142,7 +135,7 @@ D3D11On12Device::CreateWrappedResource(
   if (pFlags11)
     flags11 = *pFlags11;
   if (!flags11.BindFlags)
-    flags11.BindFlags = DefaultBindFlags(desc12);
+    flags11.BindFlags = BindFlagsOf(desc12.Flags);
 
   D3D12_HEAP_PROPERTIES heap{};
   D3D12_HEAP_FLAGS heap_flags{};
@@ -168,7 +161,7 @@ D3D11On12Device::CreateWrappedResource(
   flags11.MiscFlags |= shared;
 
   // D3D11's bindings must be ones the D3D12 resource allows
-  UINT allowed = DefaultBindFlags(desc12);
+  UINT allowed = BindFlagsOf(desc12.Flags);
   UINT bind_needing_flag =
       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS;
   if (flags11.BindFlags & bind_needing_flag & ~allowed) {
@@ -299,12 +292,7 @@ D3D11On12Device::UnwrapUnderlyingResource(
       desc12.DepthOrArraySize = desc.Depth;
     if constexpr (requires { desc.SampleDesc; })
       desc12.SampleDesc = desc.SampleDesc;
-    desc12.Flags =
-        (desc.BindFlags & D3D11_BIND_RENDER_TARGET ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE) |
-        (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE) |
-        (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE) |
-        (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL && !(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)
-             ? D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE : D3D12_RESOURCE_FLAG_NONE);
+    desc12.Flags = ResourceFlagsOf(desc.BindFlags);
   };
   switch (dimension) {
   case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {

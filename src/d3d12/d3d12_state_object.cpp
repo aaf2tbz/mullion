@@ -273,32 +273,27 @@ struct Association {
   std::pair<uint32_t, uint32_t> values{};
 };
 
-// a shader compiled with its root signatures: the device's one of its key (MTLD3D12Device::ray_functions), whose
-// Metal function the key names. the slot is this process's, and nothing converted holds it
+} // namespace
+
 struct RayFunction {
   MTLD3D12Device *device;
   Sha1Digest key;
-  uint32_t slot;
   Com<MTLD3D12RootSignature, false> global, local;
   WMT::Reference<WMT::Function> function;
-  uint32_t calls = 0; // SM50_RAY_SHADER_CALLS
+  uint32_t calls; // SM50_RAY_SHADER_CALLS
+  uint32_t slot = device->AllocateRayFunction();
 
-  std::string
-  Name() const {
+  static std::string
+  Name(const Sha1Digest &key) {
     return "mullion_ray_shader_" + key.string();
   }
 
   ~RayFunction() {
-    {
-      std::lock_guard lock(device->ray_functions.mutex);
-      // another of the key may have been made since the last reference to this one went
-      if (auto found = device->ray_functions.made.find(key);
-          found != device->ray_functions.made.end() && found->second.expired())
-        device->ray_functions.made.erase(found);
-    }
     device->FreeRayFunction(slot);
   }
 };
+
+namespace {
 
 // what a shader identifier names: a ray generation, miss or callable shader, or a hit group's closest hit, any hit
 // and intersection shaders, in the identifier's order
@@ -341,7 +336,7 @@ RayDispatchers(
                           : of == SM50_RAY_DISPATCHER_CALLABLE
                               ? SM50_RAY_SHADER_CALLS_TRACE | SM50_RAY_SHADER_CALLS_CALLABLE
                               : 0;
-      auto name = function->Name();
+      auto name = RayFunction::Name(function->key);
       if ((function->calls & reaching) || direct.size() >= kMaxDirectRayCalls ||
           name.size() >= sizeof(SM50_RAY_DISPATCHED_SHADER::name)) {
         table = true;
@@ -359,10 +354,8 @@ RayDispatchers(
       error = SM50GetErrorMessageString(conversion_error);
       return false;
     }
-    SM50_COMPILED_BITCODE compiled;
-    SM50GetCompiledBitcode(bitcode, &compiled);
     WMT::Reference<WMT::Error> metal_error;
-    auto library = device->GetMTLDevice().newLibrary(WMT::MakeDispatchData(compiled.Data, compiled.Size), metal_error);
+    auto library = device->GetMTLDevice().newLibrary(bitcode.take(), metal_error);
     auto function = library ? library.newFunction(names[dispatcher]) : WMT::Reference<WMT::Function>{};
     if (!function) {
       error = metal_error ? metal_error.description().getUTF8String() : "the library has no dispatcher";
@@ -543,34 +536,11 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
     auto key = h.final();
 
     auto &shared = device_->ray_functions;
-    auto made = [&]() -> std::shared_ptr<RayFunction> {
-      std::lock_guard lock(shared.mutex);
-      auto found = shared.made.find(key);
-      return found == shared.made.end() ? nullptr : std::static_pointer_cast<RayFunction>(found->second.lock());
-    };
-    if (auto function = made())
+    if (auto function = shared.Find(key))
       return function;
 
-    auto function = std::make_shared<RayFunction>(device_, key, device_->AllocateRayFunction());
-    function->global = global_root;
-    function->local = local_root;
-    function->calls = shader.info.calls;
-    auto name = function->Name();
-    auto load = [&](const WMT::Reference<WMT::DispatchData> &data, WMT::Reference<WMT::Error> &error) {
-      auto library = device_->GetMTLDevice().newLibrary(data, error);
-      return library ? library.newFunction(name.c_str()) : WMT::Reference<WMT::Function>{};
-    };
-    // an address in the code is this process's, so such a shader is not stored
-    auto &cache = ShaderCache::getInstance(WMTMetalVersion(device_->GetMetalVersion()));
-    auto reader = local_samplers ? WMT::CacheReader{} : cache.getReader();
-    auto writer = local_samplers ? WMT::CacheWriter{} : cache.getWriter();
-    WMT::Reference<WMT::Error> error;
-    if (reader)
-      if (auto stored = reader.get(key)) {
-        if (!(function->function = load(stored, error)) && writer)
-          writer.set(key, {});
-      }
-    if (!function->function) {
+    auto name = RayFunction::Name(key);
+    auto convert = [&]() -> WMT::Reference<WMT::DispatchData> {
       auto blob = [](MTLD3D12RootSignature *root, SM50_SHADER_COMPILATION_ARGUMENT_TYPE type, void *next) {
         SM50_SHADER_ROOT_SIGNATURE_DATA data{next, type};
         data.bytecode_length = root->GetBlob(&data.bytecode);
@@ -581,7 +551,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
       auto unusable = [&](const RayLibrary &library) {
         ERR("CreateStateObject: the DXIL library ", library.digest.string(),
             " is not usable: ", SM50GetErrorMessageString(conversion_error));
-        return nullptr;
+        return WMT::Reference<WMT::DispatchData>{};
       };
       auto converted = shader.library->Shader(conversion_error);
       if (!converted)
@@ -613,28 +583,22 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
         if (!unresolved)
           ERR("CreateStateObject: failed to compile ", shader.function, ": ",
               SM50GetErrorMessageString(conversion_error));
-        return nullptr;
+        return {};
       }
-      SM50_COMPILED_BITCODE compiled;
-      SM50GetCompiledBitcode(bitcode, &compiled);
-      auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
-      if (!(function->function = load(data, error))) {
-        ERR("CreateStateObject: no Metal function for ", shader.function, ": ",
-            error ? error.description().getUTF8String() : "the library has none of its name");
-        return nullptr;
-      }
-      if (writer)
-        writer.set(key, data);
+      return bitcode.take();
+    };
+    auto metal = device_->GetMTLDevice();
+    WMT::Reference<WMT::Function> function;
+    if (!local_samplers) {
+      auto &cache = ShaderCache::getInstance(WMTMetalVersion(device_->GetMetalVersion()));
+      function = cache.getFunction(metal, key, name.c_str(), convert).function;
+    } else if (auto library = convert()) {
+      // an address in the code is this process's, so such a shader is not stored
+      function = LoadFunction(metal, library, name.c_str());
     }
-    // another thread may have made the same meanwhile: a pipeline links one function of the name
-    std::shared_ptr<RayFunction> other;
-    {
-      std::lock_guard lock(shared.mutex);
-      auto &kept = shared.made[key];
-      if (!(other = std::static_pointer_cast<RayFunction>(kept.lock())))
-        kept = function;
-    }
-    return other ? other : function;
+    if (!function)
+      return nullptr;
+    return shared.Keep(key, device_, key, global_root, local_root, std::move(function), shader.info.calls);
   }
 
 public:

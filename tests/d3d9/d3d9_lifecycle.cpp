@@ -10,23 +10,23 @@
 // information is lost"; "D3DPOOL_MANAGED resources ... are not affected by a device reset");
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-reset
 //
-// The loss is the Direct3D 11 device's removal (tests/d3d11/d3d11_device_removal.cpp is that device's own contract), and
-// MULLION_D3D11_FAULT_DEVICE=1 makes the run's first completed command buffer one the GPU failed. tests/d3d9/meson.build
-// runs this test three times: live, lost (the level, the draws and Present), and --reset (the whole sequence through
-// D3DERR_DEVICENOTRESET and a Reset that draws again).
-#include <windows.h>
+// remove the actual 9On12 device after a live frame. the removal must reach the same D3D11 path as a failed frame.
+// https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device5-removedevice
+//
+// the adapter answers format and sample queries independently of device lifetime. in Mullion only creating the
+// actual device needs Metal queues. the same checks cover native D9 and 9On12 while the device is lost or replaced.
+// https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3d9-checkdeviceformat
+// https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3d9-checkdevicemultisampletype
+#include "d3d9_check.hpp"
+#include "../../src/winemetal/winemetal.h"
 #include <d3d9.h>
+#include <d3d12.h>
+#include "../../src/d3d9/d3d9_on12.hpp"
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const DWORD kFVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
 
@@ -70,7 +70,7 @@ main(int argc, char **argv) {
       printf("wrong: %s\n", what);
   };
 
-  const bool lost_run = GetEnvironmentVariableA("MULLION_D3D11_FAULT_DEVICE", nullptr, 0) > 0;
+  const bool lost_run = argc > 1 && !strcmp(argv[1], "--lost");
   const bool reset_run = argc > 1 && !strcmp(argv[1], "--reset");
 
   const UINT client = 64;
@@ -88,7 +88,19 @@ main(int argc, char **argv) {
   }
 
   ComPtr<IDirect3D9> d3d9;
-  d3d9.Attach(Direct3DCreate9(D3D_SDK_VERSION));
+  if (lost_run || reset_run) {
+    using Create9On12 = IDirect3D9 *(WINAPI *)(UINT, D3D9ON12_ARGS *, UINT);
+    auto create = reinterpret_cast<Create9On12>(GetProcAddress(GetModuleHandleW(L"d3d9.dll"), "Direct3DCreate9On12"));
+    if (!create) {
+      printf("failed: missing Direct3DCreate9On12\n");
+      return 1;
+    }
+    D3D9ON12_ARGS args{};
+    args.Enable9On12 = TRUE;
+    d3d9.Attach(create(D3D_SDK_VERSION, &args, 1));
+  } else {
+    d3d9.Attach(Direct3DCreate9(D3D_SDK_VERSION));
+  }
   if (!d3d9) {
     printf("failed: Direct3DCreate9 made no object\n");
     return 1;
@@ -105,9 +117,55 @@ main(int argc, char **argv) {
   present.Windowed = TRUE;
   present.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
 
+  auto bridge = GetModuleHandleA("winemetal.dll");
+  auto enable = reinterpret_cast<decltype(&WMTDiagTimeCalls)>(GetProcAddress(bridge, "WMTDiagTimeCalls"));
+  auto take = reinterpret_cast<decltype(&WMTDiagTakeCalls)>(GetProcAddress(bridge, "WMTDiagTakeCalls"));
+  if (!enable || !take)
+    return printf("failed: missing bridge call counters\n"), 1;
+  auto queues = [&] {
+    WMTDiagCall calls[WMTUnixCallCount]{};
+    expect(take(calls, WMTUnixCallCount) == WMTUnixCallCount, "incomplete bridge call counters");
+    return calls[WMTUnix_MTLDevice_newCommandQueue].count + calls[WMTUnix_MTLDevice_newMTL4CommandQueue].count;
+  };
+  auto query_formats = [&] {
+    const DWORD usage = D3DUSAGE_DYNAMIC | D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING;
+    expect(d3d9->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, usage, D3DRTYPE_TEXTURE,
+                                  D3DFMT_A8B8G8R8) == D3D_OK, "a dynamic RGBA texture was refused");
+    expect(d3d9->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_TEXTURE,
+                                  D3DFMT_D16) == D3D_OK, "a D16 depth texture was refused");
+    DWORD levels = 0;
+    expect(d3d9->CheckDeviceMultiSampleType(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, TRUE, D3DMULTISAMPLE_NONMASKABLE,
+                                           &levels) == D3D_OK && levels, "missing sample qualities");
+    return levels;
+  };
+  auto isolated_queries = [&] {
+    queues();
+    const DWORD levels = query_formats();
+    expect(!queues(), "adapter queries created a Metal queue");
+    return levels;
+  };
+  enable();
+  const DWORD before = reset_run ? isolated_queries() : 0;
+  queues();
   ComPtr<IDirect3DDevice9> device;
   CHECK(d3d9->CreateDevice(0, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &present, &device));
+  expect(queues() > 0, "the counters missed device creation");
+  const DWORD levels = isolated_queries();
+  if (reset_run)
+    expect(before == levels, "device creation changed the sample qualities");
   CHECK(device->SetFVF(kFVF));
+
+  auto remove = [&]() -> HRESULT {
+    ComPtr<IDirect3DDevice9On12> interop;
+    HRESULT hr = device->QueryInterface(IID_IDirect3DDevice9On12, reinterpret_cast<void **>(interop.GetAddressOf()));
+    if (FAILED(hr))
+      return hr;
+    ComPtr<ID3D12Device5> backend;
+    if (FAILED(hr = interop->GetD3D12Device(IID_PPV_ARGS(&backend))))
+      return hr;
+    backend->RemoveDevice();
+    return backend->GetDeviceRemovedReason() == DXGI_ERROR_DEVICE_REMOVED ? S_OK : E_FAIL;
+  };
 
   // a triangle in the middle of the frame, wound the way the default cull mode draws it
   const Vertex vertices[3] = {{8.0f, 8.0f, 0.5f, 1.0f, 0xffff00ffu},
@@ -139,13 +197,10 @@ main(int argc, char **argv) {
     expect(SUCCEEDED(device->Present(nullptr, nullptr, nullptr, nullptr)), "a live device refused Present");
     expect(device->TestCooperativeLevel() == S_OK, "the live device is not S_OK");
 
-    // the frames fail: Present answers D3DERR_DEVICELOST
-    HRESULT hr = S_OK;
-    for (unsigned attempt = 0; attempt < 500 && SUCCEEDED(hr); attempt++) {
-      hr = device->Present(nullptr, nullptr, nullptr, nullptr);
-      if (SUCCEEDED(hr))
-        Sleep(10);
-    }
+    CHECK(remove());
+    // the first Present can still create its queue. the lost-only case removes before any Present.
+    expect(query_formats() == levels, "removal changed the sample qualities");
+    HRESULT hr = device->Present(nullptr, nullptr, nullptr, nullptr);
     expect(hr == D3DERR_DEVICELOST, "Present of the faulted device did not answer D3DERR_DEVICELOST");
     expect(device->TestCooperativeLevel() == D3DERR_DEVICENOTRESET,
            "a lost device that can be reset did not say D3DERR_DEVICENOTRESET");
@@ -170,8 +225,9 @@ main(int argc, char **argv) {
     again.hDeviceWindow = window;
     expect(SUCCEEDED(device->Reset(&again)), "Reset did not recover the lost device");
     expect(device->TestCooperativeLevel() == S_OK, "the recovered device is not S_OK");
-    expect(again.BackBufferWidth == 0 && again.BackBufferCount == 0 && again.BackBufferFormat == D3DFMT_UNKNOWN,
-           "Reset did not report the fields it leaves to be queried");
+    expect(isolated_queries() == levels, "recovery changed the sample qualities");
+    expect(again.BackBufferWidth && again.BackBufferCount == 1 && again.BackBufferFormat != D3DFMT_UNKNOWN,
+           "Reset did not report the chain it made");
 
     // all state is lost: nothing the device had bound before the loss is still bound
     {
@@ -212,14 +268,9 @@ main(int argc, char **argv) {
     expect(device->TestCooperativeLevel() == S_OK, "a device that drew a frame is lost");
     printf("lifecycle: a live device drew and presented\n");
   } else {
-    // the frame after the failure: Present answers D3DERR_DEVICELOST. the fault is taken when a command buffer
-    // completes, so the loop presents until it does (bounded: a test deadline, not an API limit)
-    HRESULT hr = S_OK;
-    for (unsigned attempt = 0; attempt < 500 && SUCCEEDED(hr); attempt++) {
-      hr = device->Present(nullptr, nullptr, nullptr, nullptr);
-      if (SUCCEEDED(hr))
-        Sleep(10);
-    }
+    CHECK(remove());
+    expect(isolated_queries() == levels, "removal changed the sample qualities");
+    HRESULT hr = device->Present(nullptr, nullptr, nullptr, nullptr);
     expect(hr == D3DERR_DEVICELOST,
            "Present of a device whose frames failed answered something other than D3DERR_DEVICELOST");
 
@@ -245,6 +296,7 @@ main(int argc, char **argv) {
   }
 
   device.Reset();
+  expect(isolated_queries() == levels, "release changed the sample qualities");
   d3d9.Reset();
   DestroyWindow(window);
   printf("%s: %u wrong of %u checks\n", wrong ? "failed" : "passed", wrong, checks);

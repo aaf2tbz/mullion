@@ -8,19 +8,13 @@
 // - a game's own vertex shader writes oT0 whole, and its projection divides by w;
 // - the fixed-function vertex stage carries a three- or four-component declaration whole, so a size-4 no-diffuse FVF
 //   is 28 bytes (position 12 + coordinate 16) and a size-4 diffuse one 32, not the two-component family's stride.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -123,25 +117,26 @@ main() {
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kWidth, kHeight, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
   ComPtr<IDirect3DSurface9> back_buffer;
+  CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
+  D3DLOCKED_RECT locked{};
   auto pixel = [&](UINT x, UINT y) -> DWORD {
-    if (!back_buffer)
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD got = ((const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch))[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
+    if (!locked.pBits)
+      return 0xffffffff;
+    return ((const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch))[x] & 0x00FFFFFF;
   };
   auto draw = [&](const float *vertices, UINT stride) -> HRESULT {
+    if (locked.pBits) {
+      CHECK(readback->UnlockRect());
+      locked = {};
+    }
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
     CHECK(device->BeginScene());
     HRESULT drawn = device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, vertices, stride);
     CHECK(device->EndScene());
-    back_buffer.Reset();
-    CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
-    return drawn;
+    if (FAILED(drawn))
+      return drawn;
+    CHECK(device->GetRenderTargetData(back_buffer.Get(), readback.Get()));
+    return readback->LockRect(&locked, nullptr, D3DLOCK_READONLY);
   };
 
   const DWORD white = 0x00FFFFFF, black = 0x00000000;
@@ -270,6 +265,9 @@ main() {
     CHECK(device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE));
   }
 
+  if (locked.pBits) {
+    CHECK(readback->UnlockRect());
+  }
   device.Reset();
   d3d9.Reset();
   DestroyWindow(window);

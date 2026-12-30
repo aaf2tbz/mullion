@@ -57,52 +57,70 @@ Lights::Lights() {
   // D3D9's default material is its diffuse, white, and nothing else (a lit draw that never calls SetMaterial is shaded
   // with it), and every light starts disabled, so a lit frame with no light set is the device's ambient
   material_.Diffuse = colour_of(0xFFFFFFFF);
-  // light 0 is D3D9's default light: a white directional light along +z, disabled until LightEnable. Wine's visual.c
-  // lighting_test enables it without ever calling SetLight and expects the black face it lit to be the white light's
-  lights_[0].Type = D3DLIGHT_DIRECTIONAL;
-  lights_[0].Diffuse.r = 1.0f;
-  lights_[0].Diffuse.g = 1.0f;
-  lights_[0].Diffuse.b = 1.0f;
-  lights_[0].Diffuse.a = 0.0f;
-  lights_[0].Direction = {0.0f, 0.0f, 1.0f};
+}
+
+Lights::Lights(const Lights &other) : slots_(other.slots_), material_(other.material_) {
+  find_active();
+}
+
+Lights &
+Lights::operator=(const Lights &other) {
+  slots_ = other.slots_;
+  material_ = other.material_;
+  find_active();
+  return *this;
+}
+
+void
+Lights::find_active() {
+  active_count_ = 0;
+  for (const auto &[index, slot] : slots_)
+    if (slot.enabled && active_count_ < kMax)
+      active_[active_count_++] = &slot.light;
+}
+
+std::vector<DWORD>
+Lights::indices() const {
+  std::vector<DWORD> out;
+  for (const auto &[index, slot] : slots_)
+    out.push_back(index);
+  return out;
 }
 
 HRESULT
 Lights::set_light(DWORD index, const D3DLIGHT9 *light) {
-  if (index >= kSlots || !light)
+  if (!light)
     return D3DERR_INVALIDCALL;
-  lights_[index] = *light;
-  defined_[index] = true;
+  auto &slot = slots_[index];
+  slot.light = *light;
+  slot.defined = true;
   return S_OK;
 }
 
 HRESULT
 Lights::get_light(DWORD index, D3DLIGHT9 *light) const {
-  if (index >= kSlots || !light || !defined_[index])
+  const auto found = slots_.find(index);
+  if (!light || found == slots_.end() || !found->second.defined)
     return D3DERR_INVALIDCALL;
-  *light = lights_[index];
+  *light = found->second.light;
   return S_OK;
 }
 
 HRESULT
 Lights::enable_light(DWORD index, WINBOOL enable) {
-  if (index >= kSlots)
-    return D3DERR_INVALIDCALL;
   // D3D9's light-enable state is 0x80 for an enabled light, not the TRUE bit: Wine's stateblock test records 0x80
   // after SetLight + LightEnable(TRUE). The lit path only asks whether the value is nonzero.
-  enabled_[index] = enable ? 0x80 : FALSE;
-  enable_known_[index] = true;
+  slots_[index].enabled = enable ? 0x80 : FALSE;
+  find_active();
   return S_OK;
 }
 
 HRESULT
 Lights::get_light_enable(DWORD index, WINBOOL *enable) const {
-  if (index >= kSlots || !enable)
+  const auto found = slots_.find(index);
+  if (!enable || found == slots_.end())
     return D3DERR_INVALIDCALL;
-  // SetLight or LightEnable makes the enable state readable (Wine device.c enables without SetLight first)
-  if (!defined_[index] && !enable_known_[index])
-    return D3DERR_INVALIDCALL;
-  *enable = enabled_[index];
+  *enable = found->second.enabled;
   return S_OK;
 }
 
@@ -124,7 +142,8 @@ Lights::get_material(D3DMATERIAL9 *material) const {
 
 void
 Lights::constants(
-    const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, LightConstants &out
+    const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, const FixedInputs &inputs,
+    LightConstants &out
 ) const {
   out = LightConstants{};
   for (int row = 0; row < 4; row++)
@@ -144,9 +163,6 @@ Lights::constants(
   for (int at = 0; at < 16; at++)
     out.normal_matrix[at] = normal[at];
 
-  // the material's four reflectances, and the ones D3DRS_COLORVERTEX takes from the vertex's colours: D3DMCS_MATERIAL
-  // is the material's own, and D3DMCS_COLOR1 the vertex's diffuse, which is the one vertex colour this build's lit
-  // formats carry (D3DMCS_COLOR2 needs a specular vertex colour, and the formats here have none)
   store(out.material_ambient, material_.Ambient);
   store(out.material_diffuse, material_.Diffuse);
   store(out.material_specular, material_.Specular);
@@ -168,8 +184,8 @@ Lights::constants(
   out.eye_power[2] = eye[2];
   out.eye_power[3] = material_.Power;
 
-  for (UINT at = 0; at < kMax; at++) {
-    const D3DLIGHT9 &light = lights_[at];
+  for (UINT at = 0; at < active_count_; at++) {
+    const D3DLIGHT9 &light = *active_[at];
     store(out.light_ambient[at], light.Ambient);
     store(out.light_diffuse[at], light.Diffuse);
     store(out.light_specular[at], light.Specular);
@@ -191,26 +207,32 @@ Lights::constants(
     // emissive still apply, which the shader reads outside the lights.
     const bool affine = world.m[0][3] == 0.0f && world.m[1][3] == 0.0f && world.m[2][3] == 0.0f &&
                         world.m[3][3] == 1.0f;
-    out.light_enabled[at][0] = (enabled_[at] && affine) ? 1.0f : 0.0f;
+    out.light_enabled[at][0] = affine ? 1.0f : 0.0f;
     // a spot light's cone is Theta (the angle of its fully lit inner cone) and Phi (the angle at which it ends), so the
     // cosines of their halves are what a direction is tested against
     out.light_spot[at][0] = std::cos(light.Theta * 0.5f);
     out.light_spot[at][1] = std::cos(light.Phi * 0.5f);
   }
 
+  const bool colour_vertex = render_state.colour_vertex();
+  auto source = [&](DWORD selected) -> float {
+    if (colour_vertex && ((selected == D3DMCS_COLOR1 && inputs.diffuse) ||
+                          (selected == D3DMCS_COLOR2 && inputs.specular)))
+      return float(selected);
+    return D3DMCS_MATERIAL;
+  };
+  out.material_sources[0] = source(render_state.ambient_source());
+  out.material_sources[1] = source(render_state.emissive_source());
+  out.material_sources[2] = source(render_state.diffuse_source());
+  out.material_sources[3] = source(render_state.specular_source());
   out.flags[0] = render_state.specular_enabled() ? 1.0f : 0.0f;
-  out.flags[1] = (render_state.colour_vertex() && render_state.diffuse_source() == D3DMCS_COLOR1) ? 1.0f : 0.0f;
+  out.flags[1] = out.material_sources[2] == float(D3DMCS_COLOR1) ? 1.0f : 0.0f;
   out.flags[2] = render_state.normalize_normals() ? 1.0f : 0.0f;
   out.flags[3] = render_state.lighting_enabled() ? 1.0f : 0.0f;
-  out.flags2[0] = (render_state.colour_vertex() && render_state.ambient_source() == D3DMCS_COLOR1) ? 1.0f : 0.0f;
+  out.flags2[0] = out.material_sources[0] == float(D3DMCS_COLOR1) ? 1.0f : 0.0f;
   out.flags2[1] = render_state.local_viewer() ? 1.0f : 0.0f;
   out.flags2[2] = 0.0f;
   out.flags2[3] = 0.0f;
-  const bool colour_vertex = render_state.colour_vertex();
-  out.material_sources[0] = colour_vertex ? (float)render_state.ambient_source() : 0.0f;
-  out.material_sources[1] = colour_vertex ? (float)render_state.emissive_source() : 0.0f;
-  out.material_sources[2] = colour_vertex ? (float)render_state.diffuse_source() : 0.0f;
-  out.material_sources[3] = colour_vertex ? (float)render_state.specular_source() : 0.0f;
   // the infinite viewer is along the view matrix's forward axis (D3D's view looks down +z), so the direction from a
   // vertex to it is its negation, the same at every vertex
   out.view_forward[0] = -view.m[0][2];
@@ -245,30 +267,26 @@ lerp(float a, float b, float t) {
 
 } // namespace
 
-// the shader's own steps in its own order (tests/d3d9/fixed_function_shaders.cpp's kLightingSource), so a vertex
+// the vertex program's own steps in its own order (d3d9_ff_program.cpp), so a vertex
 // ProcessVertices lights is the colour a draw of the same vertex would have
 void
-light_vertex(const LightConstants &c, const float position[3], const float normal_in[3], const float colour[4],
-             float out[4]) {
+light_vertex(const LightConstants &c, const float position[3], const float normal_in[3], D3DCOLOR diffuse_colour,
+             D3DCOLOR specular_colour, float out[4]) {
   float world_position[3];
   for (int column = 0; column < 3; column++)
     world_position[column] = position[0] * c.world[column] + position[1] * c.world[4 + column] +
                              position[2] * c.world[8 + column] + c.world[12 + column];
 
-  // the one vertex colour this mirror has is COLOR1; a COLOR2 source falls back to it, which is what a ProcessVertices
-  // of a format with one colour can mean
-  float diffuse[4], ambient[4], emissive[4], specular_material[4];
-  for (int at = 0; at < 4; at++) {
-    auto pick = [&](float which, const float *material_value) -> float {
-      if (which < 0.5f)
-        return material_value[at];
-      return colour[at];
-    };
-    diffuse[at] = pick(c.material_sources[2], c.material_diffuse);
-    ambient[at] = pick(c.material_sources[0], c.material_ambient);
-    emissive[at] = pick(c.material_sources[1], c.material_emissive);
-    specular_material[at] = pick(c.material_sources[3], c.material_specular);
-  }
+  float colour[4], secondary[4];
+  store(colour, colour_of(diffuse_colour));
+  store(secondary, colour_of(specular_colour));
+  auto pick = [&](float which, const float *material_value) -> const float * {
+    return which == float(D3DMCS_COLOR1) ? colour : which == float(D3DMCS_COLOR2) ? secondary : material_value;
+  };
+  const auto *diffuse = pick(c.material_sources[2], c.material_diffuse);
+  const auto *ambient = pick(c.material_sources[0], c.material_ambient);
+  const auto *emissive = pick(c.material_sources[1], c.material_emissive);
+  const auto *specular_material = pick(c.material_sources[3], c.material_specular);
 
   float normal[3];
   for (int column = 0; column < 3; column++)

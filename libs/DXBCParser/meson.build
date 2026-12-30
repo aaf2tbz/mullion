@@ -19,15 +19,9 @@ dxbc_parser_dep = declare_dependency(
   include_directories : [ mullion_include_path ],
 )
 
-if not mullion_crossbuild
-
-# Native: mullion_include_path already contains the native headers, so a separate
-# DXBCParserNative would be a byte-identical second copy of every symbol —
-# which collides once both consumers link into one dylib.
-dxbc_parser_native_lib = dxbc_parser_lib
-dxbc_parser_native_dep = dxbc_parser_dep
-
-elif cpu_family == 'x86_64' or cpu_family == 'aarch64'
+if wow64
+  subdir_done()
+endif
 
 dxbc_parser_native_lib = static_library('DXBCParserNative', dxbc_parser_src,
   include_directories : [ mullion_native_include_path ],
@@ -39,5 +33,3 @@ dxbc_parser_native_dep = declare_dependency(
   link_with           : [ dxbc_parser_native_lib ],
   include_directories : [ mullion_native_include_path ],
 )
-
-endif

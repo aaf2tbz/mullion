@@ -2,19 +2,13 @@
 // (POSITIONT) vertex: ps_3_0's dcl_* names the usage and the draw delivers the interpolator that usage declared
 // ("Declaration Types and Usage Flags", Microsoft Learn; Wine visual.c pretransformed_varying_test, whose twelve
 // cases carry Windows-observed colours). The draws must be accepted, not hang the device.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <vector>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 #define REQUIRE(x)                                                                                                     \
   if (FAILED(x)) {                                                                                                     \
@@ -189,7 +183,7 @@ main() {
     const D3DCOLOR got = pixel(16, 16);
     checks++;
     if (outside != 0x00ffffff && wrong++ < 16)
-      printf("wrong: %s: the pixel outside the quad is %06x, not the clear's ffffff\n", c.name, outside);
+      printf("wrong: %s: the pixel outside the quad is %06lx, not the clear's ffffff\n", c.name, outside);
     const D3DCOLOR want = (c.alpha_write ? c.expected_alpha : c.expected) & 0x00FFFFFF;
     printf("%-14s hr=%08lx got=%06lx want=%06lx\n", c.name, (unsigned long)hr, (unsigned long)got,
            (unsigned long)want);

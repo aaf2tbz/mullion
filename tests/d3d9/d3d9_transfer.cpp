@@ -1,27 +1,19 @@
 // contract: the copies between a frame's surfaces that a game makes outside a draw, with D3D9's rules for each:
 // - ColorFill fills a default-pool surface, whole or in a rectangle, and refuses a system-memory one.
-// - StretchRect copies a rectangle of one default-pool surface to a rectangle of another of the same format, at the
-//   same size or stretched (point or linear), and resolves a multisampled source; a format conversion, an overlapping
-//   copy on one surface, a destination rectangle outside the destination and a system-memory destination are refused.
+// - StretchRect scales into render targets. Plain surfaces accept same-size copies from other plain surfaces.
 // - UpdateSurface copies a system-memory surface's rectangle into a default-pool one at a point, with no format
 //   conversion and no stretch; the bytes the application locked are the bytes that arrive, and the destination's other
 //   pixels are unchanged.
 // - UpdateTexture copies a SYSTEMMEM texture's levels into a default-pool texture of the same format, size and level
 //   count, each level as the application authored it; a level count that differs, a default-pool source, a managed
 //   destination and one texture named as both are refused.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 // one pixel of a surface, read back through a system-memory surface of the surface's own size and format: B, G, R, A
 static bool read_pixel(IDirect3DDevice9 *device, IDirect3DSurface9 *surface, UINT x, UINT y, BYTE pixel[4]) {
@@ -216,8 +208,7 @@ main() {
            "UpdateTexture took a managed destination");
   }
 
-  // A dynamic texture: its levels are the bytes the application maps, DISCARD throwing the level away and NOOVERWRITE
-  // promising not to touch pixels the GPU may still read; a read-only lock is refused, as D3D9 refuses one
+  // a dynamic texture in the default pool is lockable, including for reading (IDirect3DTexture9::LockRect).
   {
     ComPtr<IDirect3DTexture9> dynamic_texture;
     CHECK(device->CreateTexture(8, 8, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dynamic_texture,
@@ -227,8 +218,9 @@ main() {
     expect((dynamic_desc.Usage & D3DUSAGE_DYNAMIC) != 0, "a dynamic texture's level does not say it is dynamic");
 
     D3DLOCKED_RECT mapping{};
-    expect(dynamic_texture->LockRect(0, &mapping, nullptr, D3DLOCK_READONLY) == D3DERR_INVALIDCALL,
-           "a dynamic texture took a read-only lock");
+    expect(dynamic_texture->LockRect(0, &mapping, nullptr, D3DLOCK_DISCARD | D3DLOCK_READONLY) ==
+               D3DERR_INVALIDCALL,
+           "a dynamic texture took DISCARD and READONLY at once");
     CHECK(dynamic_texture->LockRect(0, &mapping, nullptr, D3DLOCK_DISCARD));
     for (UINT y = 0; y < 8; y++)
       for (UINT x = 0; x < 8; x++) {
@@ -240,6 +232,10 @@ main() {
       }
     CHECK(dynamic_texture->UnlockRect(0));
     expect(dynamic_texture->UnlockRect(0) == S_OK, "a dynamic texture refused to unlock a level twice");
+    CHECK(dynamic_texture->LockRect(0, &mapping, nullptr, D3DLOCK_READONLY));
+    const BYTE *mapped = static_cast<const BYTE *>(mapping.pBits) + 2 * mapping.Pitch + 2 * sizeof(DWORD);
+    expect(is_colour(mapped, 10, 20, 30) && mapped[3] == 255, "the read lock did not see the discarded write");
+    CHECK(dynamic_texture->UnlockRect(0));
 
     ComPtr<IDirect3DSurface9> dynamic_level;
     CHECK(dynamic_texture->GetSurfaceLevel(0, &dynamic_level));
@@ -296,22 +292,20 @@ main() {
     expect(read_pixel(device.Get(), other.Get(), 0, 0, pixel) && is_colour(pixel, 0, 0, 0),
            "StretchRect copied outside its destination rectangle");
 
-    // a stretched copy: the source's rectangle is drawn over the destination's, so a rectangle of 8x8 fills 16x16
     const RECT stretched{0, 0, 16, 16};
-    CHECK(device->ColorFill(other.Get(), nullptr, D3DCOLOR_XRGB(0, 0, 0)));
-    CHECK(device->StretchRect(target.Get(), &source_rect, other.Get(), &stretched, D3DTEXF_LINEAR));
-    expect(read_pixel(device.Get(), other.Get(), 0, 0, pixel) && is_colour(pixel, 255, 0, 0) &&
+    expect(device->StretchRect(target.Get(), &source_rect, other.Get(), &stretched, D3DTEXF_LINEAR) ==
+               D3DERR_INVALIDCALL,
+           "StretchRect scaled into an offscreen plain surface");
+    expect(read_pixel(device.Get(), other.Get(), 0, 0, pixel) && is_colour(pixel, 0, 0, 0) &&
                read_pixel(device.Get(), other.Get(), 15, 15, pixel) && is_colour(pixel, 255, 0, 0),
-           "a stretched StretchRect did not cover the destination rectangle");
+           "a rejected stretch changed the destination");
 
     // a destination rectangle outside the destination is refused
-    const RECT outside{0, 0, 24, 24};
+    const RECT outside{9, 9, 17, 17};
     expect(device->StretchRect(target.Get(), &source_rect, other.Get(), &outside, D3DTEXF_POINT) == D3DERR_INVALIDCALL,
            "StretchRect took a destination rectangle outside the destination");
 
-    // two DEFAULT-pool services convert, two render targets and two offscreen plains (Wine device.c
-    // test_stretch_rect_validation stretches A8R8G8B8, X8R8G8B8 and R5G6B5 surfaces onto each other);
-    // a texture level keeps the exact copy
+    // Wine device.c test_stretch_rect checks format conversion between default-pool plain surfaces
     ComPtr<IDirect3DSurface9> xrgb;
     CHECK(device->CreateOffscreenPlainSurface(16, 16, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &xrgb, nullptr));
     CHECK(device->StretchRect(target.Get(), nullptr, xrgb.Get(), nullptr, D3DTEXF_NONE));
@@ -323,12 +317,20 @@ main() {
            "StretchRect took a system-memory destination");
   }
 
+  {
+    ComPtr<IDirect3DSurface9> depth, depth_small;
+    CHECK(device->CreateDepthStencilSurface(64, 64, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depth, nullptr));
+    CHECK(device->CreateDepthStencilSurface(32, 32, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depth_small, nullptr));
+    expect(device->StretchRect(depth.Get(), nullptr, depth_small.Get(), nullptr, D3DTEXF_POINT) == D3DERR_INVALIDCALL,
+           "StretchRect scaled a depth surface");
+  }
+
   // StretchRect that scales: a 16x16 source of a red left half and a blue right half, drawn at twice and half its size
   {
     ComPtr<IDirect3DSurface9> source, larger, smaller;
     CHECK(device->CreateOffscreenPlainSurface(16, 16, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &source, nullptr));
-    CHECK(device->CreateOffscreenPlainSurface(32, 32, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &larger, nullptr));
-    CHECK(device->CreateOffscreenPlainSurface(8, 8, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &smaller, nullptr));
+    CHECK(device->CreateRenderTarget(32, 32, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &larger, nullptr));
+    CHECK(device->CreateRenderTarget(8, 8, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &smaller, nullptr));
     const RECT left{0, 0, 8, 16}, right{8, 0, 16, 16};
     CHECK(device->ColorFill(source.Get(), &left, D3DCOLOR_XRGB(255, 0, 0)));
     CHECK(device->ColorFill(source.Get(), &right, D3DCOLOR_XRGB(0, 0, 255)));
@@ -372,6 +374,16 @@ main() {
                read_pixel(device.Get(), larger.Get(), 16, 7, pixel) && is_colour(pixel, 0, 255, 0) &&
                read_pixel(device.Get(), larger.Get(), 16, 24, pixel) && is_colour(pixel, 0, 255, 0),
            "a stretched rectangle drew outside its destination rectangle");
+
+    // one texel from the blue half goes into the lower right quarter
+    const RECT one{8, 0, 9, 1}, quarter{16, 16, 32, 32};
+    CHECK(device->ColorFill(source.Get(), &one, D3DCOLOR_XRGB(0, 255, 0)));
+    CHECK(device->ColorFill(larger.Get(), nullptr, D3DCOLOR_XRGB(0, 0, 0)));
+    CHECK(device->StretchRect(source.Get(), &one, larger.Get(), &quarter, D3DTEXF_POINT));
+    expect(read_pixel(device.Get(), larger.Get(), 20, 20, pixel) && is_colour(pixel, 0, 255, 0),
+           "StretchRect missed the source texel");
+    expect(read_pixel(device.Get(), larger.Get(), 8, 8, pixel) && is_colour(pixel, 0, 0, 0),
+           "StretchRect overwrote a pixel outside the destination quarter");
 
     // the back buffer takes a stretch (the chain's own texture), and a draw after it still works
     ComPtr<IDirect3DSurface9> back_buffer, opaque;
@@ -432,7 +444,7 @@ main() {
     CHECK(dynamic->UnlockRect(0));
     ComPtr<IDirect3DSurface9> source, dest;
     CHECK(dynamic->GetSurfaceLevel(0, &source));
-    CHECK(device->CreateOffscreenPlainSurface(8, 8, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dest, nullptr));
+    CHECK(device->CreateRenderTarget(8, 8, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &dest, nullptr));
     CHECK(device->StretchRect(source.Get(), nullptr, dest.Get(), nullptr, D3DTEXF_NONE));
     expect(read_pixel(device.Get(), dest.Get(), 0, 0, pixel) && is_colour(pixel, 255, 0, 0),
            "D3DLOCK_DISCARD did not keep the texels a later NOOVERWRITE left alone");

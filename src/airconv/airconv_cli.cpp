@@ -3,6 +3,7 @@
 #include "metallib_writer.hpp"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "air_bitcode/air_bitcode_writer.hpp"
+#include "air_typed.hpp"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/LLVMContext.h"
@@ -17,9 +18,6 @@
 #include "llvm/Support/WithColor.h"
 #include <system_error>
 
-#ifdef __WIN32
-#include "d3dcompiler.h"
-#endif
 #include "dxbc_converter.hpp"
 
 using namespace llvm;
@@ -63,12 +61,6 @@ static cl::opt<bool> NoCustomBorder(
   cl::desc("Leave out custom border colors, as a pipeline made before any sampler has one does")
 );
 
-static cl::opt<unsigned> ShaderFlags(
-  "flags", cl::init(0), cl::desc("Convert with these SM50_SHADER_FLAG bits, as a device's pipeline does (shaders.txt)")
-);
-
-static cl::opt<unsigned> SimdWidth("simd-width", cl::init(0), cl::desc("The device's SIMD width (32 on Apple GPUs)"));
-
 static cl::opt<unsigned> TessellatorVertexSize(
   "tessellator-vertex-size", cl::init(0),
   cl::desc("Convert a tessellation pipeline's stage as a pipeline of a domain shader of vertices this large does, "
@@ -81,10 +73,6 @@ static cl::opt<bool>
 static cl::opt<bool>
   EmitMetallib("A", cl::init(false), cl::desc("Write output as .metallib"));
 
-static cl::opt<bool> DisassembleDXBC(
-  "disas-dxbc", cl::init(false), cl::desc("Disassemble dxbc shader")
-);
-
 static cl::opt<bool>
   OptLevelO0("O0", cl::desc("Optimization level 0. Similar to clang -O0. "));
 
@@ -93,8 +81,6 @@ static cl::opt<bool>
 
 static cl::opt<bool>
   OptLevelO2("O2", cl::desc("Optimization level 2. Similar to clang -O2. "));
-
-// LLVM's writers have -preserve-bc-uselistorder and -preserve-ll-uselistorder of their own
 
 cl::list<std::string> f("f", cl::Prefix, cl::Hidden);
 
@@ -147,10 +133,7 @@ int main(int argc, char **argv) {
                         : IFN.ends_with(".dxbc") ? IFN.drop_back(5)
                                                 : IFN)
                          .str();
-      OutputFilename += DisassembleDXBC ? ".txt"
-                        : EmitMetallib  ? ".metallib"
-                        : EmitLLVM      ? ".ll"
-                                        : ".air";
+      OutputFilename += EmitMetallib ? ".metallib" : EmitLLVM ? ".ll" : ".air";
     }
   }
 
@@ -201,53 +184,24 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  if (DisassembleDXBC) {
-#ifdef __WIN32
-    std::error_code EC;
-    std::unique_ptr<ToolOutputFile> Out(
-      new ToolOutputFile(OutputFilename, EC, sys::fs::OF_TextWithCRLF)
-    );
-    if (EC) {
-      errs() << EC.message() << '\n';
-      return 1;
-    }
-
-    ID3DBlob *blob;
-    D3DDisassemble(
-      MemRef.getBufferStart(), MemRef.getBufferSize(), 0, nullptr, &blob
-    );
-
-    Out->os().write(
-      (const char *)blob->GetBufferPointer(), blob->GetBufferSize() - 1
-    );
-    // Declare success.
-    Out->keep();
-
-    blob->Release();
-    return 0;
-#else
-    errs() << "Disassemble only supported on Windows" << '\n';
-    return 1;
-#endif
-  }
-
   Module M("default", Context);
   mullion::initializeModule(M);
 
-  sm50_shader_t sm50;
-  sm50_error_t err;
-  if (SM50Initialize(
-        MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50, nullptr, &err
-      )) {
-    errs() << SM50GetErrorMessageString(err) << '\n';
-    SM50FreeError(err);
-    return 1;
-  }
+  auto initialize = [](MemoryBufferRef bytes) {
+    sm50_shader_t shader;
+    sm50_error_t err;
+    if (SM50Initialize(bytes.getBufferStart(), bytes.getBufferSize(), &shader, nullptr, &err)) {
+      errs() << SM50GetErrorMessageString(err) << '\n';
+      exit(1);
+    }
+    return shader;
+  };
+  auto sm50 = initialize(MemRef);
 
   SM50_SHADER_COMMON_DATA data;
   data.metal_version = MetalVersion;
-  data.flags = SM50_SHADER_FLAG(ShaderFlags | (NoCustomBorder ? SM50_SHADER_FLAG_NO_CUSTOM_BORDER : 0));
-  data.simd_width = SimdWidth; // no device to ask: 0 leaves a vertex shader's wave without a lane count
+  data.flags = NoCustomBorder ? SM50_SHADER_FLAG_NO_CUSTOM_BORDER : SM50_SHADER_FLAG{};
+  data.simd_width = 0; // no device to ask; a vertex shader's wave has no lane count here
   data.next = 0;
   data.type = SM50_SHADER_COMMON;
   SM50_SHADER_PSO_TESSELLATOR_DATA tessellator{};
@@ -274,152 +228,34 @@ int main(int argc, char **argv) {
     data.next = &rootsig;
   }
 
-  if (!HullBeforeDomain.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(HullBeforeDomain, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        HullBeforeDomain, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
+  // the stage a pipeline puts beside the converted one
+  auto beside = [&](const cl::opt<std::string> &path) {
+    auto file = MemoryBuffer::getFile(path, /*IsText=*/false);
+    if (std::error_code EC = file.getError()) {
+      SMDiagnostic(path, SourceMgr::DK_Error, "Could not open input file: " + EC.message()).print(argv[0], errs());
+      exit(1);
     }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_hull;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_hull, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_tesselator_domain_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50, "shader_main",
-          (mullion::dxbc::SM50ShaderInternal *)sm50_hull, Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else if (!VertexBeforeHull.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(VertexBeforeHull, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        VertexBeforeHull, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
-    }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_vertex;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_vertex, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_vertex_hull_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50_vertex, (mullion::dxbc::SM50ShaderInternal *)sm50,
-          "shader_main", Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else if (!HullAfterVertex.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(HullAfterVertex, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        HullAfterVertex, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
-    }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_hull;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_hull, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_vertex_hull_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50, (mullion::dxbc::SM50ShaderInternal *)sm50_hull,
-          "shader_main", Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else if (!VertexBeforeGeometry.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(VertexBeforeGeometry, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        VertexBeforeGeometry, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
-    }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_vertex;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_vertex, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_geometry_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50, "shader_main",
-          (mullion::dxbc::SM50ShaderInternal *)sm50_vertex, Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else if (!GeometryAfterVertex.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(GeometryAfterVertex, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        GeometryAfterVertex, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
-    }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_geometry;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_geometry, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_vertex_for_geometry_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50, "shader_main",
-          (mullion::dxbc::SM50ShaderInternal *)sm50_geometry, Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else {
-    if (auto err =
-          mullion::dxbc::convertDXBC(sm50, "shader_main", Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data)) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
+    return reinterpret_cast<mullion::dxbc::SM50ShaderInternal *>(initialize((*file)->getMemBufferRef()));
+  };
+  auto shader = reinterpret_cast<mullion::dxbc::SM50ShaderInternal *>(sm50);
+  auto args = reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&data);
+  auto convert = [&]() -> Error {
+    using namespace mullion::dxbc;
+    if (!HullBeforeDomain.empty())
+      return convert_dxbc_tesselator_domain_shader(shader, "shader_main", beside(HullBeforeDomain), Context, M, args);
+    if (!VertexBeforeHull.empty())
+      return convert_dxbc_vertex_hull_shader(beside(VertexBeforeHull), shader, "shader_main", Context, M, args);
+    if (!HullAfterVertex.empty())
+      return convert_dxbc_vertex_hull_shader(shader, beside(HullAfterVertex), "shader_main", Context, M, args);
+    if (!VertexBeforeGeometry.empty())
+      return convert_dxbc_geometry_shader(shader, "shader_main", beside(VertexBeforeGeometry), Context, M, args);
+    if (!GeometryAfterVertex.empty())
+      return convert_dxbc_vertex_for_geometry_shader(shader, "shader_main", beside(GeometryAfterVertex), Context, M, args);
+    return convertDXBC(sm50, "shader_main", Context, M, args);
+  };
+  if (auto err = convert()) {
+    errs() << toString(std::move(err)) << '\n';
+    return 1;
   }
 
   SM50Destroy(sm50);
@@ -446,12 +282,19 @@ int main(int argc, char **argv) {
   }
 
   if (EmitLLVM) {
-    M.print(Out->os(), nullptr);
+    M.print(Out->os(), nullptr, false);
   } else if (EmitMetallib) {
-    mullion::metallib::MetallibWriter writer;
-    writer.Write(M, Out->os());
+    if (auto err = mullion::metallib::MetallibWriter().Write(M, Out->os())) {
+      errs() << toString(std::move(err)) << '\n';
+      return 1;
+    }
   } else {
-    mullion::air::bitcode::WriteAIRBitcode(M, Out->os());
+    auto bitcode = mullion::air::bitcode::WriteAIRBitcode(M);
+    if (!bitcode) {
+      errs() << toString(bitcode.takeError()) << '\n';
+      return 1;
+    }
+    Out->os() << *bitcode;
   }
 
   // Declare success.

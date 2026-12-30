@@ -1,5 +1,4 @@
-#include "air_operations.hpp"
-#include "air_typed.hpp"
+#include "vertex_fetch.hpp"
 #include "air_signature.hpp"
 #include "air_type.hpp"
 #include "airconv_error.hpp"
@@ -121,7 +120,9 @@ store_at_vec4_array_masked(
 }
 
 IREffect
-init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, uint32_t sample_index_at) {
+init_input_reg(
+    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, PositionPlace place, uint32_t place_at
+) {
   return [=](context ctx) {
     pvalue arg = ctx.function->getArg(with_fnarg_at);
     auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
@@ -132,10 +133,12 @@ init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_
       store_at_vec4_array_masked(ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index, arg, mask);
       return;
     }
-    if (~sample_index_at) {
+    // a shader that may run once a coarse pixel has its position at that pixel's center (VariableRateShading.md)
+    if (place == PositionPlace::sample || (place == PositionPlace::centroid && !ctx.resource.shading_rate)) {
       // Metal's position is the pixel center. x, y, z and 1/w are all affine in screen space, so one step along
-      // each derivative moves the whole position to the sample
-      auto offset = ctx.air.CreateRasterizerSamplePos(ctx.function->getArg(sample_index_at));
+      // each derivative moves the whole position to its place
+      auto at = ctx.function->getArg(place_at);
+      auto offset = place == PositionPlace::sample ? ctx.air.CreateRasterizerSamplePos(at) : ctx.air.CreateCentroidOffset(at);
       auto ddx = ctx.air.CreateDerivative(arg, false), ddy = ctx.air.CreateDerivative(arg, true);
       auto step = [&](pvalue d, uint64_t i) {
         return ctx.builder.CreateFMul(d, ctx.builder.CreateVectorSplat(4, ctx.builder.CreateExtractElement(offset, i)));
@@ -146,6 +149,8 @@ init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_
         cast<llvm::FixedVectorType>(arg->getType())->getNumElements() == 4) {
       auto w_component = ctx.builder.CreateExtractElement(arg, 3);
       auto rcp_w = ctx.builder.CreateFDiv(llvm::ConstantFP::get(ctx.types._float, 1), w_component);
+      // the reciprocal a shader's own rcp gets, not a correctly rounded division
+      llvm::cast<llvm::Instruction>(rcp_w)->setHasAllowReciprocal(true);
       arg = ctx.builder.CreateInsertElement(arg, rcp_w, 3);
     }
     store_at_vec4_array_masked(ctx, ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, arg, mask);
@@ -244,16 +249,6 @@ pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, boo
       return value;
     auto index = ctx.builder.CreateExtractValue(value, {to_element});
     return ctx.builder.CreateInsertValue(value, ctx.builder.CreateAdd(index, offset), {to_element});
-  };
-}
-
-IRStep
-pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
-  return [=](context ctx, pvalue ret) {
-    auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-    auto fvec4 = load_from_array_at(ctx, ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
-    auto delta = llvm::ConstantFP::get(ctx.types._float4, 1.0f / 127500.0f); /* magic delta ?! */
-    return ctx.builder.CreateInsertValue(ret, ctx.builder.CreateFSub(fvec4, delta), {to_element});
   };
 }
 
@@ -364,18 +359,13 @@ pull_vertex_input(
     } else {
       index = ctx.resource.vertex_id_with_base;
     }
-    if (!ctx.resource.vertex_buffer_table) {
-      ctx.resource.vertex_buffer_table = mullion::air::typed::Cast(ctx.builder, ctx.function->getArg(vbuf_table), ctx.types._mullion_vertex_buffer_entry, (uint32_t
-        )air::AddressSpace::constant);
-    }
     unsigned int shift = 32u - element_info.slot;
     unsigned int vertex_buffer_entry_index =
       element_info.slot ? __builtin_popcount((slot_mask << shift) >> shift) : 0;
-    auto vertex_buffer_table = ctx.resource.vertex_buffer_table;
     auto vertex_buffer_entry = builder.CreateLoad(
       types._mullion_vertex_buffer_entry,
       builder.CreateConstGEP1_32(
-        types._mullion_vertex_buffer_entry, vertex_buffer_table,
+        types._mullion_vertex_buffer_entry, ctx.function->getArg(vbuf_table),
         vertex_buffer_entry_index
       )
     );
@@ -385,9 +375,9 @@ pull_vertex_input(
       builder.CreateMul(stride, index),
       builder.getInt32(element_info.aligned_byte_offset)
     );
-    auto vec4 = air::pull_vec4_from_addr(
-      {ctx.llvm, ctx.module, ctx.builder, ctx.types, ctx.air}, (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
-      builder.CreateExtractValue(vertex_buffer_entry, {2})
+    auto vec4 = air::FetchVertexElement(
+      ctx.air, types, WMTAttributeFormat(element_info.format), base_addr, byte_offset,
+      builder.CreateExtractValue(vertex_buffer_entry, {2}), ctx.function->getArg(vbuf_table)
     );
     if (vec4->getType() == types._float4) {
       store_at_vec4_array_masked(
@@ -546,13 +536,9 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
               );
               builder.SetInsertPoint(active);
 
-              auto src = ctx.resource.hull_cp_passthrough_src;
-              if (mullion::air::typed::PointeeIR(src) != ctx.resource.hull_cp_passthrough_type) {
-                src = mullion::air::typed::Cast(builder, src, ctx.resource.hull_cp_passthrough_type, src->getType()->getPointerAddressSpace());
-              }
-              assert(mullion::air::typed::PointeeIR(src) == ctx.resource.hull_cp_passthrough_type);
               builder.CreateStore(
-                  builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, src), ctx.resource.hull_cp_passthrough_dst
+                  builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, ctx.resource.hull_cp_passthrough_src),
+                  ctx.resource.hull_cp_passthrough_dst
               );
 
               builder.CreateBr(sync);
@@ -586,6 +572,16 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
   assert(visited.count(entry) == 1);
   builder.SetInsertPoint(bb_pop);
   return visited[entry];
+}
+
+llvm::Error
+convert_body(BasicBlock *entry, context &ctx, llvm::BasicBlock *return_bb) {
+  auto body = convert_basicblocks(entry, ctx, return_bb);
+  if (auto err = body.takeError())
+    return err;
+  ctx.builder.CreateBr(body.get());
+  ctx.builder.SetInsertPoint(return_bb);
+  return llvm::Error::success();
 }
 
 } // namespace mullion::dxbc

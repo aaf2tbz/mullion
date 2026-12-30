@@ -1,4 +1,15 @@
 native_llvm_path = get_option('native_llvm_path')
+config = 'llvm-config'
+if native_llvm_path != ''
+  config = native_llvm_path / 'bin/llvm-config'
+  if not fs.is_absolute(config)
+    config = meson.project_source_root() / config
+  endif
+endif
+llvm_config = find_program(config, native : true, version : ['>=23', '<24'])
+if native_llvm_path == ''
+  native_llvm_path = run_command(llvm_config, '--prefix', check : true).stdout().strip()
+endif
 
 if not native_llvm_path.startswith('/')
   # Meson only allows relative include paths in case the toolchains are located inside
@@ -9,39 +20,33 @@ else
   llvm_include_path_darwin = include_directories(join_paths(native_llvm_path, 'include'))
 endif
 
-# the LLVM libraries the converter links: an LLVM with llvm-config names them (and its system libraries); the
-# minimal static build without one links the list in ../meson.build
-llvm_config_darwin = join_paths(native_llvm_path, 'bin/llvm-config')
-if import('fs').is_file(llvm_config_darwin)
-  llvm_components_darwin = ['bitwriter', 'passes', 'irreader', 'bitreader']
-  llvm_deps_darwin = run_command(llvm_config_darwin, '--link-static', '--libs', llvm_components_darwin,
-                                 check : true).stdout().strip().split()
-  # zstd is linked statically below; a dylib (Homebrew's z3) is what the converter does not use
-  foreach lib : run_command(llvm_config_darwin, '--link-static', '--system-libs', llvm_components_darwin,
-                            check : true).stdout().strip().split()
-    if lib != '-lzstd' and not lib.endswith('.dylib')
-      llvm_deps_darwin += lib
-    endif
-  endforeach
-else
-  llvm_deps_darwin = llvm_deps
-endif
-
-llvm_ld_flags_darwin = [
-  '-L'+join_paths(native_llvm_path, 'lib'),
-  '-lm', '-lz', '-lcurses', '-lxml2'
-]
-
-if native_llvm_path.startswith('/usr/local/opt') or native_llvm_path.startswith('/opt/homebrew/opt')
-  homebrew_prefix = native_llvm_path.startswith('/opt/homebrew/opt') ? '/opt/homebrew' : '/usr/local'
-  llvm_ld_flags_darwin = [
-    llvm_ld_flags_darwin,
-    join_paths(homebrew_prefix, 'opt/zstd/lib/libzstd.a')
-  ]
-  # newer LLVM formulae keep libunwind in lib/unwind
-  unwind_dir = run_command('test', '-f', join_paths(native_llvm_path, 'lib/libunwind.a'), check : false).returncode() == 0 ? 'lib' : 'lib/unwind'
-  llvm_ld_flags_darwin += join_paths(native_llvm_path, unwind_dir, 'libunwind.a')
-endif
+llvm_ld_flags_darwin = ['-L' + (native_llvm_path / 'lib')]
+components = ['bitwriter', 'passes', 'irreader', 'bitreader']
+llvm_deps_darwin = run_command(llvm_config, '--link-static', '--libs', components,
+                               check : true).stdout().strip().split()
+system_libs = run_command(llvm_config, '--link-static', '--system-libs', components,
+                          check : true).stdout().strip().split()
+# a relocated LLVM can name a system library by path and another in the same directory by -l
+system_dirs = []
+foreach lib : system_libs
+  if fs.is_absolute(lib)
+    system_dirs += fs.parent(lib)
+  endif
+endforeach
+foreach lib : system_libs
+  if lib == '-lzstd'
+    foreach dir : system_dirs
+      if fs.is_file(dir / 'libzstd.a')
+        lib = dir / 'libzstd.a'
+        break
+      endif
+    endforeach
+    llvm_deps_darwin += lib
+  elif fs.name(lib) != 'libz3.dylib'
+    # the converter never links LLVM's solver
+    llvm_deps_darwin += lib
+  endif
+endforeach
 
 airconv_lib_darwin = static_library('airconv', airconv_src,
   include_directories : [ mullion_include_path, llvm_include_path_darwin ],
@@ -54,10 +59,11 @@ airconv_lib_darwin = static_library('airconv', airconv_src,
 airconv_dep_darwin = declare_dependency(
   link_with           : [ airconv_lib_darwin ],
   include_directories : [ mullion_include_path, include_directories('..') ],
-  link_args           : [ llvm_ld_flags_darwin, llvm_deps_darwin ] # meh
+  link_args           : [ llvm_ld_flags_darwin, llvm_deps_darwin ]
 )
 
-executable('airconv', airconv_src + airconv_cli_src,
+executable('airconv', airconv_cli_src,
+  objects             : airconv_lib_darwin.extract_all_objects(recursive : false),
   include_directories : [ mullion_include_path, llvm_include_path_darwin ],
   cpp_args            : [ airconv_args ],
   dependencies        : [ dxbc_parser_native_dep ],

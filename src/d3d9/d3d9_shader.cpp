@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <new>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 
 namespace mullion::d3d9 {
@@ -18,95 +20,57 @@ const IID IID_IMTLD3D9PixelShader = {0x5d1b8e42, 0x7c96, 0x4a0f, {0x8b, 0x24, 0x
 
 namespace {
 
-std::mutex g_vs_registry_lock;
-std::unordered_map<IDirect3DVertexShader9 *, IMTLD3D9VertexShader *> g_vs_registry;
-std::mutex g_ps_registry_lock;
-std::unordered_map<IDirect3DPixelShader9 *, IMTLD3D9PixelShader *> g_ps_registry;
-
-} // namespace
-
-void
-register_vertex_shader(IDirect3DVertexShader9 *iface, IMTLD3D9VertexShader *impl) {
-  if (!iface || !impl)
-    return;
-  std::lock_guard<std::mutex> lock(g_vs_registry_lock);
-  g_vs_registry[iface] = impl;
-}
-
-void
-unregister_vertex_shader(IDirect3DVertexShader9 *iface) {
-  if (!iface)
-    return;
-  std::lock_guard<std::mutex> lock(g_vs_registry_lock);
-  g_vs_registry.erase(iface);
-}
-
-IMTLD3D9VertexShader *
-lookup_vertex_shader(IDirect3DVertexShader9 *iface) {
-  if (!iface)
-    return nullptr;
-  std::lock_guard<std::mutex> lock(g_vs_registry_lock);
-  auto found = g_vs_registry.find(iface);
-  return found == g_vs_registry.end() ? nullptr : found->second;
-}
-
-void
-register_pixel_shader(IDirect3DPixelShader9 *iface, IMTLD3D9PixelShader *impl) {
-  if (!iface || !impl)
-    return;
-  std::lock_guard<std::mutex> lock(g_ps_registry_lock);
-  g_ps_registry[iface] = impl;
-}
-
-void
-unregister_pixel_shader(IDirect3DPixelShader9 *iface) {
-  if (!iface)
-    return;
-  std::lock_guard<std::mutex> lock(g_ps_registry_lock);
-  g_ps_registry.erase(iface);
-}
-
-IMTLD3D9PixelShader *
-lookup_pixel_shader(IDirect3DPixelShader9 *iface) {
-  if (!iface)
-    return nullptr;
-  std::lock_guard<std::mutex> lock(g_ps_registry_lock);
-  auto found = g_ps_registry.find(iface);
-  return found == g_ps_registry.end() ? nullptr : found->second;
-}
-
-namespace {
-
-// D3D9's program versions: the two high halves of the first token, and the majors and minors this build reads
-constexpr DWORD kVertexVersion = 0xFFFE0000;
-constexpr DWORD kPixelVersion = 0xFFFF0000;
+constexpr DWORD kVertexVersion = D3DVS_VERSION(0, 0);
+constexpr DWORD kPixelVersion = D3DPS_VERSION(0, 0);
 constexpr DWORD kShaderVersionMask = 0xFFFF0000;
 
-// the end of a program and a comment, from d3d9types.h (D3DSIO_END, D3DSIO_COMMENT)
-constexpr DWORD kOpcodeEnd = 0xFFFF;
-constexpr DWORD kOpcodeComment = 0xFFFE;
-
-// the versions this build makes a shader of, which are the ones its caps name: a vertex shader of 1.1, 2.0 or 3.0, and a
-// pixel shader of 1.1 through 1.4, 2.0 or 3.0. a program of a version above them is refused here rather than made and
-// refused at the draw, which is what a device whose caps say 3.0 does (a device that made a higher shader and then
-// could not draw with it would lie to the game twice). a pixel shader of 1.x is lifted onto the same translator as 2.0
-// (d3d9_shader_translator.cpp): r0 is its colour, and `tex` samples the stage of that number
-bool supported(bool pixel, UINT major, UINT minor) {
-  if (major == 3)
-    return minor == 0;
-  if (pixel && major == 1)
-    return minor >= 1 && minor <= 4;
+bool valid_version(DWORD token) {
+  const DWORD stage = token & kShaderVersionMask;
+  if (stage != kVertexVersion && stage != kPixelVersion)
+    return false;
+  const UINT major = D3DSHADER_VERSION_MAJOR(token);
+  const UINT minor = D3DSHADER_VERSION_MINOR(token);
+  if (major == 1)
+    return minor >= 1 && minor <= (stage == kPixelVersion ? 4u : 1u);
+  // vs_2_sw and vs_3_sw
+  if (minor == 0xff)
+    return stage == kVertexVersion && (major == 2 || major == 3);
   // 2.1 is vs_2_x and ps_2_x, which ps_2_a and ps_2_b compile to (D3DPS_VERSION(2, 1)): shader model 2 with the
   // extended instructions the translator already reads for 3.0 (predicates, dsx/dsy, texldd, more temporaries).
   // Source games ship their ps20b programs this way
   if (major == 2)
     return minor <= 1;
-  if (pixel)
-    return false;
-  return major == 1 && minor == 1;
+  return major == 3 && minor == 0;
+}
+
+UINT parameter_count(DWORD token) {
+  if ((token & D3DSI_OPCODE_MASK) == D3DSIO_COMMENT)
+    return (token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT;
+  return (token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
 }
 
 } // namespace
+
+UINT
+constant_register(DWORD token) {
+  const UINT type =
+      ((token & D3DSP_REGTYPE_MASK) >> D3DSP_REGTYPE_SHIFT) | ((token & D3DSP_REGTYPE_MASK2) >> D3DSP_REGTYPE_SHIFT2);
+  const UINT file = type >= D3DSPR_CONST2 && type <= D3DSPR_CONST4 ? type - D3DSPR_CONST2 + 1 : 0;
+  return file * (D3DSP_REGNUM_MASK + 1) + (token & D3DSP_REGNUM_MASK);
+}
+
+UINT
+instruction_length(const DWORD *tokens, UINT at, UINT count, UINT major) {
+  const DWORD opcode = tokens[at] & D3DSI_OPCODE_MASK;
+  if (major >= 2 || opcode == D3DSIO_COMMENT)
+    return parameter_count(tokens[at]);
+  if (opcode == D3DSIO_DEF)
+    return 5;
+  UINT length = 0;
+  while (at + 1 + length < count && (tokens[at + 1 + length] & 0x80000000))
+    length++;
+  return length;
+}
 
 // how many tokens a program is, 0 for one this build does not read. D3D9 hands CreateVertexShader and CreatePixelShader
 // a pointer and no length, so the stream's own END token is where it ends; the walk is bounded, so a corrupt stream
@@ -114,32 +78,11 @@ bool supported(bool pixel, UINT major, UINT minor) {
 UINT
 program_tokens(const DWORD *code) {
   constexpr UINT kMost = 1u << 16;
-  if (!code)
+  if (!code || !valid_version(code[0]))
     return 0;
-  const DWORD version = code[0];
-  const DWORD kind = version & kShaderVersionMask;
-  if (kind != kVertexVersion && kind != kPixelVersion)
-    return 0;
-  const bool pixel = kind == kPixelVersion;
-  const UINT major = (version >> 8) & 0xFF;
-  const UINT minor = version & 0xFF;
-  if (!supported(pixel, major, minor))
-    return 0;
-  if (major >= 2) {
-    for (UINT at = 1; at < kMost;) {
-      const DWORD token = code[at];
-      const DWORD opcode = token & 0xFFFF;
-      if (opcode == kOpcodeEnd)
-        return at + 1;
-      const UINT length = opcode == kOpcodeComment ? (token >> 16) & 0x7FFF : (token >> 24) & 0xF;
-      if (at + 1 + length > kMost)
-        return 0;
-      at += 1 + length;
-    }
-    return 0;
-  }
-  for (UINT at = 1; at < kMost; at++)
-    if ((code[at] & 0xFFFF) == kOpcodeEnd && !(code[at] & 0x80000000))
+  const UINT major = D3DSHADER_VERSION_MAJOR(code[0]);
+  for (UINT at = 1; at < kMost; at += 1 + instruction_length(code, at, kMost, major))
+    if ((code[at] & D3DSI_OPCODE_MASK) == D3DSIO_END)
       return at + 1;
   return 0;
 }
@@ -151,59 +94,31 @@ shader_register_type(DWORD token) {
   return ((token & D3DSP_REGTYPE_MASK) >> D3DSP_REGTYPE_SHIFT) | ((token & D3DSP_REGTYPE_MASK2) >> D3DSP_REGTYPE_SHIFT2);
 }
 
-// Profile constant limits Create*Shader enforces (Wine device.c test_shader_inputs / constant index fixtures).
+// Profile constant limits Create*Shader enforces (Wine device.c test_shader_inputs / constant index fixtures). a vertex
+// program past the hardware's is one for software vertex processing
 bool
-constants_within_profile(const ShaderCode &code) {
-  const UINT float_limit = !code.pixel ? 256u : code.major >= 3 ? 224u : code.major >= 2 ? 32u : 8u;
+constants_within_profile(ShaderCode &code) {
+  const UINT float_limit = !code.pixel ? kFloatConstants : code.major >= 3 ? 224u : code.major >= 2 ? 32u : 8u;
   const bool allow_int_bool = !code.pixel || code.major >= 3;
-  const DWORD *tokens = code.tokens.data();
-  const UINT count = (UINT)code.tokens.size();
   auto check_reg = [&](DWORD token) -> bool {
     const UINT type = shader_register_type(token);
-    const UINT num = token & D3DSP_REGNUM_MASK;
+    const UINT num = constant_register(token);
+    const auto within = [&](UINT limit) {
+      code.software |= !code.pixel && num >= limit;
+      return !code.pixel || num < limit;
+    };
     if (type == D3DSPR_CONST || type == D3DSPR_CONST2 || type == D3DSPR_CONST3 || type == D3DSPR_CONST4)
-      return num < float_limit;
+      return within(float_limit);
     if (type == D3DSPR_CONSTINT || type == D3DSPR_CONSTBOOL)
-      return allow_int_bool && num < 16u;
+      return allow_int_bool && within(kIntConstants);
     return true;
   };
-  if (code.major >= 2) {
-    for (UINT at = 1; at < count;) {
-      const DWORD token = tokens[at];
-      const DWORD opcode = token & 0xFFFF;
-      if (opcode == kOpcodeEnd)
-        break;
-      const UINT length = opcode == kOpcodeComment ? (token >> 16) & 0x7FFF : (token >> 24) & 0xF;
-      if (at + 1 + length > count)
-        return false;
-      if (opcode != kOpcodeComment) {
-        // def/defi/defb: only the destination is a register; the following words are the immediate value
-        // (Wine visual.c sincos_test embeds D3DSIO_DEF with float payloads that must not be read as registers)
-        const UINT reg_words = (opcode == D3DSIO_DEF || opcode == D3DSIO_DEFI || opcode == D3DSIO_DEFB) ? 1u : length;
-        for (UINT i = 0; i < reg_words && i < length; i++) {
-          if (!check_reg(tokens[at + 1 + i]))
-            return false;
-        }
-      }
-      at += 1 + length;
-    }
-    return true;
-  }
-  for (UINT at = 1; at < count;) {
-    const DWORD token = tokens[at];
-    if ((token & 0xFFFF) == kOpcodeEnd && !(token & 0x80000000))
-      break;
-    // Skip comment chunks (e.g. the CTAB d3dcompiler embeds): their body words are arbitrary data
-    // that must not be scanned as register or instruction tokens.
-    if ((token & 0xFFFF) == kOpcodeComment) {
-      at += 1 + ((token >> 16) & 0x7FFF);
-      continue;
-    }
-    if ((token & 0x80000000) && !check_reg(token))
-      return false;
-    at++;
-  }
-  return true;
+  return each_instruction(code, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
+    // def/defi/defb: only the destination is a register; the following words are the immediate value
+    // (Wine visual.c sincos_test embeds D3DSIO_DEF with float payloads that must not be read as registers)
+    const bool definition = opcode == D3DSIO_DEF || opcode == D3DSIO_DEFI || opcode == D3DSIO_DEFB;
+    return std::all_of(params, params + (definition ? std::min(length, 1u) : length), check_reg);
+  });
 }
 
 // a sampler register a program names: a pixel shader samples s0..s15, a vs_3_0 its four vertex samplers s0..s3. the caps'
@@ -221,98 +136,175 @@ sampler_within_profile(const ShaderCode &code, DWORD token) {
 // not know when the shader is created, and this build does the same rather than at the first draw that translates it
 bool
 instructions_readable(const ShaderCode &code) {
-  const DWORD *tokens = code.tokens.data();
-  const UINT count = (UINT)code.tokens.size();
-  if (code.major >= 2) {
-    for (UINT at = 1; at < count;) {
-      const DWORD token = tokens[at];
-      const DWORD opcode = token & 0xFFFF;
-      if (opcode == kOpcodeEnd)
-        return true;
-      const UINT length = opcode == kOpcodeComment ? (token >> 16) & 0x7FFF : (token >> 24) & 0xF;
-      if (at + 1 + length > count)
-        return false;
-      if (opcode != kOpcodeComment && !mullion::d3d9::opcode_readable(opcode)) {
-        ERR_ONCE("D3D9: a shader naming instruction ", opcode, " was refused.");
-        return false;
-      }
-      if (opcode == D3DSIO_DCL && length >= 2 && !sampler_within_profile(code, tokens[at + 2])) {
-        ERR_ONCE("D3D9: a shader declaring a sampler past its profile's registers was refused.");
-        return false;
-      }
-      if ((opcode == D3DSIO_TEX || opcode == D3DSIO_TEXLDL || opcode == D3DSIO_TEXLDD) && length >= 3 &&
-          !sampler_within_profile(code, tokens[at + 3])) {
-        ERR_ONCE("D3D9: a shader sampling a sampler past its profile's registers was refused.");
-        return false;
-      }
-      at += 1 + length;
-    }
-    return false;
-  }
-  for (UINT at = 1; at < count; at++) {
-    const DWORD token = tokens[at];
-    if ((token & 0xFFFF) == kOpcodeEnd && !(token & 0x80000000))
-      return true;
-    // shader model 1 has no instruction length in its tokens: an instruction is a word without the register bit, and a
-    // comment's payload is skipped by the length field its own token carries
-    if (token & 0x80000000)
-      continue;
-    if ((token & 0xFFFF) == kOpcodeComment) {
-      at += (token >> 16) & 0x7FFF;
-      continue;
-    }
-    if (!mullion::d3d9::opcode_readable(token & 0xFFFF))
+  return each_instruction(code, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
+    if (!mullion::d3d9::opcode_readable(opcode)) {
+      ERR_ONCE("D3D9: a shader naming instruction ", opcode, " was refused.");
       return false;
-  }
-  return false;
+    }
+    // ps_3_0 has no position input: the position is vPos (Wine visual.c test_position_index)
+    if (opcode == D3DSIO_DCL && length >= 2 && code.pixel && code.major == 3 &&
+        shader_register_type(params[1]) == D3DSPR_INPUT &&
+        (params[0] & (D3DSP_DCL_USAGE_MASK | D3DSP_DCL_USAGEINDEX_MASK)) == D3DDECLUSAGE_POSITION) {
+      ERR_ONCE("D3D9: a pixel shader declaring POSITION0 as an input was refused.");
+      return false;
+    }
+    if (opcode == D3DSIO_DCL && length >= 2 && !sampler_within_profile(code, params[1])) {
+      ERR_ONCE("D3D9: a shader declaring a sampler past its profile's registers was refused.");
+      return false;
+    }
+    if ((opcode == D3DSIO_TEX || opcode == D3DSIO_TEXLDL || opcode == D3DSIO_TEXLDD) && length >= 3 &&
+        !sampler_within_profile(code, params[2])) {
+      ERR_ONCE("D3D9: a shader sampling a sampler past its profile's registers was refused.");
+      return false;
+    }
+    return true;
+  });
 }
 
+// whether a vertex program writes an output: the register shader models 1 and 2 have for it, or a vs_3_0's o# declared
+// with its usage (Wine visual.c fog_with_shader_test's vs_3_0)
 bool
-shader_writes_fog(const ShaderCode &code) {
-  if (code.pixel)
-    return false;
-  const DWORD *tokens = code.tokens.data();
-  const UINT count = (UINT)code.tokens.size();
-  if (code.major >= 2) {
-    for (UINT at = 1; at < count;) {
-      const DWORD token = tokens[at];
-      const DWORD opcode = token & 0xFFFF;
-      if (opcode == kOpcodeEnd)
-        break;
-      const UINT length = opcode == kOpcodeComment ? (token >> 16) & 0x7FFF : (token >> 24) & 0xF;
-      if (opcode != kOpcodeComment && length >= 1) {
-        const DWORD dest = tokens[at + 1];
-        if (shader_register_type(dest) == D3DSPR_RASTOUT && (dest & D3DSP_REGNUM_MASK) == 1)
-          return true;
-        // shader model 3 declares its outputs: dcl_fog o# names the fog interpolator, which is not RASTOUT there
-        // (Wine visual.c fog_with_shader_test's vs_3_0).
-        if (opcode == D3DSIO_DCL && length >= 2 && (tokens[at + 1] & D3DSP_DCL_USAGE_MASK) == D3DDECLUSAGE_FOG) {
-          const UINT type = shader_register_type(tokens[at + 2]);
-          if (type == D3DSPR_OUTPUT || type == D3DSPR_RASTOUT)
-            return true;
-        }
-      }
-      at += 1 + length;
-    }
-    return false;
-  }
-  for (UINT at = 1; at < count;) {
-    const DWORD token = tokens[at];
-    if ((token & 0xFFFF) == kOpcodeEnd && !(token & 0x80000000))
-      break;
-    // Skip comment chunks (e.g. the CTAB d3dcompiler embeds): their body words are arbitrary data.
-    if ((token & 0xFFFF) == kOpcodeComment) {
-      at += 1 + ((token >> 16) & 0x7FFF);
-      continue;
-    }
-    if ((token & 0x80000000) && shader_register_type(token) == D3DSPR_RASTOUT && (token & D3DSP_REGNUM_MASK) == 1)
-      return true;
-    at++;
-  }
-  return false;
+shader_writes(const ShaderCode &code, UINT type, UINT index, UINT usage, UINT usage_index) {
+  const auto named = [&](DWORD dest) {
+    return shader_register_type(dest) == type && (dest & D3DSP_REGNUM_MASK) == index;
+  };
+  return !each_instruction(code, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
+    if (code.major < 3)
+      return !length || opcode == D3DSIO_DCL || !named(params[0]);
+    return opcode != D3DSIO_DCL || length < 2 || shader_register_type(params[1]) != D3DSPR_OUTPUT ||
+           (params[0] & D3DSP_DCL_USAGE_MASK) != usage ||
+           (params[0] & D3DSP_DCL_USAGEINDEX_MASK) >> D3DSP_DCL_USAGEINDEX_SHIFT != usage_index;
+  });
 }
+
+FogSource
+fog_of(const ShaderCode &code) {
+  if (shader_writes(code, D3DSPR_RASTOUT, D3DSRO_FOG, D3DDECLUSAGE_FOG, 0))
+    return FogSource::FogCoord;
+  if (shader_writes(code, D3DSPR_ATTROUT, 1, D3DDECLUSAGE_COLOR, 1))
+    return FogSource::Specular;
+  return code.major < 2 ? FogSource::Full : FogSource::None;
+}
+
+// Direct3DShaderValidatorCreate9 exposes these slots immediately after IUnknown.
+// a bad stream ends validation. input errors accumulate until End and allow reuse.
+using ValidatorCallback = HRESULT(WINAPI *)(const char *, int, DWORD_PTR, DWORD_PTR, const char *, void *);
+
+struct IDirect3DShaderValidator9 : IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE Begin(ValidatorCallback, void *, DWORD_PTR) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Instruction(const char *, int, const DWORD *, UINT) = 0;
+  virtual HRESULT STDMETHODCALLTYPE End() = 0;
+};
+
+class ShaderValidator9 final : public IDirect3DShaderValidator9, private Object9 {
+public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override {
+    if (!object)
+      return E_POINTER;
+    *object = nullptr;
+    if (riid == IID_IUnknown) {
+      *object = static_cast<IUnknown *>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return Object9::AddRef(); }
+  ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
+
+  HRESULT STDMETHODCALLTYPE Begin(ValidatorCallback callback, void *context, DWORD_PTR) override {
+    callback_ = callback;
+    context_ = context;
+    if (phase_ != Phase::idle)
+      return fail(0xeb, "Begin called before validation finished.");
+    phase_ = Phase::version;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE Instruction(const char *file, int line, const DWORD *tokens, UINT count) override {
+    if (phase_ == Phase::failed)
+      return E_FAIL;
+    if (phase_ == Phase::idle)
+      return fail(0xec, "Instruction before Begin.", file, line);
+    if (phase_ == Phase::complete || phase_ == Phase::rejected)
+      return fail(0xed, "Instruction follows the end token.", file, line);
+    if (!tokens || !count)
+      return fail(0xee, "Missing instruction.", file, line);
+
+    const DWORD token = tokens[0];
+    if (phase_ == Phase::version) {
+      if (count != 1)
+        fail(0xef, "Expected one version token.", nullptr, -1, 6);
+      if (!valid_version(token))
+        return fail(0xf0, "Invalid shader version.", nullptr, 0, 6);
+      if (phase_ == Phase::failed)
+        return E_FAIL;
+      version_ = token;
+      phase_ = Phase::body;
+      return S_OK;
+    }
+
+    const DWORD opcode = token & D3DSI_OPCODE_MASK;
+    if (opcode == D3DSIO_END) {
+      if (count != 1 || token != D3DSIO_END)
+        return fail(0xf1, "Invalid end token.", file, line, 6);
+      phase_ = phase_ == Phase::invalid ? Phase::rejected : Phase::complete;
+      return S_OK;
+    }
+    const UINT major = D3DSHADER_VERSION_MAJOR(version_);
+    if ((major >= 2 || opcode == D3DSIO_COMMENT) && count - 1 != parameter_count(token))
+      return fail(0x21e, "Instruction length differs from its token.", file, line, 2);
+    if (opcode == D3DSIO_COMMENT || opcode == D3DSIO_DEF || opcode == D3DSIO_DEFI || opcode == D3DSIO_DEFB)
+      return S_OK;
+
+    const bool declaration = opcode == D3DSIO_DCL;
+    const UINT pixel_inputs = major == 3 ? 10 : 2;
+    const UINT inputs = (version_ & kShaderVersionMask) == kVertexVersion ? 16 : pixel_inputs;
+    // dcl's usage index and the input register number are independent.
+    for (UINT i = declaration ? 2 : 1; i < count; ++i) {
+      if (shader_register_type(tokens[i]) == D3DSPR_INPUT && (tokens[i] & D3DSP_REGNUM_MASK) >= inputs) {
+        phase_ = Phase::invalid;
+        if (callback_)
+          callback_(file, line, 2, declaration ? 0x12c : 0x167, "Input register outside the shader profile.", context_);
+      }
+    }
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE End() override {
+    if (phase_ == Phase::idle)
+      return fail(0xf2, "End before Begin.");
+    if (phase_ == Phase::failed)
+      return E_FAIL;
+    if (phase_ != Phase::complete && phase_ != Phase::rejected)
+      return fail(0xf3, "Missing end token.");
+    const HRESULT result = phase_ == Phase::complete ? S_OK : E_FAIL;
+    phase_ = Phase::idle;
+    callback_ = nullptr;
+    context_ = nullptr;
+    return result;
+  }
+
+private:
+  HRESULT fail(DWORD_PTR id, const char *message, const char *file = nullptr, int line = 0, DWORD_PTR flags = 0) {
+    phase_ = Phase::failed;
+    if (callback_)
+      callback_(file, line, flags, id, message, context_);
+    return E_FAIL;
+  }
+
+  enum class Phase { idle, version, body, invalid, complete, rejected, failed };
+  Phase phase_ = Phase::idle;
+  ValidatorCallback callback_ = nullptr;
+  void *context_ = nullptr;
+  DWORD version_ = 0;
+};
 
 } // namespace
+
+extern "C" void *WINAPI Direct3DShaderValidatorCreate9(void) {
+  return static_cast<IUnknown *>(new (std::nothrow) ShaderValidator9());
+}
 
 bool read_shader_code(const DWORD *code, ShaderCode &out) {
   const UINT count = program_tokens(code);
@@ -323,8 +315,9 @@ bool read_shader_code(const DWORD *code, ShaderCode &out) {
 
   out.tokens.assign(code, code + count);
   out.pixel = pixel;
-  out.major = (version >> 8) & 0xFF;
-  out.minor = version & 0xFF;
+  out.major = D3DSHADER_VERSION_MAJOR(version);
+  out.minor = D3DSHADER_VERSION_MINOR(version);
+  out.software = out.minor == 0xff;
   if (!constants_within_profile(out))
     return false;
   if (!instructions_readable(out)) {
@@ -335,28 +328,10 @@ bool read_shader_code(const DWORD *code, ShaderCode &out) {
 }
 
 MTLD3D9VertexShader::MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device)
-    : device_(device), device_ref_(device, counted_device),
-      code_(std::move(code)), counted_device_(counted_device) {
+    : Shader9Base(device, std::move(code), counted_device) {
   // oFog is RASTOUT register 1 (Microsoft Learn, vs_1_1 / vs_2_0). Detect before the first draw so fog source
   // selection does not wait on a translated variant.
-  writes_fog_ = shader_writes_fog(code_);
-  register_vertex_shader(static_cast<IDirect3DVertexShader9 *>(this), this);
-}
-
-HRESULT
-MTLD3D9VertexShader::QueryInterface(REFIID riid, void **object) {
-  if (!object)
-    return E_POINTER;
-  *object = nullptr;
-  if (riid == IID_IUnknown || riid == __uuidof(IDirect3DVertexShader9)) {
-    *object = static_cast<IDirect3DVertexShader9 *>(this);
-  } else if (riid == IID_IMTLD3D9VertexShader) {
-    *object = static_cast<IMTLD3D9VertexShader *>(this);
-  } else {
-    return E_NOINTERFACE;
-  }
-  AddRef();
-  return S_OK;
+  vertex_fog_ = fog_of(code_);
 }
 
 namespace {
@@ -374,43 +349,100 @@ log_every_refusal() {
 
 } // namespace
 
-// the D3D11 vertex shader and input layout this program draws with through `declaration`: the program is translated
+#define D3D9_REFUSED(...)                                                                                              \
+  do {                                                                                                                 \
+    if (log_every_refusal())                                                                                           \
+      Logger::err(str::format(__VA_ARGS__));                                                                           \
+    else                                                                                                               \
+      ERR_ONCE(__VA_ARGS__);                                                                                           \
+  } while (0)
+
+size_t
+PixelVariant::Hash::operator()(const PixelVariant &variant) const {
+  HashState state;
+  state.add(variant.alpha.enabled);
+  state.add(variant.alpha.func);
+  state.add(UINT(variant.fog.source));
+  state.add(variant.fog.mode);
+  state.add(variant.flat);
+  state.add(variant.srgb);
+  state.add(variant.shadow);
+  state.add(variant.fetch4.stages);
+  state.add(variant.fetch4.alpha);
+  if (variant.stages) {
+    static_assert(std::has_unique_object_representations_v<TexProjectState>);
+    state.add(std::hash<std::string_view>{}(
+        {reinterpret_cast<const char *>(&*variant.stages), sizeof(*variant.stages)}
+    ));
+  }
+  return state;
+}
+
+// the D3D11 vertex shader and input layout this program draws with through a declaration: the program is translated
 // against the declaration the first time a draw uses the pair, and the pair is kept for every draw after it
 HRESULT
 MTLD3D9VertexShader::compiled(
-    ID3D11Device *device, const std::vector<D3DVERTEXELEMENT9> &declaration, const std::vector<VertexInput> &inputs,
-    const std::vector<PixelInputSlot> &pixel_inputs, const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout,
-    DWORD instanced_streams, bool clip_planes, ID3D11VertexShader **shader, ID3D11InputLayout **input_layout
+    ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
+    const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
 ) {
-  if (!device || !shader || !input_layout)
-    return D3DERR_INVALIDCALL;
-  *shader = nullptr;
-  *input_layout = nullptr;
-  auto same_slot = [](const PixelInputSlot &a, const PixelInputSlot &b) {
-    return a.index == b.index && a.reg == b.reg && a.semantic == b.semantic;
-  };
-  for (auto &variant : variants_) {
-    if (variant.clip_planes == clip_planes && variant.instanced_streams == instanced_streams &&
-        variant.declaration.size() == declaration.size() &&
-        memcmp(variant.declaration.data(), declaration.data(), declaration.size() * sizeof(D3DVERTEXELEMENT9)) == 0 &&
-        variant.pixel_inputs.size() == pixel_inputs.size() &&
-        std::equal(variant.pixel_inputs.begin(), variant.pixel_inputs.end(), pixel_inputs.begin(), same_slot)) {
-      // a pairing this build refused once is refused again without translating the program each draw: a game draws
-      // it every frame, and translating it each time made the frames slow as well as wrong
-      if (!variant.shader)
-        return D3DERR_INVALIDCALL;
-      *shader = variant.shader.Get();
-      (*shader)->AddRef();
-      *input_layout = variant.layout.Get();
-      (*input_layout)->AddRef();
-      return S_OK;
+  if (!recent_ || !(recent_->first == variant)) {
+    auto found = variants_.find(variant);
+    if (found == variants_.end()) {
+      auto key = std::tie(variant.declaration, variant.pixel_inputs, variant.instanced_streams, variant.clip_planes,
+                          variant.software);
+      TranslatedProgram translated;
+      auto program = translate(device, variant, inputs, layout, translated);
+      found = variants_.emplace(std::piecewise_construct, key, std::forward_as_tuple(std::move(program))).first;
     }
+    recent_ = &*found;
   }
+  result = &recent_->second;
+  return result->shader ? S_OK : D3DERR_INVALIDCALL;
+}
 
+// capture every register written by the vertex shader. destination offsets and formats affect only the final pack.
+HRESULT
+MTLD3D9VertexShader::capture(
+    ID3D11Device *device, IMTLD3D9VertexDeclaration &declaration, bool software, const CapturedVertexProgram *&result
+) {
+  const auto &input = declaration.interned_elements();
+  if (!capture_ || capture_->declaration != input || capture_->software != software) {
+    PixelInputs none;
+    const VertexVariant variant{input, none, {}, false, software};
+    TranslatedProgram translated;
+    auto vertex = translate(device, variant, declaration.inputs(), declaration.layout(), translated);
+    if (!vertex.shader || translated.outputs.empty() || translated.outputs.size() > D3D11_VS_OUTPUT_REGISTER_COUNT)
+      return D3DERR_INVALIDCALL;
+
+    auto program = std::make_unique<CapturedVertexProgram>(input, software, std::move(vertex));
+    std::array<D3D11_SO_DECLARATION_ENTRY, D3D11_VS_OUTPUT_REGISTER_COUNT> entries;
+    program->outputs.reserve(translated.outputs.size());
+    for (const auto &output : translated.outputs) {
+      entries[program->outputs.size()] = {0, output.semantic.c_str(), output.index, 0, 4, 0};
+      program->outputs.emplace_back(output.semantic, output.index);
+    }
+    const UINT stride = program->stride();
+    HRESULT hr = device->CreateGeometryShaderWithStreamOutput(
+        translated.dxbc.data(), translated.dxbc.size() * sizeof(DWORD), entries.data(), UINT(translated.outputs.size()),
+        &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &program->stream_output
+    );
+    if (FAILED(hr))
+      return hr;
+    capture_ = std::move(program);
+  }
+  result = capture_.get();
+  return S_OK;
+}
+
+VertexProgram
+MTLD3D9VertexShader::translate(
+    ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
+    const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, TranslatedProgram &program
+) {
   // the pixel shader's inputs, as the registers the two stages link through
   std::vector<dxbc::SignatureElement> slots;
-  slots.reserve(pixel_inputs.size());
-  for (const auto &input : pixel_inputs) {
+  slots.reserve(variant.pixel_inputs->size());
+  for (const auto &input : *variant.pixel_inputs) {
     dxbc::SignatureElement element;
     element.semantic = input.semantic;
     element.index = input.index;
@@ -418,25 +450,13 @@ MTLD3D9VertexShader::compiled(
     slots.push_back(element);
   }
 
-  auto refuse = [&]() {
-    Variant refused;
-    refused.declaration = declaration;
-    refused.pixel_inputs = pixel_inputs;
-    refused.clip_planes = clip_planes;
-    refused.instanced_streams = instanced_streams;
-    variants_.push_back(std::move(refused));
-    return D3DERR_INVALIDCALL;
-  };
-
-  TranslatedProgram program;
   std::string reason;
-  if (!translate_shader(code_, &inputs, &slots, nullptr, nullptr, nullptr, nullptr, clip_planes, program, reason)) {
-    if (log_every_refusal()) {
-      Logger::err(str::format("D3D9: a draw with this vertex shader is refused: ", reason));
-    } else {
-      ERR_ONCE("D3D9: a draw with this vertex shader is refused: ", reason);
-    }
-    return refuse();
+  if (!translate_shader(
+          code_, &inputs, &slots, nullptr, nullptr, nullptr, variant.clip_planes, program, reason, false, 0, false,
+          variant.software
+      )) {
+    D3D9_REFUSED("D3D9: a draw with this vertex shader is refused: ", reason);
+    return {};
   }
 
   if (const char *dump = getenv("MULLION_DXBC_DUMP")) {
@@ -448,153 +468,57 @@ MTLD3D9VertexShader::compiled(
     }
   }
 
-  samples_ = samples_ || program.samples;
-  writes_fog_ = writes_fog_ || program.writes_fog;
-
-  Variant variant;
-  variant.declaration = declaration;
-  variant.pixel_inputs = pixel_inputs;
-  variant.clip_planes = clip_planes;
-  variant.instanced_streams = instanced_streams;
-  HRESULT hr = device->CreateVertexShader(
-      program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &variant.shader
-  );
-  // a stream D3D9's SetStreamSourceFreq marks D3DSTREAMSOURCE_INSTANCEDATA advances once per instance, not once per
-  // vertex: Direct3D 11 says so on the input layout's slot class, so the layout the declaration made is staged with
-  // the class each of its streams has now (Wine visual.c stream_test draws the same declaration with the per-instance
-  // data on a different stream from case to case)
+  VertexProgram made;
+  made.bindings = program.bindings;
+  HRESULT hr =
+      device->CreateVertexShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
   std::vector<D3D11_INPUT_ELEMENT_DESC> staged = layout;
   for (auto &element : staged) {
-    if (element.InputSlot < 32 && (instanced_streams & (1u << element.InputSlot))) {
+    if (const UINT setting = variant.instanced_streams[element.InputSlot]) {
       element.InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA;
-      element.InstanceDataStepRate = 1;
+      element.InstanceDataStepRate = setting & ~kStreamFlags;
     }
   }
   if (SUCCEEDED(hr) && !staged.empty())
     hr = device->CreateInputLayout(
-        staged.data(), (UINT)staged.size(), program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), &variant.layout
+        staged.data(), (UINT)staged.size(), program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), &made.layout
     );
   if (FAILED(hr)) {
-    if (log_every_refusal()) {
-      Logger::err(str::format("D3D9: the D3D11 device did not take the translated vertex shader: 0x", std::hex, hr));
-    } else {
-      ERR_ONCE("D3D9: the D3D11 device did not take the translated vertex shader: 0x", std::hex, hr);
+    D3D9_REFUSED("D3D9: the D3D11 device did not take the translated vertex shader: 0x", std::hex, hr);
+    return {};
+  }
+  return made;
+}
+
+// the D3D11 pixel shader this program draws through under a draw's state, translated the first time a draw uses it
+HRESULT
+MTLD3D9PixelShader::compiled(ID3D11Device *device, PixelVariant variant, const PixelProgram *&result) {
+  variant.keep_sampled(sampled_);
+  if (!recent_ || !(recent_->first == variant)) {
+    auto found = variants_.find(variant);
+    if (found == variants_.end()) {
+      PixelProgram program = translate(device, variant);
+      variant.keep_sampled(sampled_);
+      found = variants_.insert_or_assign(variant, std::move(program)).first;
     }
-    return refuse();
+    recent_ = &*found;
   }
-
-  *shader = variant.shader.Get();
-  (*shader)->AddRef();
-  *input_layout = variant.layout.Get();
-  if (*input_layout)
-    (*input_layout)->AddRef();
-  variants_.push_back(std::move(variant));
-  return S_OK;
+  result = &recent_->second;
+  return result->shader ? S_OK : D3DERR_INVALIDCALL;
 }
 
-HRESULT
-MTLD3D9VertexShader::GetDevice(IDirect3DDevice9 **device) {
-  if (!device)
-    return D3DERR_INVALIDCALL;
-  *device = device_;
-  if (*device)
-    (*device)->AddRef();
-  return S_OK;
-}
-
-HRESULT
-MTLD3D9VertexShader::GetFunction(void *data, UINT *size) {
-  if (!size)
-    return D3DERR_INVALIDCALL;
-  const UINT bytes = (UINT)code_.tokens.size() * 4;
-  if (!data) {
-    *size = bytes;
-    return S_OK;
-  }
-  if (*size < bytes)
-    return D3DERR_INVALIDCALL;
-  memcpy(data, code_.tokens.data(), bytes);
-  *size = bytes;
-  return S_OK;
-}
-
-HRESULT
-MTLD3D9PixelShader::QueryInterface(REFIID riid, void **object) {
-  if (!object)
-    return E_POINTER;
-  *object = nullptr;
-  if (riid == IID_IUnknown || riid == __uuidof(IDirect3DPixelShader9)) {
-    *object = static_cast<IDirect3DPixelShader9 *>(this);
-  } else if (riid == IID_IMTLD3D9PixelShader) {
-    *object = static_cast<IMTLD3D9PixelShader *>(this);
-  } else {
-    return E_NOINTERFACE;
-  }
-  AddRef();
-  return S_OK;
-}
-
-// the D3D11 pixel shader this program draws through with `alpha` and `fog`, translated the first time a draw uses that
-// pair (a test that always passes is no test at all, so it is the same program as one translated with none)
-HRESULT
-MTLD3D9PixelShader::compiled(
-    ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
-    const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat, ID3D11PixelShader **shader,
-    bool srgb
-) {
-  if (!device || !shader)
-    return D3DERR_INVALIDCALL;
-  *shader = nullptr;
-  // D3DCMP_ALWAYS never fails, so a test with it is the program without one
-  AlphaTest wanted = alpha;
-  if (wanted.func == D3DCMP_ALWAYS)
-    wanted.enabled = false;
-  FogState wanted_fog = fog;
-  TexProjectState wanted_project = project;
-  const BumpEnvState &wanted_bump = bump;
-  const ShadowState wanted_shadow = shadow;
-  for (const Variant &variant : variants_) {
-    if (variant.alpha == wanted && variant.fog == wanted_fog && variant.project == wanted_project &&
-        variant.bump == wanted_bump && variant.shadow == wanted_shadow && variant.texcoord_slot == texcoord_slot &&
-        variant.flat == flat && variant.srgb == srgb) {
-      if (!variant.shader)
-        return D3DERR_INVALIDCALL;
-      *shader = variant.shader.Get();
-      (*shader)->AddRef();
-      // a game vertex shader translated against this variant writes the inputs where this variant reads them
-      pixel_inputs_ = variant.inputs;
-      return S_OK;
-    }
-  }
-
-  auto refuse = [&]() {
-    Variant refused;
-    refused.alpha = wanted;
-    refused.fog = wanted_fog;
-    refused.project = wanted_project;
-    refused.bump = wanted_bump;
-    refused.shadow = wanted_shadow;
-    refused.texcoord_slot = texcoord_slot;
-    refused.flat = flat;
-    refused.srgb = srgb;
-    refused.inputs = pixel_inputs_;
-    variants_.push_back(std::move(refused));
-    return D3DERR_INVALIDCALL;
-  };
-
+PixelProgram
+MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant) {
   TranslatedProgram program;
   std::string reason;
   if (!translate_shader(
-          code_, nullptr, nullptr, &wanted, &wanted_fog, &wanted_project, &wanted_bump, false, program, reason,
-          texcoord_slot, flat, wanted_shadow.mask, srgb
+          code_, nullptr, nullptr, &variant.alpha, &variant.fog, variant.stages ? &*variant.stages : nullptr, false,
+          program, reason, variant.flat, variant.shadow, variant.srgb, false, variant.fetch4
       )) {
-    if (log_every_refusal()) {
-      Logger::err(str::format("D3D9: a draw with this pixel shader is refused: ", reason));
-    } else {
-      ERR_ONCE("D3D9: a draw with this pixel shader is refused: ", reason);
-    }
-    return refuse();
+    D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
+    return {};
   }
+  sampled_ = program.bindings.samplers;
   if (const char *dump = getenv("MULLION_DXBC_DUMP")) {
     static unsigned dumped_ps = 0;
     std::string path = std::string(dump) + "\\ps" + std::to_string(++dumped_ps) + ".bin";
@@ -603,74 +527,20 @@ MTLD3D9PixelShader::compiled(
       fclose(file);
     }
   }
-  samples_ = program.samples;
-  alpha_tested_ = wanted.enabled;
-  fog_tested_ = wanted_fog.enabled();
-  pixel_inputs_.clear();
-  pixel_inputs_.reserve(program.inputs.size());
-  for (const auto &element : program.inputs) {
-    PixelInputSlot slot;
-    slot.semantic = element.semantic;
-    slot.index = element.index;
-    slot.reg = element.reg;
-    pixel_inputs_.push_back(std::move(slot));
-  }
-  Variant variant;
-  variant.alpha = wanted;
-  variant.fog = wanted_fog;
-  variant.project = wanted_project;
-  variant.bump = wanted_bump;
-  variant.shadow = wanted_shadow;
-  variant.texcoord_slot = texcoord_slot;
-  variant.flat = flat;
-  variant.srgb = srgb;
-  variant.inputs = pixel_inputs_;
-  HRESULT hr = device->CreatePixelShader(
-      program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &variant.shader
-  );
+  std::vector<PixelInputSlot> inputs;
+  inputs.reserve(program.inputs.size());
+  // the rasterizer makes the face itself. a vertex shader writes nothing for it
+  for (const auto &element : program.inputs)
+    if (element.system_value != D3D_NAME_IS_FRONT_FACE)
+      inputs.push_back({element.semantic, element.index, element.reg});
+  PixelProgram made{.inputs = PixelInputs(std::move(inputs)), .bindings = program.bindings};
+  const HRESULT hr =
+      device->CreatePixelShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
   if (FAILED(hr)) {
-    if (log_every_refusal()) {
-      Logger::err(str::format("D3D9: the D3D11 device did not take the translated pixel shader: 0x", std::hex, hr));
-    } else {
-      ERR_ONCE("D3D9: the D3D11 device did not take the translated pixel shader: 0x", std::hex, hr);
-    }
-    return refuse();
+    D3D9_REFUSED("D3D9: the D3D11 device did not take the translated pixel shader: 0x", std::hex, hr);
+    return {};
   }
-  *shader = variant.shader.Get();
-  (*shader)->AddRef();
-  variants_.push_back(std::move(variant));
-  return S_OK;
-}
-
-const std::vector<PixelInputSlot> &
-MTLD3D9PixelShader::pixel_inputs() {
-  return pixel_inputs_;
-}
-
-HRESULT
-MTLD3D9PixelShader::GetDevice(IDirect3DDevice9 **device) {
-  if (!device)
-    return D3DERR_INVALIDCALL;
-  *device = device_;
-  if (*device)
-    (*device)->AddRef();
-  return S_OK;
-}
-
-HRESULT
-MTLD3D9PixelShader::GetFunction(void *data, UINT *size) {
-  if (!size)
-    return D3DERR_INVALIDCALL;
-  const UINT bytes = (UINT)code_.tokens.size() * 4;
-  if (!data) {
-    *size = bytes;
-    return S_OK;
-  }
-  if (*size < bytes)
-    return D3DERR_INVALIDCALL;
-  memcpy(data, code_.tokens.data(), bytes);
-  *size = bytes;
-  return S_OK;
+  return made;
 }
 
 // a game's shader is made from the program it is given, as D3D9 makes one: the bytecode is the shader's (a draw
@@ -686,6 +556,10 @@ MTLD3D9Device::create_vertex_shader(const DWORD *byte_code, IDirect3DVertexShade
              "vs_3_0 (the versions its caps name).");
     return D3DERR_INVALIDCALL;
   }
+  if (code.software && !(behavior_flags_ & kSoftwareProcessing)) {
+    ERR_ONCE("D3D9: a vertex shader for software vertex processing was refused on a device without it.");
+    return D3DERR_INVALIDCALL;
+  }
   ComPtr<MTLD3D9VertexShader> result;
   result.Attach(new MTLD3D9VertexShader(static_cast<IDirect3DDevice9 *>(this), std::move(code), counted_device));
   *shader = result.Detach();
@@ -698,22 +572,33 @@ MTLD3D9Device::CreateVertexShader(const DWORD *byte_code, IDirect3DVertexShader9
 }
 
 HRESULT
+MTLD3D9Device::SetSoftwareVertexProcessing(WINBOOL software) {
+  // MIXED devices accept the switch (Wine device.c CREATE_DEVICE_MIXED_ONLY); HW/SW-only refuse it.
+  if (!(behavior_flags_ & D3DCREATE_MIXED_VERTEXPROCESSING))
+    return D3DERR_INVALIDCALL;
+  software_vertex_processing_ = software ? TRUE : FALSE;
+  select_vertex_shader();
+  return D3D_OK;
+}
+
+void
+MTLD3D9Device::select_vertex_shader() {
+  refused_vertex_ = bound_vertex_ && bound_vertex_->software() && !processes_in_software();
+  drawn_vertex_ = refused_vertex_ ? nullptr : bound_vertex_.ptr();
+}
+
+HRESULT
 MTLD3D9Device::SetVertexShader(IDirect3DVertexShader9 *shader) {
-  // Public refcount is unchanged (Wine device.c). Binding holds a private reference so a public Release that leaves
-  // the shader set does not free it before the next draw (Wine visual.c alphatest_test).
   if (shader != vertex_shader_) {
-    if (IMTLD3D9VertexShader *previous = lookup_vertex_shader(vertex_shader_))
-      previous->release_private_ref();
     vertex_shader_ = shader;
-    if (IMTLD3D9VertexShader *ours = lookup_vertex_shader(shader)) {
-      ours->add_private_ref();
+    bound_vertex_ = static_cast<MTLD3D9VertexShader *>(shader);
+    select_vertex_shader();
+    if (bound_vertex_) {
       // the def instructions a program carries set the constant registers when it is bound, which an application
       // can overwrite with a later SetVertexShaderConstantF (wined3d's shader_apply_def_constants). the translated
       // program reads a def'd constant directly as the immediate, but a relative address reads the constant buffer,
       // which only has the registers' contents (Wine visual.c test_mova's c[a0.x + 3] over the def'd c0 to c6)
-      if (ours->apply_def_constants(vertex_constants_f_.data(), vertex_constants_i_.data(),
-                                    vertex_constants_b_.data()))
-        vs_f_dirty_ = vs_i_dirty_ = vs_b_dirty_ = true;
+      bound_vertex_->apply_def_constants(vertex_constants_);
     }
   }
   if (recording_)
@@ -731,70 +616,66 @@ MTLD3D9Device::GetVertexShader(IDirect3DVertexShader9 **shader) {
   return S_OK;
 }
 
+template <typename T, UINT Width>
 HRESULT
-MTLD3D9Device::SetVertexShaderConstantF(UINT start, const float *data, UINT count) {
-  if (count > 256 || start > 256 - count || (count && !data))
+MTLD3D9Device::set_constants(
+    ConstantTable<T, Width> &table, StateKey::Kind kind, UINT start, const T *data, UINT count
+) {
+  if (!table.holds(start, count) || (count && !data))
+    return D3DERR_INVALIDCALL;
+  if (!count)
+    return S_OK;
+  if constexpr (Width == 1) {
+    // a register of one value is a bool, and any value but 0 reads back as TRUE
+    T values[kSoftwareBoolConstants];
+    std::transform(data, data + count, values, [](T value) { return value ? TRUE : FALSE; });
+    table.write(start, values, count);
+  } else {
+    table.write(start, data, count);
+  }
+  if (recording_)
+    record(StateKey{kind, start, count});
+  return S_OK;
+}
+
+template <typename T, UINT Width>
+static HRESULT
+get_constants(const ConstantTable<T, Width> &table, UINT start, T *data, UINT count) {
+  if (!table.holds(start, count) || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(&vertex_constants_f_[start * 4], data, (size_t)count * 4 * sizeof(float));
-  if (count)
-    vs_f_dirty_ = true;
-  if (count && recording_)
-    record(StateKey{StateKey::VertexConstantF, start, count});
+    memcpy(data, table.read(start), size_t(count) * Width * sizeof(T));
   return S_OK;
+}
+
+HRESULT
+MTLD3D9Device::SetVertexShaderConstantF(UINT start, const float *data, UINT count) {
+  return set_constants(vertex_constants_.floats, StateKey::VertexConstantF, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::GetVertexShaderConstantF(UINT start, float *data, UINT count) {
-  if (count > 256 || start > 256 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  if (count)
-    memcpy(data, &vertex_constants_f_[start * 4], (size_t)count * 4 * sizeof(float));
-  return S_OK;
+  return get_constants(vertex_constants_.floats, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::SetVertexShaderConstantI(UINT start, const int *data, UINT count) {
-  if (count > 16 || start > 16 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  if (count)
-    memcpy(&vertex_constants_i_[start * 4], data, (size_t)count * 4 * sizeof(int));
-  if (count)
-    vs_i_dirty_ = true;
-  if (count && recording_)
-    record(StateKey{StateKey::VertexConstantI, start, count});
-  return S_OK;
+  return set_constants(vertex_constants_.ints, StateKey::VertexConstantI, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::GetVertexShaderConstantI(UINT start, int *data, UINT count) {
-  if (count > 16 || start > 16 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  if (count)
-    memcpy(data, &vertex_constants_i_[start * 4], (size_t)count * 4 * sizeof(int));
-  return S_OK;
+  return get_constants(vertex_constants_.ints, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::SetVertexShaderConstantB(UINT start, const WINBOOL *data, UINT count) {
-  if (count > 16 || start > 16 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < count; at++)
-    vertex_constants_b_[start + at] = data[at] ? TRUE : FALSE;
-  if (count)
-    vs_b_dirty_ = true;
-  if (count && recording_)
-    record(StateKey{StateKey::VertexConstantB, start, count});
-  return S_OK;
+  return set_constants(vertex_constants_.bools, StateKey::VertexConstantB, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::GetVertexShaderConstantB(UINT start, WINBOOL *data, UINT count) {
-  if (count > 16 || start > 16 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < count; at++)
-    data[at] = vertex_constants_b_[start + at];
-  return S_OK;
+  return get_constants(vertex_constants_.bools, start, data, count);
 }
 
 HRESULT
@@ -821,14 +702,9 @@ MTLD3D9Device::CreatePixelShader(const DWORD *byte_code, IDirect3DPixelShader9 *
 
 HRESULT
 MTLD3D9Device::SetPixelShader(IDirect3DPixelShader9 *shader) {
-  // Public refcount is unchanged (Wine device.c). Binding holds a private reference so a public Release that leaves
-  // the shader set does not free it before the next draw (Wine visual.c alphatest_test).
   if (shader != pixel_shader_) {
-    if (IMTLD3D9PixelShader *previous = lookup_pixel_shader(pixel_shader_))
-      previous->release_private_ref();
     pixel_shader_ = shader;
-    if (IMTLD3D9PixelShader *ours = lookup_pixel_shader(shader))
-      ours->add_private_ref();
+    bound_pixel_ = static_cast<MTLD3D9PixelShader *>(shader);
   }
   if (recording_)
     record(StateKey{StateKey::PixelShader, 0, 0});
@@ -847,68 +723,32 @@ MTLD3D9Device::GetPixelShader(IDirect3DPixelShader9 **shader) {
 
 HRESULT
 MTLD3D9Device::SetPixelShaderConstantF(UINT start, const float *data, UINT count) {
-  if (count > 256 || start > 256 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  if (count)
-    memcpy(&pixel_constants_f_[start * 4], data, (size_t)count * 4 * sizeof(float));
-  if (count)
-    ps_f_dirty_ = true;
-  if (count && recording_)
-    record(StateKey{StateKey::PixelConstantF, start, count});
-  return S_OK;
+  return set_constants(pixel_constants_.floats, StateKey::PixelConstantF, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::GetPixelShaderConstantF(UINT start, float *data, UINT count) {
-  if (count > 256 || start > 256 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  if (count)
-    memcpy(data, &pixel_constants_f_[start * 4], (size_t)count * 4 * sizeof(float));
-  return S_OK;
+  return get_constants(pixel_constants_.floats, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::SetPixelShaderConstantI(UINT start, const int *data, UINT count) {
-  if (count > 16 || start > 16 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  if (count)
-    memcpy(&pixel_constants_i_[start * 4], data, (size_t)count * 4 * sizeof(int));
-  if (count)
-    ps_i_dirty_ = true;
-  if (count && recording_)
-    record(StateKey{StateKey::PixelConstantI, start, count});
-  return S_OK;
+  return set_constants(pixel_constants_.ints, StateKey::PixelConstantI, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::GetPixelShaderConstantI(UINT start, int *data, UINT count) {
-  if (count > 16 || start > 16 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  if (count)
-    memcpy(data, &pixel_constants_i_[start * 4], (size_t)count * 4 * sizeof(int));
-  return S_OK;
+  return get_constants(pixel_constants_.ints, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::SetPixelShaderConstantB(UINT start, const WINBOOL *data, UINT count) {
-  if (count > 16 || start > 16 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < count; at++)
-    pixel_constants_b_[start + at] = data[at] ? TRUE : FALSE;
-  if (count)
-    ps_b_dirty_ = true;
-  if (count && recording_)
-    record(StateKey{StateKey::PixelConstantB, start, count});
-  return S_OK;
+  return set_constants(pixel_constants_.bools, StateKey::PixelConstantB, start, data, count);
 }
 
 HRESULT
 MTLD3D9Device::GetPixelShaderConstantB(UINT start, WINBOOL *data, UINT count) {
-  if (count > 16 || start > 16 - count || (count && !data))
-    return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < count; at++)
-    data[at] = pixel_constants_b_[start + at];
-  return S_OK;
+  return get_constants(pixel_constants_.bools, start, data, count);
 }
 
 } // namespace mullion::d3d9

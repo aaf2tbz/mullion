@@ -1,9 +1,8 @@
 
 #pragma once
-
 #include "../air_typed.hpp"
-#include "../airconv_public.h"
 
+#include "../airconv_public.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Constants.h"
@@ -13,28 +12,12 @@
 
 namespace llvm::air {
 
-// a function that reads and writes no memory: ReadNone up to LLVM 15, memory(none) after, whose verifier rejects
-// ReadNone on a function
+static_assert(LLVM_VERSION_MAJOR == 23, "Mullion requires LLVM 23");
+
 inline Attribute
 ReadNoneAttribute(LLVMContext &Context) {
-#if LLVM_VERSION_MAJOR >= 16
   return Attribute::getWithMemoryEffects(Context, MemoryEffects::none());
-#else
-  return Attribute::get(Context, Attribute::AttrKind::ReadNone);
-#endif
 }
-
-struct sample_level {
-  Value *lod;
-};
-
-struct sample_min_lod_clamp {
-  Value *lod;
-};
-
-struct sample_bias {
-  Value *bias;
-};
 
 class Texture {
 public:
@@ -154,78 +137,39 @@ public:
 
   /* Texture Operations */
 
+  // a sample at its quad's level, at a given one, and at that of given gradients; with a `Reference` it compares
   std::pair<Value *, Value *>
   CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3]
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, false, getFloat(0), getFloat(0));
-  }
-
-  std::pair<Value *, Value *>
-  CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      sample_level Level
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, true, Level.lod, getFloat(0));
-  }
-
-  std::pair<Value *, Value *>
-  CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      sample_bias Bias
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, false, Bias.bias, getFloat(0));
-  }
-
-  std::pair<Value *, Value *>
-  CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      sample_bias Bias, sample_min_lod_clamp MinLOD
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, false, Bias.bias, MinLOD.lod);
-  }
-
-  std::pair<Value *, Value *>
-  CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      sample_min_lod_clamp MinLOD
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, false, getFloat(0), MinLOD.lod);
-  }
-
-  std::pair<Value *, Value *>
-  CreateSampleCmp(
       const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      const int32_t Offset[3], sample_bias Bias, sample_min_lod_clamp MinLOD
+      const int32_t Offset[3], Value *Bias, Value *MinLOD
   ) {
-    return CreateSampleCmpCommon(
-        Texture, Handle, Sampler, Coord, ArrayIndex, Reference, Offset, false, Bias.bias, MinLOD.lod
+    return CreateLookup(
+        Lookup::Sample, Texture, Handle, Sampler, Coord, ArrayIndex, Reference, {}, GetOffset(Texture, Offset),
+        {getBool(false), Bias, MinLOD}
     );
   }
 
   std::pair<Value *, Value *>
-  CreateSampleCmp(
+  CreateSampleLevel(
       const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      const int32_t Offset[3], sample_level Level
+      const int32_t Offset[3], Value *Level
   ) {
-    return CreateSampleCmpCommon(
-        Texture, Handle, Sampler, Coord, ArrayIndex, Reference, Offset, true, Level.lod, getFloat(0)
+    return CreateLookup(
+        Lookup::Sample, Texture, Handle, Sampler, Coord, ArrayIndex, Reference, {}, GetOffset(Texture, Offset),
+        {getBool(true), Level, getFloat(0)}
     );
   }
 
   std::pair<Value *, Value *>
   CreateSampleGrad(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *DerivX,
-      Value *DerivY, const int32_t Offset[3]
+      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
+      const int32_t Offset[3], Value *DerivX, Value *DerivY, Value *MinLOD
   ) {
-    return CreateSampleGrad(Texture, Handle, Sampler, Coord, ArrayIndex, DerivX, DerivY, getFloat(0), Offset);
+    return CreateLookup(
+        Lookup::SampleGradient, Texture, Handle, Sampler, Coord, ArrayIndex, Reference,
+        {SampleCoord(DerivX), SampleCoord(DerivY), MinLOD}, GetOffset(Texture, Offset), {}
+    );
   }
-
-  // with a `Reference`, the sample compares it
-  std::pair<Value *, Value *> CreateSampleGrad(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *DerivX,
-      Value *DerivY, Value *MinLOD, const int32_t Offset[3], Value *Reference = nullptr
-  );
 
   Value *CreateAtomicRMW(
       const Texture &Texture, Value *Handle, AtomicRMWInst::BinOp Op, Value *Pos, Value *ValVec4,
@@ -246,31 +190,17 @@ public:
       const Texture &Texture, Value *Handle, Value *Pos, Value *CmpVec4, Value *NewVec4, Value *ArrayIndex = nullptr
   );
 
+  // the four texels a filter reads: one component of a color texture, or a depth texture's compared with `Reference`
   std::pair<Value *, Value *>
   CreateGather(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      Value *Component
-  ) {
-    return CreateGather(Texture, Handle, Sampler, Coord, ArrayIndex, GetOffset(Texture, Offset), Component);
-  }
-
-  std::pair<Value *, Value *> CreateGather(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
-      Value *Component
-  );
-
-  std::pair<Value *, Value *>
-  CreateGatherCompare(
       const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      const int32_t Offset[3]
+      Value *Offset, Value *Component
   ) {
-    return CreateGatherCompare(Texture, Handle, Sampler, Coord, ArrayIndex, Reference, GetOffset(Texture, Offset));
+    return CreateLookup(
+        Lookup::Gather, Texture, Handle, Sampler, Coord, ArrayIndex, Reference, {}, Offset,
+        getTextureInfo(Texture.kind).is_depth ? ArrayRef<Value *>{} : Component
+    );
   }
-
-  std::pair<Value *, Value *> CreateGatherCompare(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      Value *Offset
-  );
 
   Value *CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Query Query, Value *Level);
 
@@ -287,6 +217,7 @@ public:
 
   Value *CreateSamplePos(Value *SampleCount, Value *Index);
   Value *CreateRasterizerSamplePos(Value *Index);
+  Value *CreateForcedSamplePos(Value *Index);
 
   // the raster samples as D3D numbers them where each stands for two (PairedSamples): its count, a sample index or
   // coverage mask of Metal's as D3D's, and D3D's as Metal's
@@ -346,10 +277,12 @@ public:
   // a pixel shader's render target samples all lie at the pixel center (D3D11.3 19.2.4.1)
   bool CenteredSamples = false;
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
-  bool PairedSamples = false;
+  uint8_t PairedSamples = 0;
   // a pixel shader of a target-independent rasterizer rasterizes one sample, and evaluates its inputs at the samples
-  // of the standard pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
+  // of the pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
   uint32_t ForcedSamples = 0;
+  // the sample count and the positions of a programmed one (SM50_SAMPLE_PATTERN), a count of 0 for none
+  Value *ProgrammedSamples = nullptr, *ProgrammedPattern = nullptr;
   // a pixel shader's covered samples and the state's sample mask, where D3D takes a centroid among the covered samples
   // in the mask (D3D11.3 3.5.5) and Metal among all covered: null where they agree
   Value *CentroidCoverage = nullptr, *CentroidMask = nullptr;
@@ -358,6 +291,9 @@ public:
   // a view instanced draw's view (SM50_VIEW_INSTANCE), and in the stage before the rasterizer its location, which the
   // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
   Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
+  // a stage whose primitives are made of vertices any of its threads made keeps the two, by the vertex, in threadgroup
+  // arrays instead (convert_dxbc_tesselator_domain_shader): null for a stage that sets its primitives' own
+  Value *VertexLayers = nullptr, *VertexViewports = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
 
   /* Pull-based Interpolation */
@@ -387,9 +323,9 @@ public:
 
   /* Mesh Shader */
 
-  CallInst *CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex);
+  Instruction *CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex);
 
-  CallInst *CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex);
+  Instruction *CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex);
   CallInst *CreateSetMeshPrimitiveID(Value *Primitive, Value *ID);
   CallInst *CreateSetMeshPrimitiveCulled(Value *Primitive, Value *Culled);
 
@@ -675,58 +611,58 @@ public:
     return builder.CreateSelect(Flushed, builder.CreateBitCast(Sign, Operand->getType()), Operand);
   };
 
-  std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare);
+  std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare, uint32_t PointerAddrSpace = ~0u);
 
-  // attributes by argument index (~0U: the function's own), beside nounwind and willreturn, which every AIR
-  // function has
   AttributeList
-  AirAttributes(std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds) {
+  AirAttributes(
+      ArrayRef<std::pair<unsigned, Attribute::AttrKind>> Kinds,
+      MemoryEffects Memory = MemoryEffects::unknown()
+  ) {
     auto &Context = getContext();
     SmallVector<std::pair<unsigned, Attribute>> Attrs;
-    // LLVM 23 says what a function reads by its memory effects, and what an argument leaks by its capture info (none)
-    auto Make = [&](unsigned Index, Attribute::AttrKind Kind) {
-      if (Index == ~0U && Kind == Attribute::ReadNone)
-        return ReadNoneAttribute(Context);
-      if (Index == ~0U && Kind == Attribute::ReadOnly)
-        return Attribute::getWithMemoryEffects(Context, MemoryEffects::readOnly());
-      if (Kind == Attribute::Captures)
-        return Attribute::getWithCaptureInfo(Context, CaptureInfo::none());
-      return Attribute::get(Context, Kind);
-    };
-    for (auto [Index, Kind] : Kinds)
-      Attrs.emplace_back(Index, Make(Index, Kind));
+    for (auto [Index, Kind] : Kinds) {
+      auto Attr = Kind == Attribute::Captures ? Attribute::getWithCaptureInfo(Context, CaptureInfo::none())
+                                             : Attribute::get(Context, Kind);
+      Attrs.emplace_back(Index, Attr);
+    }
     // in index order: the function's own (~0U) last
+    if (Memory != MemoryEffects::unknown())
+      Attrs.emplace_back(~0U, Attribute::getWithMemoryEffects(Context, Memory));
     Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::NoUnwind));
     Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::WillReturn));
     return AttributeList::get(Context, Attrs);
   }
 
-  // a call to the AIR (or Mullion) function `Name`, declared from the arguments' types
+  // the first arguments may be Metal handles whose types LLVM's opaque pointers no longer distinguish.
   CallInst *
-  AirCall(StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}) {
-    SmallVector<Type *> Tys;
-    for (auto Op : Ops)
+  AirCall(
+      StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}, ArrayRef<Type *> Handles = {}
+  ) {
+    SmallVector<Type *> Tys(Handles);
+    for (auto Op : Ops.drop_front(Handles.size()))
       Tys.push_back(Op->getType());
-    return builder.CreateCall(
-        getModule()->getOrInsertFunction(Name, FunctionType::get(Result, Tys, false), Attrs), Ops
-    );
+    auto Ty = FunctionType::get(Result, Tys, false);
+    auto Fn = Handles.empty() ? getModule()->getOrInsertFunction(Name, Ty, Attrs)
+                              : mullion::air::typed::GetOrInsertFunction(*getModule(), Name, Ty, Attrs);
+    return builder.CreateCall(Fn, Ops);
   }
+
+  // `Cond ? Then() : Else()`, each in a block of its own
+  SmallVector<Value *, 2>
+  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
 
 protected:
   raw_ostream &debug;
-  // what the shader was compiled with (SM50_SHADER_FLAG): the one source of every option, read with Has()
   SM50_SHADER_FLAG flags = {};
 
   // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
-  Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);
-  // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
-  SmallVector<Value *, 2>
-  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
+  Value *
+  CreateTextureCall(const Texture &Texture, StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs);
 
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();
   // a read's or a texture atomic's offset after its position and array index, 0, where the module's AIR takes one
-  void PushTexelOffset(const Texture &Texture, SmallVectorImpl<Type *> &Tys, SmallVectorImpl<Value *> &Ops);
+  void PushTexelOffset(const Texture &Texture, SmallVectorImpl<Value *> &Ops);
 
   // a sample's coordinate or derivative, NaN read as 0 where the options ask for it
   Value *
@@ -754,34 +690,11 @@ protected:
     return nullptr;
   }
 
-  std::pair<Value *, Value *>
-  CreateSampleCommon(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      bool ArgsControlBit, Value *Args1, Value *Args2
-  ) {
-    return CreateSampleCommon(
-        Texture, Handle, Sampler, Coord, ArrayIndex, GetOffset(Texture, Offset), ArgsControlBit, Args1, Args2
-    );
-  }
-
-  std::pair<Value *, Value *> CreateSampleCommon(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
-      bool ArgsControlBit, Value *Args1, Value *Args2
-  );
-
-  std::pair<Value *, Value *>
-  CreateSampleCmpCommon(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      const int32_t Offset[3], bool ArgsControlBit, Value *Args1, Value *Args2
-  ) {
-    return CreateSampleCmpCommon(
-        Texture, Handle, Sampler, Coord, ArrayIndex, Reference, GetOffset(Texture, Offset), ArgsControlBit, Args1, Args2
-    );
-  }
-
-  std::pair<Value *, Value *> CreateSampleCmpCommon(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      Value *Offset, bool ArgsControlBit, Value *Args1, Value *Args2
+  enum class Lookup { Sample, SampleGradient, Gather };
+  // `Before` and `After` are the operands Metal takes around the texel offset
+  std::pair<Value *, Value *> CreateLookup(
+      Lookup Kind, const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex,
+      Value *Reference, ArrayRef<Value *> Before, Value *Offset, ArrayRef<Value *> After
   );
 
   Signedness

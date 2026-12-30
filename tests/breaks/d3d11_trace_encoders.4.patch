@@ -1,12 +1,14 @@
 # read a window's occlusion when its view is made: a window not on screen yet skips its presents
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -2798,6 +2798,5 @@ MullionAttachOcclusionObserver(MullionMetalHost *host, NSWindow *window) {
-               usingBlock:^(NSNotification *note) {
-                 MullionUpdateOcclusion(unretained_host, (NSWindow *)note.object);
-               }] retain];
+diff --git a/src/winemetal/unix/window_display.c b/src/winemetal/unix/window_display.c
+--- a/src/winemetal/unix/window_display.c
++++ b/src/winemetal/unix/window_display.c
+@@ -230,8 +230,7 @@
+                    name:NSWindowDidChangeOcclusionStateNotification object:window];
+   }
+   [self screenChanged:nil];
 -  // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
--  WMTOcclusionStateSet(&host->occlusion, false);
-+  MullionUpdateOcclusion(host, window);
+-  WMTOcclusionStateSet(&occlusion, false);
++  MullionUpdateOcclusion(self, window);
  }
+ 
+ - (void)windowClosing:(NSNotification *)note {

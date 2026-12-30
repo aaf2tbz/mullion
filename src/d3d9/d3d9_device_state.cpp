@@ -17,10 +17,10 @@ DeviceState::reset() {
   view_ = projection_ = identity_matrix();
   for (auto &world : world_)
     world = identity_matrix();
+  normals_.reset();
   for (UINT at = 0; at < 8; at++)
     texture_[at] = identity_matrix();
   world_view_projection_current_ = false;
-  cached_vertex_blend_ = 0xFFFFFFFF;
   memset(clip_planes_, 0, sizeof(clip_planes_));
 }
 
@@ -75,15 +75,7 @@ DeviceState::clip_space_planes(bool world_space, float out[kClipPlanes * 4]) con
   // dot(w, M q): the clip-space plane q whose M q is the world plane is the inverse of M times it
   double inverse[4][4] = {};
   if (world_space) {
-    D3DMATRIX view_projection{};
-    for (int row = 0; row < 4; row++)
-      for (int column = 0; column < 4; column++) {
-        float sum = 0.0f;
-        for (int at = 0; at < 4; at++)
-          sum += view_.m[row][at] * projection_.m[at][column];
-        view_projection.m[row][column] = sum;
-      }
-    if (!invert(view_projection, inverse)) {
+    if (!invert(view_projection(), inverse)) {
       ERR_ONCE("D3D9: the view and projection matrices have no inverse, so the user clip planes cannot be carried to "
                "clip space; the draw is not clipped by them.");
       return false;
@@ -112,14 +104,33 @@ DeviceState::transform(D3DTRANSFORMSTATETYPE state) {
   D3DMATRIX *slot = const_cast<D3DMATRIX *>(std::as_const(*this).transform(state));
   if (slot)
     world_view_projection_current_ = false;
+  if (normals_ && slot && state >= D3DTS_WORLD)
+    normals_->dirty.set(state - D3DTS_WORLD);
   return slot;
+}
+
+std::span<const D3DMATRIX>
+DeviceState::normal_matrices(size_t count) {
+  if (!normals_) {
+    normals_ = std::make_unique_for_overwrite<NormalPalette>();
+    normals_->dirty.set();
+  }
+  if (normals_->dirty.any()) {
+    for (size_t at = 0; at < count; ++at) {
+      if (normals_->dirty[at]) {
+        normals_->matrices[at] = normal_transform(world_[at]);
+        normals_->dirty.reset(at);
+      }
+    }
+  }
+  return std::span{normals_->matrices}.first(count);
 }
 
 const D3DMATRIX *
 DeviceState::transform(D3DTRANSFORMSTATETYPE state) const {
   const UINT which = (UINT)state;
   // D3DTS_WORLD is D3DTS_WORLDMATRIX(0), and the 256 matrices run from there (Microsoft Learn, D3DTS_WORLDMATRIX)
-  if (which >= (UINT)D3DTS_WORLDMATRIX(0) && which < (UINT)D3DTS_WORLDMATRIX(256))
+  if (which >= (UINT)D3DTS_WORLDMATRIX(0) && which < (UINT)D3DTS_WORLDMATRIX(std::size(world_)))
     return &world_[which - (UINT)D3DTS_WORLDMATRIX(0)];
   switch (which) {
   case D3DTS_VIEW:
@@ -138,26 +149,19 @@ DeviceState::multiply(D3DTRANSFORMSTATETYPE state, const D3DMATRIX &matrix) {
   D3DMATRIX *slot = transform(state);
   if (!slot)
     return;
-  const D3DMATRIX current = *slot;
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++) {
-      float sum = 0.0f;
-      for (int at = 0; at < 4; at++)
-        sum += matrix.m[row][at] * current.m[at][column];
-      slot->m[row][column] = sum;
-    }
+  *slot = multiplied(matrix, *slot);
 }
 
 void
-DeviceState::lighting_constants(LightConstants &out) const {
-  lights_.constants(blended_world(), view_, render_, out);
+DeviceState::lighting_constants(const FixedInputs &inputs, VertexWorld by, LightConstants &out) const {
+  lights_.constants(world(by), view_, render_, inputs, out);
 }
 
-// D3DVBF_TWEENING draws with (1 - factor) * WORLD + factor * WORLD1 (Microsoft Learn, D3DRS_TWEENFACTOR). every other
-// blend mode leaves WORLD as the matrix a single-matrix draw reads
 D3DMATRIX
-DeviceState::blended_world() const {
-  if (render_.vertex_blend() != D3DVBF_TWEENING)
+DeviceState::world(VertexWorld by) const {
+  if (by == VertexWorld::Blended)
+    return identity_matrix();
+  if (by == VertexWorld::Tweened || render_.vertex_blend() != D3DVBF_TWEENING)
     return world_[0];
   const float factor = render_.tween_factor();
   D3DMATRIX world{};
@@ -168,43 +172,66 @@ DeviceState::blended_world() const {
   return world;
 }
 
-void
-DeviceState::view_projection(float out[16]) const {
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++) {
-      float sum = 0.0f;
-      for (int at = 0; at < 4; at++)
-        sum += view_.m[row][at] * projection_.m[at][column];
-      out[row * 4 + column] = sum;
-    }
+D3DMATRIX
+DeviceState::view_projection() const {
+  return multiplied(view_, projection_);
 }
 
-const float *
-DeviceState::world_view_projection() const {
-  const DWORD blend = render_.vertex_blend();
-  const DWORD tween = render_.tween_factor_bits();
-  if (world_view_projection_current_ && cached_vertex_blend_ == blend && cached_tween_ == tween)
-    return world_view_projection_;
-  const D3DMATRIX world = blended_world();
-  D3DMATRIX world_view{};
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++) {
-      float sum = 0.0f;
-      for (int at = 0; at < 4; at++)
-        sum += world.m[row][at] * view_.m[at][column];
-      world_view.m[row][column] = sum;
-    }
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++) {
-      float sum = 0.0f;
-      for (int at = 0; at < 4; at++)
-        sum += world_view.m[row][at] * projection_.m[at][column];
-      world_view_projection_[row * 4 + column] = sum;
-    }
+FogCoordinate
+DeviceState::fog_coordinate() const {
+  const auto &m = projection_.m;
+  const bool affine = m[0][3] == 0.0f && m[1][3] == 0.0f && m[2][3] == 0.0f && m[3][3] == 1.0f;
+  return affine ? FogCoordinate{} : FogCoordinate{0.0f, 1.0f, 0.0f};
+}
+
+void
+DeviceState::compose(VertexWorld by) const {
+  const bool blended = by == VertexWorld::Blended;
+  const DWORD tween =
+      by == VertexWorld::State && render_.vertex_blend() == D3DVBF_TWEENING ? render_.tween_factor_bits() : 0;
+  if (world_view_projection_current_ && cached_blended_ == blended && cached_tween_ == tween)
+    return;
+  world_view_ = multiplied(world(by), view_);
+  world_view_projection_ = multiplied(world_view_, projection_);
   world_view_projection_current_ = true;
-  cached_vertex_blend_ = blend;
+  eye_normal_current_ = false;
+  cached_blended_ = blended;
   cached_tween_ = tween;
-  return world_view_projection_;
+}
+
+const D3DMATRIX &
+DeviceState::eye_normal(VertexWorld by) const {
+  compose(by);
+  if (!eye_normal_current_) {
+    eye_normal_ = normal_transform(world_view_);
+    eye_normal_current_ = true;
+  }
+  return eye_normal_;
+}
+
+D3DMATRIX
+multiplied(const D3DMATRIX &a, const D3DMATRIX &b) {
+  D3DMATRIX out;
+  for (int row = 0; row < 4; row++)
+    for (int column = 0; column < 4; column++) {
+      float sum = 0.0f;
+      for (int at = 0; at < 4; at++)
+        sum += a.m[row][at] * b.m[at][column];
+      out.m[row][column] = sum;
+    }
+  return out;
+}
+
+D3DMATRIX
+normal_transform(const D3DMATRIX &matrix) {
+  double inverse[4][4];
+  if (!invert(matrix, inverse))
+    return matrix;
+  D3DMATRIX out{};
+  for (int row = 0; row < 3; row++)
+    for (int column = 0; column < 3; column++)
+      out.m[row][column] = (float)inverse[column][row];
+  return out;
 }
 
 } // namespace mullion::d3d9

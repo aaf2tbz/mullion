@@ -1,5 +1,6 @@
 #pragma once
 #include "d3d11_input_layout.hpp"
+#include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
 
 namespace mullion {
@@ -16,19 +17,15 @@ public:
   virtual HRESULT AddComputeShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11ComputeShader **ppShader) = 0;
   virtual HRESULT AddInputLayout(
       const void *pShaderBytecodeWithInputSignature, const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
-      UINT NumElements, IMTLD3D11InputLayout **ppInputLayout, SIZE_T BytecodeLength = 0
+      UINT NumElements, IMTLD3D11InputLayout **ppInputLayout, SIZE_T BytecodeLength
   ) = 0;
   virtual HRESULT AddStreamOutputLayout(
       const void *pShaderBytecode, UINT BytecodeLength, UINT NumEntries, const D3D11_SO_DECLARATION_ENTRY *pEntries, UINT NumStrides,
       const UINT *pStrides, UINT RasterizedStream, IMTLD3D11StreamOutputLayout **ppSOLayout
   ) = 0;
   virtual HRESULT AddBlendState(const D3D11_BLEND_DESC1 *pBlendDesc, IMTLD3D11BlendState **ppBlendState) = 0;
-  virtual void
-  GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pPipelineDesc, MTLCompiledGraphicsPipeline **ppPipeline) = 0;
-  virtual void GetGeometryPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc, MTLCompiledGeometryPipeline **ppPipeline) = 0;
-  virtual void
-  GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc, MTLCompiledTessellationMeshPipeline **ppPipeline) = 0;
-  virtual void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc, MTLCompiledComputePipeline **ppPipeline) = 0;
+  virtual MTLCompiledGraphicsPipeline *GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) = 0;
+  virtual MTLCompiledComputePipeline *ComputePipeline(ManagedShader shader) = 0;
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

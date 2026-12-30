@@ -1,10 +1,12 @@
 # presentation remains on buffer zero instead of rotating to the next buffer and queue
 --- a/src/d3d12/d3d12_swapchain.cpp
 +++ b/src/d3d12/d3d12_swapchain.cpp
-@@ -742,5 +742,5 @@
+@@ -379,7 +379,7 @@
+       return hr;
+ 
      presentation_count_ += 1;
 -    current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
 +    current_buffer_ = 0;
- 
-     return hr;
-   };
+     // Metal Reflex: a frame is made. with the mode forced (METALSHARP_REFLEX) this returns when the next should begin
+     WMTLatencyPresented();
+     if (window_occluded && !no_wait)
