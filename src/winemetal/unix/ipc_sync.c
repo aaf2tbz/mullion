@@ -233,21 +233,42 @@ unix_SharedEventListener_destroy(obj_handle_t shared_event_listener) {
 }
 
 #else
+
+#include "mullion_native_event.h"
+
+/* Native: the HANDLE is a mullion_native_event (see mullion_native_event.h) created
+ * by the embedder and handed to ID3D11Fence::SetEventOnCompletion.  The
+ * embedder may close the HANDLE before the GPU reaches the value (its waiter
+ * only holds the exported fd), so the block must not capture the HANDLE:
+ * take a reference on the shared core now and signal+release through it. */
 void
 unix_MTLSharedEvent_setWin32EventAtValue(
     obj_handle_t event, obj_handle_t shared_event_listener, void *nt_event_handle, uint64_t at_value, bool reference
-) {}
+) {
+  struct mullion_evt_core *core = mullion_evt_core_retain(nt_event_handle);
+  if (!core)
+    return;
+  [(id<MTLSharedEvent>)event notifyListener:(MTLSharedEventListener *)shared_event_listener
+                                    atValue:at_value
+                                      block:^(id<MTLSharedEvent> _e, uint64_t _v) {
+                                        mullion_evt_core_signal_release(core);
+                                      }];
+}
 
+/* No runloop needed: event signaling is thread-safe, so the block runs
+ * directly on the listener's dispatch queue. */
 void
 unix_SharedEventListener_start(obj_handle_t shared_event_listener) {}
 
 obj_handle_t
 unix_SharedEventListener_create(void) {
-  return NULL_OBJECT_HANDLE;
+  return (obj_handle_t)[[MTLSharedEventListener alloc] init];
 }
 
 void
-unix_SharedEventListener_destroy(obj_handle_t shared_event_listener) {}
+unix_SharedEventListener_destroy(obj_handle_t shared_event_listener) {
+  [(MTLSharedEventListener *)shared_event_listener release];
+}
 
 #endif
 
