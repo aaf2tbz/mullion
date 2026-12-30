@@ -155,6 +155,13 @@ main() {
       d3d->Release();
   }
   {
+    // DirectX 9.0b's headers, which EverQuest was built with
+    IDirect3D9 *d3d = Direct3DCreate9(31);
+    expect(d3d != nullptr, "Direct3DCreate9(31) is not null");
+    if (d3d)
+      d3d->Release();
+  }
+  {
     IDirect3D9Ex *ex = nullptr;
     HRESULT hr = Direct3DCreate9Ex(D3D_SDK_VERSION, &ex);
     expect(hr == S_OK && ex != nullptr, "Direct3DCreate9Ex(D3D_SDK_VERSION) is S_OK with an object");

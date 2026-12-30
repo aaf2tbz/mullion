@@ -53,15 +53,20 @@ public:
   virtual HRESULT STDMETHODCALLTYPE End() { return S_OK; }
 };
 
+// A program passes the version of the headers it was built with, and older ones than this build's are in use: EverQuest
+// asks for 31, from DirectX 9.0b. The interfaces are the same, so any version gets the object, as with Wine and DXVK.
+void
+note_sdk_version(const char *function, UINT sdk_version) {
+  if (sdk_version != D3D_SDK_VERSION)
+    WARN("D3D9: ", function, " asked for SDK version ", sdk_version, ", this build is ", D3D_SDK_VERSION, ".");
+}
+
 } // namespace
 
 extern "C" IDirect3D9 *WINAPI Direct3DCreate9(UINT sdk_version) {
   if (!mullion::router::offered(mullion::router::Request{mullion::router::Api::D3D9}))
     return nullptr;
-  if (sdk_version != D3D_SDK_VERSION) {
-    ERR("D3D9: Direct3DCreate9 asked for SDK version ", sdk_version, ", this build is ", D3D_SDK_VERSION, ".");
-    return nullptr;
-  }
+  note_sdk_version("Direct3DCreate9", sdk_version);
   return d3d9::create_direct3d(false);
 }
 
@@ -71,10 +76,7 @@ extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT sdk_version, IDirect3D9Ex **out
   *out = nullptr;
   if (!mullion::router::offered(mullion::router::Request{mullion::router::Api::D3D9, true}))
     return D3DERR_NOTAVAILABLE;
-  if (sdk_version != D3D_SDK_VERSION) {
-    ERR("D3D9: Direct3DCreate9Ex asked for SDK version ", sdk_version, ", this build is ", D3D_SDK_VERSION, ".");
-    return D3DERR_NOTAVAILABLE;
-  }
+  note_sdk_version("Direct3DCreate9Ex", sdk_version);
   IDirect3D9 *created = d3d9::create_direct3d(true);
   if (!created)
     return E_OUTOFMEMORY;
@@ -100,10 +102,7 @@ on12_overrides(const D3D9ON12_ARGS *args, UINT count) {
 extern "C" IDirect3D9 *WINAPI Direct3DCreate9On12(UINT sdk_version, D3D9ON12_ARGS *args, UINT count) {
   if (!mullion::router::offered(mullion::router::Request{mullion::router::Api::D3D9, false, true}))
     return nullptr;
-  if (sdk_version != D3D_SDK_VERSION) {
-    ERR("D3D9: Direct3DCreate9On12 asked for SDK version ", sdk_version, ", this build is ", D3D_SDK_VERSION, ".");
-    return nullptr;
-  }
+  note_sdk_version("Direct3DCreate9On12", sdk_version);
   // 9On12 is not a second Metal path here: the D3D9 device already sits on this build's Direct3D 11 device. A caller
   // that hands over a Direct3D 12 device or its own queues asks for the 9On12 device to run on those, which this build
   // cannot do; ignoring them would draw on a device the caller did not name, so the request is refused and logged
